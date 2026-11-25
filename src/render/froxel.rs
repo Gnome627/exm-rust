@@ -1,14 +1,13 @@
 //! Туман «Ультра» (опция «Качество тумана», №210, №211; решение пользователя 10.11.2026; у оригинала — только линейный туман по глубине).
 //!
 //! Сетка воздуха по пирамиде камеры (froxel): [`SIZE`] ячеек — по экрану и по глубине, слои глубины растут
-//! показательно от [`NEAR`] до конца тумана погоды (`params.w`), так что весь видимый кадр — внутри сетки, а отсечение
-//! по концу тумана прежнее. Два вычислительных прохода каждый кадр, после теней (каскады солнца и атлас источников
+//! показательно от [`NEAR`] до дальности отрисовки (`fog.w`). Два вычислительных прохода каждый кадр, после теней
+//! (каскады солнца и атлас источников
 //! света уже нарисованы) и до сцены:
 //!
-//! 1. **Набор** (`inject`) — в каждой ячейке воздух: плотность того же тумана, что «Объёмный» (`fog_amount`: гуще к
-//!    средней высоте рельефа, `FOG_HEIGHT`/`FOG_DENSITY`), плюс низовая дымка в низинах ([`MIST_GAIN`]), обе с шумом,
-//!    который сносит ветер ([`NOISE_SCALE`], [`DRIFT`]); свет — цвет тумана погоды и сияние к солнцу (`fog_color_dir`),
-//!    сияние гасят тени каскадов и облаков (`sun_visibility`, `cloud_light`). Пишет `rgb` — рассеяние × свет, `a` —
+//! 1. **Набор** (`inject`) — средняя плотность обоих слоёв «Высокого» на отрезке ячейки (`fog_layer_mean`).
+//!    Низовую дымку модулирует шум, который сносит ветер ([`NOISE_SCALE`], [`DRIFT`]). Свет — цвет тумана погоды
+//!    и сияние к солнцу (`fog_color_dir`), которое гасят тени рельефа, каскадов и облаков. Пишет `rgb` — рассеяние × свет, `a` —
 //!    ослабление на метр. Свет фонарей и фар в воздухе — не здесь, а у каждой точки экрана до её глубины (`air_glow` в
 //!    `globals.wgsl`, №230): узкий ореол в толстых слоях сетки ложился на поверхность перед источником.
 //! 2. **Сложение** (`integrate`) — по каждому столбцу от камеры вглубь: в слое `i` — свет воздуха до дальнего края
@@ -26,10 +25,6 @@
 pub const SIZE: (u32, u32, u32) = (160, 90, 64);
 /// Ближний край сетки, м (как `FROXEL_NEAR` в `globals.wgsl`).
 pub const NEAR: f32 = 0.5;
-/// Низовая дымка: какая доля тумана погоды добавляется на средней высоте рельефа и ниже неё и за сколько метров выше
-/// спадает в e раз — на горе её нет. Ниже средней высоты не растёт: озеро в котловине (r1m1) иначе тонуло в молоке.
-const MIST_GAIN: f32 = 0.6;
-const MIST_HEIGHT: f32 = 12.0;
 /// Размер клочьев шума, м, и сила шума (0 — ровный туман, 1 — от нуля до двойной плотности).
 const NOISE_SCALE: f32 = 45.0;
 const NOISE_AMOUNT: f32 = 0.7;
@@ -46,11 +41,9 @@ struct Params {
     inv_view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
     forward: [f32; 4],
-    /// x — ближний край, y — дальний (конец тумана), z — слоёв, w — часы, с.
+    /// x — ближний край, y — дальность отрисовки, z — слоёв, w — часы, с.
     volume: [f32; 4],
-    /// x — дымка, y — свободно, z — размер шума, w — сила шума.
-    air: [f32; 4],
-    /// xy — снос шума, м/с; z, w — свободно.
+    /// xy — снос шума, м/с; z — размер шума, w — сила шума.
     drift: [f32; 4],
 }
 
@@ -61,7 +54,6 @@ struct Froxel {
     camera: vec4<f32>,
     forward: vec4<f32>,
     volume: vec4<f32>,
-    air: vec4<f32>,
     drift: vec4<f32>,
 };
 
@@ -101,9 +93,9 @@ fn noise3(p: vec3<f32>) -> f32 {
 // Множитель плотности клочьев: среднее 1.
 fn clumps(p: vec3<f32>) -> f32 {
     let t = fx.volume.w;
-    let q = (p - vec3<f32>(fx.drift.x, 0.0, fx.drift.y) * t) / fx.air.z;
+    let q = (p - vec3<f32>(fx.drift.x, 0.0, fx.drift.y) * t) / fx.drift.z;
     let n = noise3(q) * 0.65 + noise3(q * 2.7 + vec3<f32>(5.2, 1.3, 7.7) + vec3<f32>(0.0, t * 0.02, 0.0)) * 0.35;
-    return max(mix(1.0, n * 2.0, fx.air.w), 0.0);
+    return max(mix(1.0, n * 2.0, fx.drift.w), 0.0);
 }
 
 // Солнце в точке воздуха — одна выборка каскада (сравнение и так берёт четыре текселя): воздух мягкий, девять выборок
@@ -135,12 +127,15 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let dir = cell_dir(id.xy, dims.xy);
     let cosf = max(dot(dir, fx.forward.xyz), 0.05);
-    let p = fx.camera.xyz + dir * (slice_depth(f32(id.z) + 0.5) / cosf);
-    // Плотность тумана погоды (как `fog_amount`) и низовая дымка.
-    let base = FOG_DENSITY / max(fx.volume.y, 1.0);
-    let h = max(p.y - g.fog_opts.y, -FOG_HEIGHT);
-    let clump = clumps(p);
-    let sigma = (base * exp(-h / FOG_HEIGHT) + base * fx.air.x * exp(-max(h, 0.0) / MIST_H)) * clump;
+    let start = select(slice_depth(f32(id.z)), 0.0, id.z == 0u);
+    let end = slice_depth(f32(id.z + 1u));
+    let p = fx.camera.xyz + dir * ((start + end) * 0.5 / cosf);
+    let a = fx.camera.y + dir.y * start / cosf - g.fog_opts.y;
+    let b = fx.camera.y + dir.y * end / cosf - g.fog_opts.y;
+    let height = fog_height();
+    let layers = vec2<f32>(fog_layer_mean(a, b, FOG_FLOOR, height.x),
+        fog_layer_mean(a, b, 0.0, height.y) * clumps(p));
+    let sigma = dot(layers, fog_density());
     // Свет тумана: его цвет и сияние к солнцу, которое гасят тени предметов и облаков.
     let glow = fog_color_dir(dir) - g.fog.rgb;
     var lit = g.fog.rgb;
@@ -241,7 +236,6 @@ pub struct Froxel {
 impl Froxel {
     /// `globals_layout` — группа 0 кадра (видна и вычислительным шейдерам).
     pub fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
-        let consts = format!("const MIST_H: f32 = {MIST_HEIGHT:.1};\n");
         let inject_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("froxel inject"),
             entries: &[params_entry(0), storage_entry(1, SCATTER_FORMAT)],
@@ -271,7 +265,7 @@ impl Froxel {
                 cache: None,
             })
         };
-        let inject = pipeline("froxel inject", format!("{}\n{consts}{INJECT}{COMMON}", crate::render::wgsl::GLOBALS), "inject", &[globals_layout, &inject_layout]);
+        let inject = pipeline("froxel inject", format!("{}\n{INJECT}{COMMON}", crate::render::wgsl::GLOBALS), "inject", &[globals_layout, &inject_layout]);
         let integrate = pipeline("froxel integrate", format!("{INTEGRATE}{COMMON}"), "integrate", &[&integrate_layout]);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("froxel"),
@@ -318,8 +312,7 @@ impl Froxel {
             camera: camera.extend(1.0).into(),
             forward: forward.extend(0.0).into(),
             volume: [NEAR, far.max(NEAR * 2.0), SIZE.2 as f32, seconds],
-            air: [MIST_GAIN, 0.0, NOISE_SCALE, NOISE_AMOUNT],
-            drift: [DRIFT[0], DRIFT[1], 0.0, 0.0],
+            drift: [DRIFT[0], DRIFT[1], NOISE_SCALE, NOISE_AMOUNT],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let (inject_bind, integrate_bind) = self.binds.get_or_insert_with(|| {
@@ -361,7 +354,7 @@ mod tests {
     /// Оба шейдера сетки разбираются и проверяются naga (как их соберёт wgpu).
     #[test]
     fn froxel_shaders_validate() {
-        for source in [format!("{}\nconst MIST_H: f32 = 12.0;\n{}{}", crate::render::wgsl::GLOBALS, super::INJECT, super::COMMON), format!("{}{}", super::INTEGRATE, super::COMMON)] {
+        for source in [format!("{}{}{}", crate::render::wgsl::GLOBALS, super::INJECT, super::COMMON), format!("{}{}", super::INTEGRATE, super::COMMON)] {
             let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all()).validate(&module).unwrap();
         }

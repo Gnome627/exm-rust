@@ -141,7 +141,19 @@ fn ground_color(in: VsOut) -> vec3<f32> {
             color = wet_ground(color, in.world, area, vec3<f32>(0.0, 1.0, 0.0), vis);
         }
     }
-    return ground_with_lights(color, tile, in.world, in.world);
+    let lit = ground_with_lights(color, tile, in.world, in.world);
+    if (g.fog_opts.x < 0.5 || away > 0.0) {
+        return lit;
+    }
+    // За границей карты вершины сетки кончаются. На дальнем краю прячем её срез, особенно заметный с высокой камеры.
+    let border = min(min(in.world.x, in.world.z), edge - max(in.world.x, in.world.z));
+    if (border >= 220.0) {
+        return lit;
+    }
+    let ray = in.world - g.camera.xyz;
+    let far = smoothstep(0.4, 0.8, length(ray) / max(g.params.w, 1.0));
+    let fade = far * (1.0 - smoothstep(0.0, 220.0, border));
+    return mix(lit, fog_color_dir(ray) + fog_glow(in.world), fade);
 }
 
 // `ground_light` с выбранным мипом лайтмапа.

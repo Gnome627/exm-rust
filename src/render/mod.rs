@@ -113,6 +113,7 @@ struct Globals {
     sun: [f32; 4],
     ambient: [f32; 4],
     diffuse: [f32; 4],
+    /// Цвет тумана погоды и дальность отрисовки с текущей камеры.
     fog: [f32; 4],
     sky: [f32; 4],
     params: [f32; 4],
@@ -140,8 +141,7 @@ struct Globals {
     /// Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
     /// y — сила звёзд.
     blend: [f32; 4],
-    /// Туман (`graphics::Fog`, №124): x — объёмный (1), y — высота, у которой он гуще всего (средняя высота рельефа),
-    /// z — сила рассеяния к солнцу (0 — ночь, нет теней).
+    /// Туман: x — качество, y — средняя высота земли, z — сила рассеяния к солнцу, w — сила сумеречного слоя.
     fog_opts: [f32; 4],
     /// Тени от облаков (`cloudshadow.rs`, №170): x — доля прямого солнца, которую снимает облако (0 — выкл), y —
     /// повторов карты облаков на метр (как на куполе), z — высота слоя облаков над точкой, м.
@@ -1571,7 +1571,7 @@ impl Renderer {
             sun: light.sun_dir.extend(0.0).into(),
             ambient: light.ambient.extend(1.0).into(),
             diffuse: light.diffuse.extend(1.0).into(),
-            fog: light.fog.extend(1.0).into(),
+            fog: light.fog.extend(fog.1).into(),
             sky: light.sky.extend(1.0).into(),
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
             splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], SHADOW_SIZE as f32]],
@@ -2262,7 +2262,7 @@ impl Renderer {
         self.globals.diffuse = look.diffuse.extend(1.0).into();
         self.globals.plant = look.plant.extend(1.0).into();
         self.globals.specular = look.specular.extend(1.0).into();
-        self.globals.fog = look.fog.extend(1.0).into();
+        self.globals.fog = look.fog.extend(self.globals.fog[3]).into();
         self.globals.sky = look.sky.extend(1.0).into();
         self.calm_light = look.calm;
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
@@ -2624,6 +2624,7 @@ impl Renderer {
             g.trace[3] = self.graphics.high_materials as u8 as f32;
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
+            g.fog[3] = 0.0;
             g.weather = [0.0, 0.0, 0.0, 1.0];
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
@@ -4124,6 +4125,13 @@ impl Renderer {
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
+        let fog_end = self.globals.params[3];
+        // На прежнем конце тумана возвышенности ещё видны. Дальняя геометрия тает перед новой границей отсечения.
+        let draw_far = match self.graphics.fog {
+            crate::graphics::Fog::Original => fog_end,
+            _ => (fog_end * 2.2).min(camera.far),
+        };
+        self.globals.fog[3] = draw_far;
         let mut clock = std::time::Instant::now();
         self.dynamic_instances.upload(&self.queue);
         self.grass_press.upload(&self.queue);
@@ -4136,10 +4144,10 @@ impl Renderer {
         let (fwd, right) = (camera.forward(), camera.right());
         self.eye = camera.pos;
         self.particles.pixel = 2.0 * (camera.fov_y().to_radians() * 0.5).tan() / self.size.1.max(1) as f32;
-        // Только списки в пирамиде камеры и ближе конца тумана (у оригинала узел вне кадра не рисуется).
+        // Только списки в пирамиде камеры и ближе границы отрисовки (у оригинала узел вне кадра не рисуется).
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
         let view_planes = side_planes(camera.view_proj(aspect_now));
-        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, self.globals.params[3])));
+        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)));
         lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.
@@ -4176,12 +4184,12 @@ impl Renderer {
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
         let refract_on = self.graphics.water_improved() && self.water.has_surface();
         let refract_rect = refract_on
-            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), self.globals.params[3], self.size))
+            .then(|| self.water.screen_rect(camera.view_proj(aspect), camera.pos, camera.forward(), draw_far, self.size))
             .flatten();
         // Зеркальная сцена воды (`planar.rs`) нужна только там, где на экране вода: её читают по точке кадра, поэтому
         // нет воды в кадре — нет и прохода, а сам проход режется тем же прямоугольником (№196).
         let water_plane = (self.graphics.water_improved() && self.ssr_wanted() && refract_rect.is_some())
-            .then(|| self.water.plane(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3])).flatten();
+            .then(|| self.water.plane(camera, &view_planes, draw_far)).flatten();
         let mut rebind = self.refraction.ensure(&self.device, refract_on.then_some(self.size));
         if water_plane.is_some() {
             rebind |= self.water_reflection.ensure(&self.device, self.size);
@@ -4274,7 +4282,7 @@ impl Renderer {
         // кадр обходится без SSR, а не читает прежний снимок. Сама текстура остаётся (иначе каждое появление воды
         // пересобирало бы привязки и кэши команд).
         let water_ssr = self.water.has_surface()
-            && self.water.needs_ssr(camera, &side_planes(camera.view_proj(aspect)), self.globals.params[3], water_plane, self.graphics.water == crate::graphics::Water::Ultra);
+            && self.water.needs_ssr(camera, &view_planes, draw_far, water_plane, self.graphics.water == crate::graphics::Water::Ultra);
         let ssr_on = self.ssr_wanted() && (!rays || water_ssr);
         if self.ssr.ensure(&self.device, self.ssr_wanted().then_some(self.size)) {
             self.rebuild_globals_bind();
@@ -4322,11 +4330,15 @@ impl Renderer {
             mirror as f32,
             self.graphics.high_materials as u8 as f32,
         ];
-        // Объёмный туман (№124): свет солнца в нём — как у лучей: нет теней погоды (ночь) или солнце под горизонтом —
-        // нет, в ненастье втрое слабее, у горизонта гаснет.
+        // Дымка подхватывает свет уже у горизонта. Низкое солнце приподнимает слой плавно, и ночью подъём спадает.
         let sun_dir = self.sun_dir.normalize_or_zero();
-        let scatter = if self.shadows_on && sun_dir.y > 0.0 { (sun_dir.y / 0.12).clamp(0.0, 1.0) * self.globals.blend[2] * (1.0 - self.globals.blend[1]) * (1.0 - 0.65 * self.inclement) } else { 0.0 };
-        // x — 0 оригинальный, 1 объёмный, 2 «Объёмный+» (сетка воздуха, №210).
+        let horizon = ((sun_dir.y + 0.055) / 0.085).clamp(0.0, 1.0);
+        let low_sun_fog = ((0.39 - sun_dir.y) / 0.34).clamp(0.0, 1.0);
+        let daylight = horizon * horizon * (3.0 - 2.0 * horizon) * (1.0 - self.globals.blend[1]);
+        let clear = 1.0 - 0.65 * self.inclement;
+        let scatter = daylight * clear;
+        self.globals.fog_opts[3] = scatter * low_sun_fog * low_sun_fog * (3.0 - 2.0 * low_sun_fog);
+        // x — 0 оригинальный, 1 «Высокое», 2 «Ультра» (сетка воздуха, №210).
         self.globals.fog_opts[0] = match self.graphics.fog {
             crate::graphics::Fog::Original => 0.0,
             crate::graphics::Fog::Volumetric => 1.0,
@@ -4450,7 +4462,7 @@ impl Renderer {
         // Сетка воздуха (№210): после теней солнца и источников, до сцены, которая её читает.
         if self.graphics.fog == crate::graphics::Fog::Froxel {
             let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
-            self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), self.globals.params[3], self.fog_seconds);
+            self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
@@ -4539,7 +4551,7 @@ impl Renderer {
             }
 
             let planes = side_planes(camera.view_proj(aspect));
-            let far = self.globals.params[3];
+            let far = draw_far;
             self.last_view = Some((planes, camera.pos, camera.forward(), far));
             self.last_camera = Some((camera.view_proj(aspect).inverse(), camera.pos));
             let visible: Vec<Vec<std::ops::Range<u32>>> = self
