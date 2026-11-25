@@ -103,6 +103,48 @@ pub struct Trigger {
     pub swaps_player: bool,
 }
 
+// Booster Mod r1m1 обращается к машине через необъявленную переменную с именем команды.
+// Узнаём исходные тела четырёх триггеров, чтобы не менять правки других версий мода.
+fn booster_companion_spawn(name: &str, script: &str) -> Option<String> {
+    let (team, prototype, marker, skin) = match name {
+        "FATERSTRUCKTEST" => ("FATER", "Faterstruck", "jhlight1", 3),
+        "TIMTEST" => ("TIM", "Timsveh", "jhlight2", 2),
+        "HAROLDSPAWN" => ("HAROLD", "Haroldsveh", "jhlight3", 4),
+        "GEORGSPAWN" => ("GEORG", "Georgsveh", "jhlight4", 3),
+        _ => return None,
+    };
+    let lines: Vec<_> = script.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let [spawn, light, set_skin, tail @ ..] = lines.as_slice() else { return None };
+    if !spawn.starts_with(&format!(r#"TeamCreate("{team}", "#))
+        || !spawn.ends_with(&format!(r#"{{"{prototype}"}}, nil, 1)"#))
+        || !light.starts_with(&format!(r#"CreateNewSgNodeObject("ET_PS_HLIGHT", "{marker}", "#))
+        || *set_skin != format!("{team}:SetSkin({skin})")
+    {
+        return None;
+    }
+    let trailer = match (team, tail) {
+        ("FATER", [r#"FATER:AttachTrailer("BugTrailer")"#, "trigger:Deactivate()"]) => {
+            r#"if not vehicle:GetTrailer() then vehicle:AttachTrailer("BugTrailer") end"#
+        }
+        ("TIM" | "HAROLD" | "GEORG", ["trigger:Deactivate()"]) => "",
+        _ => return None,
+    };
+    // Старый сейв уже мог сохранить машину и указатель, но оставить триггер активным.
+    Some(format!(r#"
+local vehicle = GetEntityByName("{team}_vehicle_0")
+if not vehicle then
+    {spawn}
+    {light}
+    vehicle = GetEntityByName("{team}_vehicle_0")
+end
+if vehicle then
+    vehicle:SetSkin({skin})
+    {trailer}
+end
+trigger:Deactivate()
+"#))
+}
+
 /// Скрипт триггера пересаживает игрока (без закомментированного `--`).
 fn swaps_player(script: &str) -> bool {
     script.lines().map(|l| l.split("--").next().unwrap_or("")).any(|l| l.contains("g_Player:AddChild") || l.contains("AddPlayerNewVehicle") || l.contains("CapturePlayerVehicle"))
@@ -3805,6 +3847,7 @@ impl Script {
     /// функцией `trigger<Имя>`, сам триггер — объектом сцены с этим именем.
     fn load_triggers(&mut self, file: &Path) {
         let Ok(doc) = xml::load(file) else { return };
+        let is_r1m1 = self.shared.borrow().world.level_name.eq_ignore_ascii_case("r1m1");
         for t in doc.children_named("trigger") {
             let Some(name) = t.attr("Name") else { continue };
             let mut trigger = Trigger {
@@ -3841,7 +3884,9 @@ impl Script {
                     trigger.events.push((id, e.attr("ObjName").unwrap_or("").to_string()));
                 }
             }
-            if let Some(body) = t.child("script").map(|s| encoding_rs::WINDOWS_1251.encode(&s.text).0.into_owned()) {
+            if let Some(script) = t.child("script") {
+                let body = if is_r1m1 { booster_companion_spawn(name, &script.text) } else { None };
+                let (body, _, _) = encoding_rs::WINDOWS_1251.encode(body.as_deref().unwrap_or(&script.text));
                 let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
                 code.extend_from_slice(&body);
                 code.extend_from_slice(b"\nend");
