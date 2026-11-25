@@ -1211,6 +1211,10 @@ fn collect_scene(node: &xml::Element, game: &Game, terrain: &Terrain, out: &mut 
         let name = obj.attr("Name").unwrap_or("");
         let first = out.len();
         place_prototype(game, proto, name, belong, pos, rot, out, targets);
+        // `SimplePhysicObj::SetScale` применяет NodeScale и к модели, и к формам столкновений.
+        if let (Some(scale), [placement]) = (obj.attr_f32("NodeScale"), &mut out[first..]) {
+            placement.scale = Vec3::splat(scale);
+        }
         // Сейв: сорванный ломаемый объект (`State="1"`) стоит, где упал, и сразу подвижен.
         if obj.child("Runtime").and_then(|r| r.attr("State")).is_some_and(|v| v.trim() == "1") {
             for p in out[first..].iter_mut().filter(|p| p.breakable.is_some()) {
