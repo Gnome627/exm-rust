@@ -1,7 +1,7 @@
 // Трассировка отражений (№209, `raytrace.rs`): луч отражения по ускоряющей структуре сцены (ray query). Вставляется в
-// вариант шейдера моделей только при включённой опции; привязки 15–17 группы 0 есть у устройства с лучами всегда.
+// вариант шейдеров моделей и воды. Привязки группы 0 есть у устройства с лучами всегда.
 @group(0) @binding(15) var rt_scene: acceleration_structure;
-// Меш (запись `custom_index + geometry_index`): x — первый треугольник в `rt_tris`, y — вид (`RT_*`).
+// Запись меша: первый треугольник, флаги, первый набор UV, индекс ячейки текстуры.
 @group(0) @binding(16) var<storage, read> rt_records: array<vec4<u32>>;
 // Треугольник: x — нормаль в осях модели (октаэдр, 2×16 бит), y — цвет текстуры у его середины (RGBA8).
 @group(0) @binding(17) var<storage, read> rt_tris: array<vec2<u32>>;
@@ -9,9 +9,77 @@
 // Земля для точки попадания — тайлы, как в кадре (`terrain.wgsl`: серый тайл × лайтмап × 2).
 @group(0) @binding(18) var rt_tile_index: texture_2d<u32>;
 @group(0) @binding(19) var rt_tiles: texture_2d_array<f32>;
+@group(0) @binding(25) var<storage, read> rt_cutout_uvs: array<RtTriangleUv>;
+@group(0) @binding(26) var<storage, read> rt_cutout_texels: array<u32>;
 
 const RT_PLANT: u32 = 1u;
 const RT_TERRAIN: u32 = 2u;
+const RT_CUTOUT: u32 = 4u;
+const RT_CLAMP_UV: u32 = 8u;
+const RT_CUTOUT_SIZE: u32 = 256u;
+
+struct RtTriangleUv {
+    a: vec2<f32>,
+    b: vec2<f32>,
+    c: vec2<f32>,
+};
+
+fn rt_cutout_color(rec: vec4<u32>, h: RayIntersection) -> vec4<f32> {
+    if (rec.z == 0xFFFFFFFFu) {
+        return unpack4x8unorm(rt_tris[rec.x + h.primitive_index].y);
+    }
+    let tri = rt_cutout_uvs[rec.z + h.primitive_index];
+    let bary = h.barycentrics;
+    let uv = tri.a + bary.x * (tri.b - tri.a) + bary.y * (tri.c - tri.a);
+    let local = select(fract(uv), clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), (rec.y & RT_CLAMP_UV) != 0u);
+    let stride = RT_CUTOUT_SIZE + 2u;
+    let texel = local * f32(RT_CUTOUT_SIZE) + 0.5;
+    let cell = vec2<u32>(texel);
+    let blend = fract(texel);
+    let i = rec.w * stride * stride + cell.y * stride + cell.x;
+    let top = mix(unpack4x8unorm(rt_cutout_texels[i]), unpack4x8unorm(rt_cutout_texels[i + 1u]), blend.x);
+    let bottom = mix(unpack4x8unorm(rt_cutout_texels[i + stride]), unpack4x8unorm(rt_cutout_texels[i + stride + 1u]), blend.x);
+    return mix(top, bottom, blend.y);
+}
+
+struct RtHit {
+    hit: RayIntersection,
+    color: vec3<f32>,
+};
+
+fn rt_first_hit(o: vec3<f32>, d: vec3<f32>, tmax: f32, shadow: bool) -> RtHit {
+    var tmin = 0.0;
+    var rq: ray_query;
+    loop {
+        // В naga 24 нельзя подтвердить кандидат вручную. Продолжаем тот же луч за прозрачным попаданием.
+        rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, tmin, tmax, o, d));
+        rayQueryProceed(&rq);
+        let h = rayQueryGetCommittedIntersection(&rq);
+        if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
+            return RtHit(h, vec3<f32>(0.0));
+        }
+        let rec = rt_records[h.instance_custom_index + h.geometry_index];
+        if ((rec.y & RT_CUTOUT) == 0u) {
+            if (shadow) {
+                return RtHit(h, vec3<f32>(0.0));
+            }
+            return RtHit(h, unpack4x8unorm(rt_tris[rec.x + h.primitive_index].y).rgb);
+        }
+        let color = rt_cutout_color(rec, h);
+        // Тот же порог, что в model_color (AlphaRef оригинала).
+        if (color.a >= 0.39) {
+            return RtHit(h, color.rgb);
+        }
+        tmin = max(h.t, tmin) + max(h.t * 1e-6, 1e-5);
+        if (tmin >= tmax) {
+            var miss = h;
+            miss.kind = RAY_QUERY_INTERSECTION_NONE;
+            return RtHit(miss, vec3<f32>(0.0));
+        }
+    }
+    // Naga требует явный результат и после цикла.
+    return RtHit(rayQueryGetCommittedIntersection(&rq), vec3<f32>(0.0));
+}
 
 fn rt_oct_decode(v: u32) -> vec3<f32> {
     let e = unpack2x16snorm(v);
@@ -25,22 +93,17 @@ fn rt_oct_decode(v: u32) -> vec3<f32> {
 
 // Есть ли преграда от отражённой точки до солнца.
 fn rt_blocked(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> bool {
-    var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, tmax, o, d));
-    rayQueryProceed(&rq);
-    return rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
+    return rt_first_hit(o, d, tmax, true).hit.kind != RAY_QUERY_INTERSECTION_NONE;
 }
 
 // Один луч из `p` вдоль `r`: цвет первого попадания —
-// цвет текстуры треугольника, общий свет погоды и солнце с тенью вторым лучом, фонари, туман по длине пути; земля —
+// цвет текстуры, общий свет погоды и солнце с тенью вторым лучом, фонари, туман по длине пути; земля —
 // лайтмап (в нём её свет и тени). Промах — небо погоды (`sky_env`). Без производных — можно в неоднородном ветвлении.
 fn rt_reflect_sample(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>, water: bool, level: f32) -> vec3<f32> {
     // Начало чуть над поверхностью: иначе луч заденет свой же треугольник (гладкая нормаль круче граней).
     let o = p + vn * 0.04 + r * 0.02;
-    var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, g.trace.x, o, r));
-    rayQueryProceed(&rq);
-    let h = rayQueryGetCommittedIntersection(&rq);
+    let result = rt_first_hit(o, r, g.trace.x, false);
+    let h = result.hit;
     if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
         return sky_env(vec3<f32>(r.x, select(r.y, max(r.y, 0.0), water), r.z), p);
     }
@@ -51,7 +114,7 @@ fn rt_reflect_sample(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>, water: bool, lev
     }
     let rec = rt_records[h.instance_custom_index + h.geometry_index];
     let tri = rt_tris[rec.x + h.primitive_index];
-    var color = unpack4x8unorm(tri.y).rgb;
+    var color = result.color;
     var lit = vec3<f32>(1.0);
     if ((rec.y & RT_TERRAIN) != 0u) {
         // Земля — как в кадре: тайл клетки (мип помельче — без ряби) × лайтмап × 2, тень солнца — вторым лучом (тени

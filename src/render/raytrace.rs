@@ -8,11 +8,10 @@
 //!   Sml301 карты — один. Собираются по мере надобности, не больше `BUILD_TRIS` треугольников за кадр.
 //! - Свойства треугольников для точки попадания (нормаль грани, цвет текстуры у середины) считает один раз
 //!   вычислительный шейдер (`raytrace_attrs.wgsl`) в общий буфер `tris`; запись меша (`records`) — где его треугольники
-//!   и какой он (растение, земля). У листвы (альфа-тест) он же пишет свой список индексов: прозрачные треугольники
-//!   вырождены — ray query naga 24 не умеет принимать попадания по альфе.
+//!   и какой он (растение, земля). У материалов с альфа-тестом сохраняются UV и текстура для проверки попаданий.
 //! - TLAS — каждый кадр из экземпляров ближе дальности луча к камере: статика по своим копиям матриц, подвижные (машины,
 //!   ящики, обломки) — по `dynamic_world`, земля и обрывы. Трава, вода, частицы и дороги (лежат на земле) в лучи не идут.
-//! - Привязки 15–17 группы 0 (`entries`) у устройства с лучами есть всегда (пустой TLAS собран при создании); вариант
+//! - Привязки группы 0 (`entries`) у устройства с лучами есть всегда (пустой TLAS собран при создании); вариант
 //!   шейдера моделей с лучами (`model_source`) — только при включённой опции, обычный кадр их не платит.
 use super::*;
 
@@ -38,6 +37,13 @@ const COLOR_LOD: f32 = 3.0;
 /// Вид меша в записи (`raytrace.wgsl`, `RT_*`).
 const PLANT: u32 = 1;
 const TERRAIN: u32 = 2;
+const CUTOUT: u32 = 4;
+const CLAMP_UV: u32 = 8;
+/// Размер стороны копии текстуры для альфа-теста (`RT_CUTOUT_SIZE`), плюс рамка для билинейной выборки.
+const CUTOUT_SIZE: u32 = 256;
+const CUTOUT_TILE: u32 = CUTOUT_SIZE + 2;
+const CUTOUT_TEXTURE_BYTES: u64 = CUTOUT_TILE as u64 * CUTOUT_TILE as u64 * 4;
+const CUTOUT_UV_BYTES: u64 = 24;
 
 pub fn supported(device: &wgpu::Device) -> bool {
     device.features().contains(FEATURES)
@@ -52,8 +58,8 @@ pub fn mesh_usage(device: &wgpu::Device) -> wgpu::BufferUsages {
     }
 }
 
-/// Привязки 15–19 группы 0 у устройства с лучами: сцена, записи мешей, треугольники, тайлы земли (индекс и массив).
-pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+/// Привязки группы 0 у устройства с лучами.
+pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     let storage = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -76,6 +82,8 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
             count: None,
         },
+        storage(25),
+        storage(26),
     ]
 }
 
@@ -104,12 +112,11 @@ struct Part<'a> {
     kind: u32,
 }
 
-/// Готовая модель: BLAS, первая её запись, когда нужна была в последний раз; отфильтрованные индексы листвы.
+/// Готовая модель: BLAS, первая её запись и кадр последнего использования.
 struct Entry {
     blas: wgpu::Blas,
     base: u32,
     used: u64,
-    _filtered: Vec<wgpu::Buffer>,
 }
 
 /// Ключ модели: буферы индексов мешей и текстуры, из которых запечён цвет треугольников (№229: смена скина даёт
@@ -139,7 +146,11 @@ pub struct RayTrace {
     attrs_layout: wgpu::BindGroupLayout,
     repeat: wgpu::Sampler,
     clamp: wgpu::Sampler,
-    dummy: wgpu::Buffer,
+    cutout_uvs: wgpu::Buffer,
+    cutout_uvs_used: u32,
+    cutout_texels: wgpu::Buffer,
+    cutout_textures: HashMap<(wgpu::TextureView, bool), u32>,
+    copy_cutout: wgpu::ComputePipeline,
     /// Тайлы земли: индекс клеток и массив (`Renderer::terrain_views`).
     tiles: [wgpu::TextureView; 2],
     frame: u64,
@@ -207,6 +218,14 @@ impl RayTrace {
             compilation_options: Default::default(),
             cache: None,
         });
+        let copy_cutout = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("текстуры альфа-теста для лучей"),
+            layout: None,
+            module: &module,
+            entry_point: Some("copy_cutout"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let filtering = |mode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: mode,
@@ -244,7 +263,11 @@ impl RayTrace {
             attrs_layout,
             repeat: filtering(wgpu::AddressMode::Repeat),
             clamp: filtering(wgpu::AddressMode::ClampToEdge),
-            dummy: storage("пустые индексы для лучей", 16),
+            cutout_uvs: storage("UV альфа-теста для лучей", CUTOUT_UV_BYTES * 4096),
+            cutout_uvs_used: 0,
+            cutout_texels: storage("текстуры альфа-теста для лучей", CUTOUT_TEXTURE_BYTES),
+            cutout_textures: HashMap::new(),
+            copy_cutout,
             tiles,
             frame: 0,
             pending: false,
@@ -252,14 +275,15 @@ impl RayTrace {
         }
     }
 
-    /// Привязки 15–19 группы 0.
-    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 5] {
+    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 7] {
         [
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::AccelerationStructure(&self.tlas) },
             wgpu::BindGroupEntry { binding: 16, resource: self.records.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 17, resource: self.tris.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.tiles[0]) },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.tiles[1]) },
+            wgpu::BindGroupEntry { binding: 25, resource: self.cutout_uvs.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 26, resource: self.cutout_texels.as_entire_binding() },
         ]
     }
 
@@ -443,6 +467,8 @@ impl RayTrace {
             self.records_cpu.clear();
             self.records_uploaded = 0;
             self.tris_used = 0;
+            self.cutout_uvs_used = 0;
+            self.cutout_textures.clear();
             self.pending = true;
             return false;
         }
@@ -462,40 +488,62 @@ impl RayTrace {
             rebind = true;
         }
         // Свойства треугольников и BLAS новых моделей.
-        let mut blas_jobs: Vec<(usize, wgpu::Blas, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>, Vec<Option<wgpu::Buffer>>, u32)> = Vec::new();
+        let max_uvs = r.device.limits().max_storage_buffer_binding_size as u64 / CUTOUT_UV_BYTES;
+        let new_uvs: u64 = builds.iter().flat_map(|(_, parts)| parts).filter(|p| p.cutout).map(|p| (p.index_count / 3) as u64).sum();
+        let needed_uvs = (self.cutout_uvs_used as u64 + new_uvs).min(max_uvs);
+        if needed_uvs * CUTOUT_UV_BYTES > self.cutout_uvs.size() {
+            let bigger = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("UV альфа-теста для лучей"),
+                size: needed_uvs.next_power_of_two().min(max_uvs) * CUTOUT_UV_BYTES,
+                usage: self.cutout_uvs.usage(),
+                mapped_at_creation: false,
+            });
+            if self.cutout_uvs_used > 0 {
+                encoder.copy_buffer_to_buffer(&self.cutout_uvs, 0, &bigger, 0, self.cutout_uvs_used as u64 * CUTOUT_UV_BYTES);
+            }
+            self.cutout_uvs = bigger;
+            rebind = true;
+        }
+        let mut blas_jobs: Vec<(usize, wgpu::Blas, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>, u32)> = Vec::new();
         let mut keep_parts: Vec<Vec<Part<'_>>> = Vec::new();
         for (key, parts) in builds {
             let base = self.records_cpu.len() as u32;
             let mut sizes = Vec::with_capacity(parts.len());
-            let mut filtered = Vec::with_capacity(parts.len());
             for p in &parts {
                 let count = p.index_count / 3;
-                self.records_cpu.push([self.tris_used, p.kind, 0, 0]);
-                let out = p.cutout.then(|| {
-                    r.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("индексы листвы для лучей"),
-                        size: (count as u64 * 12).max(16),
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::BLAS_INPUT,
-                        mapped_at_creation: false,
-                    })
-                });
-                self.attributes(r, encoder, p, count, out.as_ref());
+                let mut uv_base = NO_UV;
+                let mut tile = 0;
+                let mut kind = p.kind;
+                if p.cutout {
+                    kind |= CUTOUT;
+                    if p.clamp {
+                        kind |= CLAMP_UV;
+                    }
+                    if (self.cutout_uvs_used as u64 + count as u64) <= max_uvs {
+                        if let Some(index) = self.cutout_texture(r, encoder, p, &mut rebind) {
+                            tile = index;
+                            uv_base = self.cutout_uvs_used;
+                            self.cutout_uvs_used += count;
+                        }
+                    }
+                }
+                self.records_cpu.push([self.tris_used, kind, uv_base, tile]);
+                self.attributes(r, encoder, p, count, uv_base);
                 self.tris_used += count;
                 let vertex_count = (p.vertices.size() / (p.stride as u64 * 4)) as u32;
                 sizes.push(wgpu::BlasTriangleGeometrySizeDescriptor {
                     vertex_format: wgpu::VertexFormat::Float32x3,
                     vertex_count,
-                    index_format: Some(if p.index32 || out.is_some() { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 }),
+                    index_format: Some(if p.index32 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 }),
                     index_count: Some(count * 3),
                     flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
                 });
-                filtered.push(out);
             }
             let blas = r.device.create_blas(
                 &wgpu::CreateBlasDescriptor { label: Some("модель для лучей"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes.clone() },
             );
-            blas_jobs.push((key, blas, sizes, filtered, base));
+            blas_jobs.push((key, blas, sizes, base));
             keep_parts.push(parts);
         }
         if self.records_cpu.len() > self.records_uploaded {
@@ -525,7 +573,7 @@ impl RayTrace {
                 })
             })
             .collect();
-        for (k, blas, _, _, base) in &blas_jobs {
+        for (k, blas, _, base) in &blas_jobs {
             resolved[*k] = Some((blas.handle().unwrap_or(0), *base));
         }
         let count = instances.len();
@@ -556,19 +604,18 @@ impl RayTrace {
             let entries: Vec<wgpu::BlasBuildEntry<'_>> = blas_jobs
                 .iter()
                 .zip(&keep_parts)
-                .map(|((_, blas, sizes, filtered, _), parts)| wgpu::BlasBuildEntry {
+                .map(|((_, blas, sizes, _), parts)| wgpu::BlasBuildEntry {
                     blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(
                         parts
                             .iter()
                             .zip(sizes)
-                            .zip(filtered)
-                            .map(|((p, size), out)| wgpu::BlasTriangleGeometry {
+                            .map(|(p, size)| wgpu::BlasTriangleGeometry {
                                 size,
                                 vertex_buffer: p.vertices,
                                 first_vertex: 0,
                                 vertex_stride: p.stride as u64 * 4,
-                                index_buffer: Some(out.as_ref().unwrap_or(p.indices)),
+                                index_buffer: Some(p.indices),
                                 first_index: Some(0),
                                 transform_buffer: None,
                                 transform_buffer_offset: None,
@@ -587,8 +634,8 @@ impl RayTrace {
             println!("лучи: экземпляров {n}, моделей {}, rebind {rebind}, сбор {:.3} мс, TLAS {:.3} мс, сборка {:.3} мс", self.entries.len(), (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
         }
         let frame = self.frame;
-        for (k, blas, _, filtered, base) in blas_jobs {
-            self.entries.insert(keys[k].clone(), Entry { blas, base, used: frame, _filtered: filtered.into_iter().flatten().collect() });
+        for (k, blas, _, base) in blas_jobs {
+            self.entries.insert(keys[k].clone(), Entry { blas, base, used: frame });
         }
         // Давно не нужные отпускаются (их места в `tris` — нет: до переполнения).
         if self.frame % 120 == 0 {
@@ -597,12 +644,56 @@ impl RayTrace {
         rebind
     }
 
-    /// Свойства треугольников меша (`raytrace_attrs.wgsl`) — в `tris` с `tris_used`; листве — отфильтрованные индексы.
-    fn attributes(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, p: &Part<'_>, count: u32, out: Option<&wgpu::Buffer>) {
+    fn cutout_texture(&mut self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, p: &Part<'_>, rebind: &mut bool) -> Option<u32> {
+        let key = (p.texture.clone(), p.clamp);
+        if let Some(&index) = self.cutout_textures.get(&key) {
+            return Some(index);
+        }
+        let index = self.cutout_textures.len() as u64;
+        let max = r.device.limits().max_storage_buffer_binding_size as u64 / CUTOUT_TEXTURE_BYTES;
+        if index >= max {
+            // Для оставшихся мешей альфа и цвет берутся из запечённой записи треугольника.
+            return None;
+        }
+        let bytes_used = index * CUTOUT_TEXTURE_BYTES;
+        if bytes_used >= self.cutout_texels.size() {
+            let bigger = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("текстуры альфа-теста для лучей"),
+                size: (index + 1).next_power_of_two().min(max) * CUTOUT_TEXTURE_BYTES,
+                usage: self.cutout_texels.usage(),
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(&self.cutout_texels, 0, &bigger, 0, bytes_used);
+            self.cutout_texels = bigger;
+            *rebind = true;
+        }
+        let index = index as u32;
+        let params = [index, 0, 0, 0, 0, 0, (CUTOUT_SIZE as f32).to_bits(), 0];
+        let uniform = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.copy_cutout.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(p.texture) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(if p.clamp { &self.clamp } else { &self.repeat }) },
+                wgpu::BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: self.cutout_texels.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("текстура альфа-теста для лучей"), timestamp_writes: None });
+        pass.set_pipeline(&self.copy_cutout);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(CUTOUT_TILE.div_ceil(8), CUTOUT_TILE.div_ceil(8), 1);
+        self.cutout_textures.insert(key, index);
+        Some(index)
+    }
+
+    /// Свойства треугольников меша и UV для альфа-теста.
+    fn attributes(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, p: &Part<'_>, count: u32, uv_base: u32) {
         if count == 0 {
             return;
         }
-        let params: [u32; 8] = [count, p.stride, p.uv, self.tris_used, p.index32 as u32, out.is_some() as u32, COLOR_LOD.to_bits(), p.detail.is_some() as u32];
+        let params: [u32; 8] = [count, p.stride, p.uv, self.tris_used, p.index32 as u32, uv_base, COLOR_LOD.to_bits(), p.detail.is_some() as u32];
         let uniform = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
         let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -613,7 +704,7 @@ impl RayTrace {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(p.texture) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(if p.clamp { &self.clamp } else { &self.repeat }) },
                 wgpu::BindGroupEntry { binding: 4, resource: self.tris.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: out.unwrap_or(&self.dummy).as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.cutout_uvs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(p.detail.unwrap_or(&r.textures.white)) },
             ],
