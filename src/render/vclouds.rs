@@ -1,9 +1,8 @@
 //! Объёмные облака (флажок «Графики» под «Тенями от облаков», №226, решение пользователя 10.11.2026; у оригинала
 //! облака нарисованы на куполе — `sky.wgsl`).
 //!
-//! С флажком купол — ровный цвет неба, а облака перед ним — объём. И то и другое берётся из той же текстуры неба
-//! погоды (`CloudsTexture` времени суток), что рисует оригинал, и красится тем же цветом неба погоды (`текстура ×
-//! sky × 2`, как купол оригинала):
+//! С флажком купол — ровный цвет неба, а облака перед ним — объём. Освещение берётся из цветов погоды
+//! (`текстура × sky × 2`, как купол оригинала).
 //!
 //! * [`analyze`] делит текстуру на «чистое небо» и «облака» (два кластера цвета, небо — более синий) и строит карту
 //!   [`MAP_SIDE`]²: `a` — покрытие облаками (сколько неба закрыто), `rgb` — цвет облака в этой точке (сама текстура;
@@ -11,8 +10,8 @@
 //!   сплошной слой. Цвет чистого неба ([`Sky::clear`]) — середина кластера неба; средняя облачность задаёт толщину
 //!   слоя ([`Sky::thickness`]). Карта ложится на мир так же, как узор купола (`cloud_map_at` в `globals.wgsl`), и с
 //!   флажком её же читают тени от облаков: тень там, где облако.
-//! * В режиме «Случайно» (№372) берутся средняя облачность и цвет облаков, а карту покрытия задаёт общий для всех
-//!   погод шум. При смене погоды облака сгущаются или редеют на тех же местах и продолжают плыть с ветром.
+//! * В режиме «Случайно» (№380) карта строится из шума и параметров класса погоды. Цвет чистого неба и толщина
+//!   слоя также задаются классом погоды. При переходе облака сгущаются на тех же местах и плывут с ветром.
 //! * Слой облаков — оболочка вокруг купола (та же высота над камерой `clouds.z` и та же кривизна `ATMO_RADIUS`), к краю
 //!   купола растворяется в тумане, как купол. Форма — покрытие карты, вырезанное запечённым объёмным шумом
 //!   ([`noise`]: Перлин — Ворли и Ворли для краёв), шум плывёт вместе с картой (`m_cloudsOffset`).
@@ -260,8 +259,29 @@ fn equalize(v: &mut [f32]) {
     }
 }
 
-/// Карта с теми же средним покрытием и цветом облаков, но со своим расположением облачных полей.
-pub fn random_map(weather: &dds::Texture, sky_seen: f32) -> dds::Texture {
+/// Параметры процедурного слоя для классов погоды из weather.xml.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CloudProfile {
+    #[default]
+    Fair,
+    Fog,
+    Rain,
+    Storm,
+}
+
+impl CloudProfile {
+    pub fn from_class(class: &str) -> Self {
+        match class {
+            "WeatherFoggy" => Self::Fog,
+            "WeatherInclement" => Self::Rain,
+            "WeatherThunderstorm" => Self::Storm,
+            _ => Self::Fair,
+        }
+    }
+}
+
+/// Карта покрытия, облачный слой и цвет купола из профиля погоды и шума.
+pub fn random_map(profile: CloudProfile) -> (dds::Texture, Sky) {
     // Один рисунок на запуск: переходы между погодами меняют покрытие, а не переносят облака в новые места.
     static FIELD: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     let field = FIELD.get_or_init(|| {
@@ -277,19 +297,13 @@ pub fn random_map(weather: &dds::Texture, sky_seen: f32) -> dds::Texture {
         equalize(&mut field);
         field
     });
-    let mut weighted = [0u64; 3];
-    let mut total = 0u64;
-    for p in weather.decode_rgba().chunks_exact(4) {
-        let cover = u64::from(p[3]);
-        total += cover;
-        for i in 0..3 {
-            weighted[i] += u64::from(p[i]) * cover;
-        }
-    }
-    let color = weighted.map(|c| ((c + total / 2) / total.max(1)) as u8);
-    let mean = total as f32 / (255.0 * field.len() as f32);
-    // Пасмурный слой сохраняет базовую плотность из разбора погоды, поверх неё меняется рисунок туч.
-    let base = (OVERCAST_MIN * (1.0 - sky_seen)).min(mean);
+    let (mean, base, color, clear) = match profile {
+        CloudProfile::Fair => (0.30, 0.0, [211, 215, 222], [0.30, 0.49, 0.76]),
+        CloudProfile::Fog => (0.73, 0.48, [158, 161, 166], [0.54, 0.57, 0.61]),
+        CloudProfile::Rain => (0.86, 0.64, [133, 140, 150], [0.46, 0.50, 0.57]),
+        CloudProfile::Storm => (0.93, 0.74, [96, 104, 117], [0.38, 0.43, 0.52]),
+    };
+    let sky = Sky { clear, thickness: THIN + (THICK - THIN) * mean, seen: 1.0 - base };
     let coverage = (mean - base) / (1.0 - base);
     let edge = 0.25 * coverage.min(1.0 - coverage);
     let mut bytes = Vec::with_capacity(field.len() * 4);
@@ -298,7 +312,7 @@ pub fn random_map(weather: &dds::Texture, sky_seen: f32) -> dds::Texture {
         let cover = base + (1.0 - base) * cloud;
         bytes.extend_from_slice(&[color[0], color[1], color[2], (cover * 255.0).round() as u8]);
     }
-    dds::Texture::from_rgba(MAP_SIDE, MAP_SIDE, bytes)
+    (dds::Texture::from_rgba(MAP_SIDE, MAP_SIDE, bytes), sky)
 }
 
 static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -866,20 +880,24 @@ mod tests {
     }
 
     #[test]
-    fn random_coverage_uses_weather_average_without_its_positions() {
-        let weather = |offset| {
-            analyze(&texture(|x, _| if (offset..offset + 16).contains(&x) { [240, 240, 245] } else { [80, 130, 210] }))
-        };
-        let (left, sky) = weather(0);
-        let (right, other_sky) = weather(32);
-        let random = random_map(&left, sky.seen).decode_rgba();
-        let original = left.decode_rgba();
-        assert_ne!(random, original);
-        assert_eq!(random, random_map(&right, other_sky.seen).decode_rgba());
-        let mean = |rgba: &[u8]| rgba.chunks_exact(4).map(|p| f64::from(p[3])).sum::<f64>() / (rgba.len() / 4) as f64;
-        assert!((mean(&random) - mean(&original)).abs() < 1.0);
-        assert!(random.chunks_exact(4).any(|p| p[3] == 0));
-        assert!(random.chunks_exact(4).any(|p| p[3] == 255));
+    fn random_cloud_profiles_share_a_field_and_grow_with_bad_weather() {
+        let (fair, fair_sky) = random_map(CloudProfile::Fair);
+        let clear = fair.decode_rgba();
+        assert_eq!(clear, random_map(CloudProfile::Fair).0.decode_rgba());
+        assert!(clear.chunks_exact(4).any(|p| p[3] == 0));
+        assert!(clear.chunks_exact(4).any(|p| p[3] == 255));
+        let mut previous = clear;
+        let mut thickness = fair_sky.thickness;
+        for profile in [CloudProfile::Fog, CloudProfile::Rain, CloudProfile::Storm] {
+            let (map, sky) = random_map(profile);
+            assert!(sky.thickness > thickness);
+            let rgba = map.decode_rgba();
+            for (cloud, before) in rgba.chunks_exact(4).zip(previous.chunks_exact(4)) {
+                assert!(cloud[3] >= before[3]);
+                assert!(cloud[0] < before[0]);
+            }
+            (previous, thickness) = (rgba, sky.thickness);
+        }
     }
 
     /// Серая текстура без синего неба (пасмурно, дождь) — сплошной слой.

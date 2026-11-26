@@ -8061,16 +8061,14 @@ impl Drive {
                     if let Some(path) = w.lightmap_at(&level.dir, from.0, from.1) {
                         renderer.set_lightmap(&path);
                     }
-                    if let Some(path) = w.clouds_at(game, from.0, from.1) {
-                        renderer.set_clouds(&path, dome, false);
-                    }
+                    let profile = render::CloudProfile::from_class(&w.kinds[from.0].class);
+                    renderer.set_clouds(w.clouds_at(game, from.0, from.1).as_deref(), profile, dome, false);
                 }
                 if let Some(path) = w.lightmap_at(&level.dir, to.0, to.1) {
                     renderer.fade_lightmap(&path);
                 }
-                if let Some(path) = w.clouds_at(game, to.0, to.1) {
-                    renderer.set_clouds(&path, dome, true);
-                }
+                let profile = render::CloudProfile::from_class(&w.kinds[to.0].class);
+                renderer.set_clouds(w.clouds_at(game, to.0, to.1).as_deref(), profile, dome, true);
                 self.smooth_drawn = Some(key);
             }
         } else {
@@ -8090,9 +8088,8 @@ impl Drive {
                     renderer.set_lightmap(&path);
                 }
             }
-            if let Some(path) = w.clouds(game) {
-                renderer.set_clouds(&path, w.sky_dome(self.sky_dome_base), fading);
-            }
+            let profile = render::CloudProfile::from_class(&w.kinds[w.current].class);
+            renderer.set_clouds(w.clouds(game).as_deref(), profile, w.sky_dome(self.sky_dome_base), fading);
             if let Some(path) = w.stars(game) {
                 renderer.set_stars(&path);
             }
