@@ -5552,7 +5552,7 @@ mod tests {
     fn gadget_reload_survives_passage() {
         use crate::affix::RECHARGING_TIME;
         let (game, mut script) = r1m1();
-        let (car, gun, base, slot, spare) = {
+        let (car, gun, gun_slot, base, slot, spare) = {
             let mut sh = script.shared.borrow_mut();
             let w = &mut sh.world;
             let car = w.player_vehicle().unwrap();
@@ -5563,7 +5563,7 @@ mod tests {
                 let obj = w.create(&p);
                 w.set_part(car, &slot, Some(obj));
             }
-            let gun = w.parts_of(car).into_iter().find(|(s, _)| s.contains("GUN")).unwrap().1;
+            let (gun_slot, gun) = w.parts_of(car).into_iter().find(|(s, _)| s.contains("GUN")).unwrap();
             let base = crate::affix::get(w, gun, RECHARGING_TIME);
             // Номер второго гаджета (в кузове) меньше: при загрузке сцены он читается раньше установленного.
             let spare = w.create("cooling_system_guns");
@@ -5571,7 +5571,7 @@ mod tests {
             let g = w.create("cooling_system_guns");
             let slot = crate::gadgets::valid_slot(w, car, g, None).unwrap();
             assert!(crate::gadgets::add(w, car, g, slot));
-            (car, gun, base, slot, spare)
+            (car, gun, gun_slot, base, slot, spare)
         };
         // Сейв и загрузка (машина игрока с частями и гаджетом) — мир заново.
         let dir1 = game.root.join("data/maps/r1m1");
@@ -5604,10 +5604,18 @@ mod tests {
             let w = &mut sh.world;
             assert_eq!(crate::gadgets::in_slot(w, car, slot), Some(spare), "снятый в кузов гаджет не встаёт в гнездо после загрузки");
             assert!(w.repos[&car].items.iter().any(|it| it.obj == old), "снятый — в кузове");
-            let gun_slot = w.get(gun).unwrap().slot.clone().unwrap();
             w.set_part(car, &gun_slot, None);
             let after = crate::affix::get(w, gun, RECHARGING_TIME);
             assert!((after - base).abs() < 1e-3, "снятое после загрузки: {base} -> {after}");
+            assert!(w.add_thing(car, gun));
+        }
+        reload(&mut script);
+        {
+            let mut sh = script.shared.borrow_mut();
+            let w = &mut sh.world;
+            assert!(w.repos[&car].items.iter().any(|it| it.obj == gun));
+            let after = crate::affix::get(w, gun, RECHARGING_TIME);
+            assert!((after - base).abs() < 1e-3, "снятое орудие из второго сейва: {base} -> {after}");
             w.set_part(car, &gun_slot, Some(gun));
         }
         let passed = script.leave_map("r1m2").expect("игрок уезжает");

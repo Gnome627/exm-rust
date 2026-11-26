@@ -967,9 +967,13 @@ pub fn write_props(w: &World, id: i32, n: &mut Element) {
         if !matches!(e.kind, Kind::Vehicle(_)) {
             if (cur - max).abs() > 0.001 || (max - def).abs() > 0.001 {
                 n.set("Durability", format!("{cur:.3}"));
+            } else {
+                n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("Durability"));
             }
             if (max - def).abs() > 0.001 {
                 n.set("MaxDurability", format!("{max:.3}"));
+            } else {
+                n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("MaxDurability"));
             }
         }
     }
@@ -979,9 +983,13 @@ pub fn write_props(w: &World, id: i32, n: &mut Element) {
         if name.is_empty() {
             continue;
         }
-        let def = crate::affix::default(w, &e.prototype, pid).map_or(f32::NAN, |d| d.0);
-        if (v - def).abs() > 0.0001 {
-            n.set(name, format!("{v:.3}"));
+        if let Some((def, _)) = crate::affix::default(w, &e.prototype, pid) {
+            // Узел из предыдущего сейва может хранить значение до снятия гаджета.
+            if (v - def).abs() > 0.0001 {
+                n.set(name, format!("{v:.3}"));
+            } else {
+                n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            }
         }
     }
     if p.applied {
