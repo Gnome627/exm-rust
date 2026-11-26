@@ -142,6 +142,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("netplayers.triggers", "Активация триггеров гостями"),
     ("netplayers.in_game", "в игре"),
     ("netplayers.off", "отключён"),
+    ("netplayers.kick", "Выгнать"),
     // Подключение гостя.
     ("net.connecting", "Подключение к хосту…"),
     ("net.rejected", "Хост отказал: {text}"),
@@ -156,6 +157,8 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("net.left", "{nick} отключился"),
     // №285: сбои связи и гибель — важными сообщениями (`ImportantFadingMsg`).
     ("net.host_quit", "Хост завершил сетевую игру."),
+    ("net.kicked", "Хост отключил вас от сетевой игры."),
+    ("net.player_kicked", "Хост отключил игрока {nick}."),
     ("net.host_lost", "Связь с хостом потеряна."),
     ("net.player_lost", "Связь с игроком {nick} потеряна."),
     ("net.died", "{nick} погиб."),

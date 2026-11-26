@@ -537,6 +537,7 @@ impl Drive {
                 // Тайм-аут — сбой связи, важным (№285); ушёл сам — обычным.
                 match why {
                     net::Gone::Quit => self.net_message(trf("net.left", &[("nick", &p.nick)])),
+                    net::Gone::Kicked => self.net_message(trf("net.player_kicked", &[("nick", &p.nick)])),
                     net::Gone::Timeout => self.net_message_important(trf("net.player_lost", &[("nick", &p.nick)])),
                 }
                 self.drop_ghost(p.id);
@@ -544,6 +545,7 @@ impl Drive {
             net::Event::Disconnected(why) => {
                 self.net_message_important(tr(match why {
                     net::Gone::Quit => "net.host_quit",
+                    net::Gone::Kicked => "net.kicked",
                     net::Gone::Timeout => "net.host_lost",
                 }).to_string());
                 for g in &mut self.ghosts {

@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.17.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.17.1";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1125,11 +1125,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                         }
                     }
-                    if let Some(n) = net.as_mut() {
-                        menu.set_net_players(game, n.roster());
-                    }
                     menu.net_guest = net.as_ref().is_some_and(|n| !n.session.is_host());
                     menu.net_host = net.as_ref().is_some_and(|n| n.session.is_host());
+                    menu.set_net_players(game, net.as_mut().map(|n| n.roster()).unwrap_or_default());
                     if net.as_mut().is_some_and(|n| n.take_reset()) {
                         if let Some(n) = net.as_ref() {
                             match net_save(game, &drive, &mut renderer, &camera, n).and_then(|dir| netsave::write_lineage(&dir, n.session.previous_lineage())) {
@@ -1170,6 +1168,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 }
                             }
                             ui::menu::Act::CoopCancel => join = None,
+                            ui::menu::Act::KickGuest(id) => {
+                                if let Some(n) = net.as_mut() {
+                                    n.kick_guest(id);
+                                }
+                            }
                             ui::menu::Act::Respawn => {
                                 if let Some(n) = net.take().filter(|n| !n.session.is_host()) {
                                     // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
@@ -2350,9 +2353,9 @@ impl App {
         }
         let Some(menu) = self.menu.as_mut() else { return };
         let roster = self.net.as_mut().map(|n| n.roster()).unwrap_or_default();
-        menu.set_net_players(&self.game, roster);
         menu.net_guest = self.net.as_ref().is_some_and(|n| !n.session.is_host());
         menu.net_host = self.net.as_ref().is_some_and(|n| n.session.is_host());
+        menu.set_net_players(&self.game, roster);
         // Гость: хост сменил мир — своё в сетевое сохранение, мир хоста — заново (`Join::reload`).
         if self.net.as_mut().is_some_and(|n| n.take_reset()) {
             if let (Some(n), Some(st)) = (self.net.as_ref(), self.state.as_mut()) {
@@ -2443,6 +2446,11 @@ impl App {
                     }
                 }
                 ui::menu::Act::CoopCancel => self.join = None,
+                ui::menu::Act::KickGuest(id) => {
+                    if let Some(n) = self.net.as_mut() {
+                        n.kick_guest(id);
+                    }
+                }
                 ui::menu::Act::Respawn => {
                     if let Some(n) = self.net.take().filter(|n| !n.session.is_host()) {
                         // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.

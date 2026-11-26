@@ -28,6 +28,7 @@ pub(super) struct NetPlayersWnd {
     pub(super) list: Option<usize>,
     pub(super) bar: ScrollBar,
     rows: Vec<(usize, f32)>,
+    pub(super) kick_buttons: HashMap<usize, crate::net::NetId>,
 }
 
 impl NetPlayersWnd {
@@ -36,7 +37,7 @@ impl NetPlayersWnd {
         w.parent = None;
         let wnd = ui.wnds.len();
         ui.wnds.push(w);
-        NetPlayersWnd { wnd, list: None, bar: ScrollBar::default(), rows: Vec::new() }
+        NetPlayersWnd { wnd, list: None, bar: ScrollBar::default(), rows: Vec::new(), kick_buttons: HashMap::new() }
     }
 }
 
@@ -49,6 +50,9 @@ impl Menu {
     /// Окно игроков заново — после раскладки меню (`gm` — её окно, уже на месте): той же высоты, слева через `gap()`.
     pub(super) fn layout_net_players(&mut self) {
         let nw = self.net.wnd;
+        for (id, _) in self.net.kick_buttons.drain() {
+            self.widgets.remove(&id);
+        }
         for c in self.ui.wnds[nw].children.clone() {
             self.widgets.remove(&c);
             self.ui.detach(c);
@@ -103,6 +107,9 @@ impl Menu {
         self.net.bar.set_content(list_h, n * row_step() - 6.0);
         self.net.bar.set_pos(pos);
         let row_w = if self.net.bar.enabled() { base_w - self.scroll_pane.as_ref().map_or(0.0, |p| p.width()) - 6.0 } else { base_w };
+        let kick = tr("netplayers.kick");
+        let (kick_w, kick_h) = self.ui.measure(kick, 0, 0, 0.0);
+        let (kick_w, kick_h) = (kick_w + gap(), kick_h + gap() * 0.5);
         // Строка: портрет слева, справа ник и под ним идентификатор со статусом.
         for (i, (nick, pid, on, avatar)) in self.net_players.clone().into_iter().enumerate() {
             let top = i as f32 * row_step();
@@ -113,9 +120,21 @@ impl Menu {
             let text_y = top + (face() - th * 2.0 - 4.0) * 0.5;
             let (a, _) = label(self, format!("{gray}{nick}"), face() + 10.0, text_y, list);
             let (b, _) = label(self, format!("{gray}({pid}) — {status}"), face() + 10.0, text_y + th + 4.0, list);
+            let mut text_right = row_w;
+            // Список сессии начинает хост, остальные строки могут быть отключены.
+            if let Some(guest) = crate::net::NetId::parse(&pid).filter(|_| self.net_host && i != 0 && on) {
+                let x = row_w - kick_w;
+                let mut button = blank("ButtonWnd", Rect::new(x, top + (face() - kick_h) * 0.5, kick_w, kick_h), 0x43E00 | WS_NOFRAME, "PaneBtnGray1");
+                button.format = text::TF_CENTER;
+                let id = self.ui.add(button, list);
+                self.ui.move_first(list, id);
+                self.widgets.insert(id, Widget { kind: Kind::Button, caption: kick.into(), images: None, id: 0 });
+                self.net.kick_buttons.insert(id, guest);
+                text_right = x - 6.0;
+            }
             for id in [a, b] {
                 let r = &mut self.ui.wnds[id].bounds;
-                r.w = r.w.min(row_w - face() - 10.0);
+                r.w = r.w.min((text_right - r.x).max(0.0));
             }
         }
         // Все дети области — окна строк (с портретами); места без прокрутки — для `net_scroll_apply`.
@@ -239,6 +258,26 @@ mod tests {
     }
 
     /// Длинный список — полоса: колесо и кнопка вниз сдвигают строки, сдвиг держится при обновлении списка.
+    #[test]
+    fn only_host_can_click_kick_for_connected_guest() {
+        let (game, mut m) = menu();
+        m.start_game();
+        m.net_host = true;
+        m.set_net_players(&game, players(3));
+        m.open_game_menu(&game, "main");
+        let guest = crate::net::NetId::parse("ID01").unwrap();
+        assert_eq!(m.net.kick_buttons.len(), 1);
+        let (&button, &target) = m.net.kick_buttons.iter().next().unwrap();
+        assert_eq!(target, guest);
+        click(&mut m, &game, button);
+        assert_eq!(m.take_acts(), vec![Act::KickGuest(guest)]);
+        m.net_guest = true;
+        m.net_host = false;
+        m.layout_net_players();
+        assert!(m.net.kick_buttons.is_empty());
+        let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
     #[test]
     fn net_players_list_scrolls() {
         let (game, mut m) = menu();

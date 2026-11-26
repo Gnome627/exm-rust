@@ -120,6 +120,7 @@
 	<string id="netplayers.triggers" value="Guests activate triggers" />
 	<string id="netplayers.in_game" value="in game" />
 	<string id="netplayers.off" value="disconnected" />
+	<string id="netplayers.kick" value="Kick" />
 	<string id="net.connecting" value="Connecting to host…" />
 	<string id="net.rejected" value="Host refused: {text}" />
 	<string id="net.closed" value="Connection to host lost." />
@@ -131,6 +132,8 @@
 	<string id="net.joined" value="{nick} has joined your journey" />
 	<string id="net.left" value="{nick} disconnected" />
 	<string id="net.host_quit" value="The host has ended the network game." />
+	<string id="net.kicked" value="The host has removed you from the network game." />
+	<string id="net.player_kicked" value="The host removed {nick} from the game." />
 	<string id="net.host_lost" value="Connection to the host lost." />
 	<string id="net.player_lost" value="Connection to {nick} lost." />
 	<string id="net.died" value="{nick} died." />

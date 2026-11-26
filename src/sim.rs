@@ -122,6 +122,14 @@ impl Net {
         self.session.world_reset(restore);
     }
 
+    pub fn kick_guest(&mut self, id: net::NetId) {
+        if let Some(event) = self.session.kick(id) {
+            self.left = true;
+            self.gone.push(id);
+            self.queued.push(event);
+        }
+    }
+
     /// Часы сессии, секунды.
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
