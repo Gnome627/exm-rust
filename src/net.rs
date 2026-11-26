@@ -392,6 +392,7 @@ pub enum Message {
     Left(PlayerInfo),
     Ping,
     Bye,
+    Kick,
     Outfit(Outfit),
     Damage(Damage),
     DamageAck { epoch: u32, seq: u32 },
@@ -489,6 +490,7 @@ const T_SAVE_RELEASE_ACK: u8 = 36;
 const T_TRADE_ACK: u8 = 37;
 const T_DAMAGE_ACK: u8 = 38;
 const T_TOOK: u8 = 39;
+const T_KICK: u8 = 40;
 
 /// Свойств одной части в `Outfit`, групп мешей и дымов в `Wear` — не больше стольких.
 const MAX_PROPS: usize = 40;
@@ -997,6 +999,7 @@ impl Message {
             }
             Message::Ping => Out::new(T_PING).0,
             Message::Bye => Out::new(T_BYE).0,
+            Message::Kick => Out::new(T_KICK).0,
             Message::SnapReq { nonce } => {
                 let mut o = Out::new(T_SNAP_REQ);
                 o.u32(*nonce);
@@ -1356,6 +1359,7 @@ impl Message {
             T_LEFT => Message::Left(i.player()?),
             T_PING => Message::Ping,
             T_BYE => Message::Bye,
+            T_KICK => Message::Kick,
             T_SNAP_REQ => Message::SnapReq { nonce: i.u32()? },
             T_SNAP_INFO => Message::SnapInfo { nonce: i.u32()?, size: i.u32()?, ops: i.u32()? },
             T_SNAP_GET => Message::SnapGet { nonce: i.u32()?, index: i.u32()? },
@@ -1486,6 +1490,7 @@ impl Message {
 pub enum Gone {
     /// Ушёл сам (`Bye`).
     Quit,
+    Kicked,
     /// Замолчал дольше тайм-аута.
     Timeout,
 }
@@ -2317,6 +2322,20 @@ impl Session {
         }
     }
 
+    /// Хост отключает гостя, используя тот же путь очистки, что при выходе.
+    pub fn kick(&mut self, id: NetId) -> Option<Event> {
+        if !self.host || self.state == State::Closed {
+            return None;
+        }
+        let i = self.peers.iter().position(|p| p.info.id == id && p.info.slot != 0)?;
+        let addr = self.peers[i].addr?;
+        let now = Instant::now();
+        self.send_repeated(addr, &Message::Kick, now);
+        let mut events = Vec::new();
+        self.drop_peer(i, now, &mut events, Gone::Kicked);
+        events.pop()
+    }
+
     /// Принять всё, что пришло, и сделать то, что пора по времени (повторы, `Ping`, тайм-ауты). Зовётся каждый шаг.
     pub fn poll(&mut self) -> Vec<Event> {
         self.poll_at(Instant::now())
@@ -2630,7 +2649,7 @@ impl Session {
                 events.push(Event::BusyReq(self.peers[i].info.id, key));
             }
             // Ответы хоста хосту не нужны, катсцену и итог сюжета шлёт только хост.
-            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } | Message::Turrets(_) | Message::Ask { .. } | Message::SaveRequest { .. } | Message::SaveAck { .. } | Message::SaveRelease { .. } | Message::TradeAck { .. } | Message::DamageAck { .. } => {}
+            Message::Welcome { .. } | Message::Reject { .. } | Message::Joined(_) | Message::Left(_) | Message::Cine(_) | Message::SnapInfo { .. } | Message::SnapChunk { .. } | Message::WorldReset { .. } | Message::World { .. } | Message::BusyList { .. } | Message::PassWait(_) | Message::Place(_) | Message::Ops { .. } | Message::Turrets(_) | Message::Ask { .. } | Message::SaveRequest { .. } | Message::SaveAck { .. } | Message::SaveRelease { .. } | Message::TradeAck { .. } | Message::DamageAck { .. } | Message::Kick => {}
         }
     }
 
@@ -2748,10 +2767,11 @@ impl Session {
                     events.push(Event::Turrets(list));
                 }
             }
-            Message::Bye => {
+            Message::Bye | Message::Kick => {
                 if self.state == State::Connected || self.state == State::Connecting {
                     self.state = State::Closed;
-                    events.push(Event::Disconnected(Gone::Quit));
+                    let why = if matches!(msg, Message::Kick) { Gone::Kicked } else { Gone::Quit };
+                    events.push(Event::Disconnected(why));
                 }
             }
             Message::SnapInfo { nonce, size, ops } => {
@@ -3338,6 +3358,27 @@ mod tests {
         drop(c);
         let ev = pump(&mut [&mut host, &mut b], 60);
         assert!(ev[0].contains(&Event::Left(info(1, "Вера", "VERA"), Gone::Quit)));
+    }
+
+    #[test]
+    fn host_kick_disconnects_only_selected_guest() {
+        let mut host = Session::host(0, "secret", "Хост", id("HOST")).unwrap();
+        let addr = format!("127.0.0.1:{}", host.local_port());
+        let mut a = Session::join(&addr, "secret", "Анна", id("ANNA")).unwrap();
+        let mut b = Session::join(&addr, "secret", "Борис", id("BORS")).unwrap();
+        pump(&mut [&mut host, &mut a, &mut b], 100);
+
+        assert!(a.kick(id("BORS")).is_none());
+        assert!(host.kick(id("HOST")).is_none());
+        let player = host.players().find(|p| p.id == id("ANNA")).unwrap().clone();
+        assert_eq!(host.kick(player.id), Some(Event::Left(player.clone(), Gone::Kicked)));
+        assert!(host.kick(player.id).is_none());
+        let ev = pump(&mut [&mut host, &mut a, &mut b], 60);
+        assert_eq!(ev[1], vec![Event::Disconnected(Gone::Kicked)]);
+        assert!(ev[2].contains(&Event::Left(player, Gone::Quit)));
+        assert_eq!(a.state(), State::Closed);
+        assert_eq!(b.state(), State::Connected);
+        assert_eq!(host.players().count(), 2);
     }
 
     #[test]

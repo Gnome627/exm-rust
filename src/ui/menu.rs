@@ -52,6 +52,7 @@ pub enum Act {
     Coop(CoopStart),
     /// Гость отменил подключение (кнопка окна хода подключения).
     CoopCancel,
+    KickGuest(crate::net::NetId),
     /// Гость возрождается после гибели (`MULTYPLAYER-TODO.md`, «Респавн»): мир хоста заново, Bug01 и 100 монет.
     Respawn,
 }
@@ -2616,7 +2617,13 @@ impl Menu {
             Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(game, false),
             Some(Top::Difficulty) if name == "btnAvatar" => self.show(game, Top::Avatar),
             Some(Top::Avatar) => self.avatar_click(&name),
-            Some(Top::Game) => self.game_click(game, id, item_id),
+            Some(Top::Game) => {
+                if let Some(guest) = self.net.kick_buttons.get(&id) {
+                    self.acts.push(Act::KickGuest(*guest));
+                } else {
+                    self.game_click(game, id, item_id);
+                }
+            }
             Some(Top::Options) => self.options_click(game, &name),
             Some(t @ (Top::Save | Top::Load)) => match name.as_str() {
                 "btnExit" => self.close_ls(game, t),

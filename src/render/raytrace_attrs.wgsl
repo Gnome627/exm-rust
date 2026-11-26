@@ -1,28 +1,32 @@
 // Трассировка отражений (№209, `raytrace.rs`): свойства треугольников меша для точки попадания луча — нормаль грани и
-// цвет текстуры у середины треугольника (мип помельче: средний цвет места, а не одна точка). У листвы (альфа-тест)
-// ещё и свой список индексов: прозрачные у середины треугольники вырождаются, и луч проходит сквозь кроны, как взгляд.
+// цвет текстуры у середины треугольника. Для альфа-теста сохраняем UV вершин, чтобы луч мог прочитать текстуру в точке попадания.
 struct Params {
     // Треугольников; вершина — сколько f32; начало uv в вершине (`NO_UV` — нет); первый треугольник в `tris`;
-    // индексы 32-битные (1) или 16-битные (0); писать отфильтрованные индексы (1); мип выборки цвета; шейдер Skinned
+    // индексы 32-битные (1) или 16-битные (0); начало UV (NO_UV — нет); мип выборки цвета; шейдер Skinned
     // (1): краска диффуза под картой деталей `detail`, как в `model.wgsl` (№229).
     count: u32,
     stride: u32,
     uv: u32,
     base: u32,
     index32: u32,
-    leaves: u32,
+    cutout_base: u32,
     lod: f32,
     skinned: u32,
 };
 const NO_UV: u32 = 0xFFFFFFFFu;
-const CUTOUT_ALPHA: f32 = 0.4;
+
+struct TriangleUv {
+    a: vec2<f32>,
+    b: vec2<f32>,
+    c: vec2<f32>,
+};
 
 @group(0) @binding(0) var<storage, read> vertices: array<f32>;
 @group(0) @binding(1) var<storage, read> indices: array<u32>;
 @group(0) @binding(2) var tex: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var<storage, read_write> tris: array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> filtered: array<u32>;
+@group(0) @binding(5) var<storage, read_write> cutout_uvs: array<TriangleUv>;
 @group(0) @binding(6) var<uniform> params: Params;
 @group(0) @binding(7) var detail: texture_2d<f32>;
 
@@ -77,10 +81,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     tris[params.base + t] = vec2<u32>(oct_encode(n), pack4x8unorm(color));
-    if (params.leaves != 0u) {
-        let keep = color.a >= CUTOUT_ALPHA;
-        filtered[t * 3u] = ia;
-        filtered[t * 3u + 1u] = select(ia, ib, keep);
-        filtered[t * 3u + 2u] = select(ia, ic, keep);
+    if (params.cutout_base != NO_UV) {
+        cutout_uvs[params.cutout_base + t] = TriangleUv(uv(ia), uv(ib), uv(ic));
     }
+}
+
+@group(0) @binding(8) var<storage, read_write> cutouts: array<u32>;
+
+@compute @workgroup_size(8, 8)
+fn copy_cutout(@builtin(global_invocation_id) id: vec3<u32>) {
+    // Этот проход получает номер копии в count и её размер в lod.
+    let tile = u32(params.lod) + 2u;
+    if (any(id.xy >= vec2<u32>(tile))) {
+        return;
+    }
+    // Рамка шириной в тексель сохраняет фильтрацию у края исходной текстуры, включая повтор UV.
+    let uv = (vec2<f32>(id.xy) - 0.5) / params.lod;
+    let dim = vec2<f32>(textureDimensions(tex));
+    let lod = max(0.0, log2(max(dim.x, dim.y) / params.lod));
+    let index = params.count * tile * tile + id.y * tile + id.x;
+    cutouts[index] = pack4x8unorm(textureSampleLevel(tex, samp, uv, lod));
 }
