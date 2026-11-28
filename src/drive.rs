@@ -8125,6 +8125,7 @@ impl Drive {
             map_sun: w.map_sun_dir(),
             shadows,
             shadow_transparency,
+            sky_shadow_transparency: w.sky_shadow_transparency(),
             fog_reduce: w.fog_reduce(),
             clouds_offset: w.clouds_drawn(self.physics.render_alpha),
             stars: w.stars_alpha(),

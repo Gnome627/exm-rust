@@ -9,7 +9,7 @@ struct Globals {
     diffuse: vec4<f32>,
     // rgb — цвет тумана погоды, w — дальность отрисовки с текущей камеры.
     fog: vec4<f32>,
-    sky: vec4<f32>,
+    sky: vec4<f32>, // rgb — цвет неба, a — ShadowTransparency / 128 для контактного затенения.
     // x — сторона мира, y — сторона сетки тайлов, z и w — начало и конец тумана
     params: vec4<f32>,
     // Дальние границы каскадов теней по глубине: [0] — каскады 0–3, [1] — x каскад 4, y — сколько каскадов, z — конец
@@ -167,10 +167,9 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
 }
 
-// Лайтмап уже содержит рассеянный свет. Оцениваем его по цвету неба и ограничиваем
-// рассеянной долей лайтмапа, чтобы затенение не гасило прямой свет.
+// Тень от неба по лайтмапу. Её сила по погоде не зависит от видимости солнечных каскадов.
 fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f32) -> vec3<f32> {
-    if (g.ao.x <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
+    if (g.ao.x <= 0.0 || g.sky.a <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
         return lit;
     }
     // Грунт неподвижен, поэтому выбираем только по проекции в камеру карты AO.
@@ -187,12 +186,12 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f
     if (taps.y < 0.05) {
         return lit;
     }
-    let visibility = pow(clamp(taps.x / taps.y, 0.0, 1.0), g.ao.x);
-    let direct_share = select(0.0, clamp(g.weather.y, 0.0, 1.0), g.weather.z > 0.5);
+    // При типичных для дождя 35/128 видимость возводится примерно в квадрат.
+    let visibility = pow(clamp(taps.x / taps.y, 0.0, 1.0), g.ao.x * g.sky.a * 8.0);
     // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
     // тёмный цвет грозовых облаков сам по себе не означает, что рассеянного света нет.
     let sky_tint = g.sky.rgb / max(max(g.sky.r, g.sky.g), max(g.sky.b, 1.0e-3));
-    let sky = min(baked * (1.0 - direct_share), lit) * sky_tint;
+    let sky = min(baked, lit) * sky_tint;
     return lit - sky * (1.0 - visibility);
 }
 

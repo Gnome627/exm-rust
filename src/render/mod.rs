@@ -205,6 +205,7 @@ pub struct Look {
     pub shadows: bool,
     /// `ShadowTransparency` погоды (0…128 и больше).
     pub shadow_transparency: f32,
+    pub sky_shadow_transparency: f32,
     /// Во сколько раз погода сокращает туман (`reduceDistFactor`).
     pub fog_reduce: f32,
     pub clouds_offset: f32,
@@ -1599,7 +1600,7 @@ impl Renderer {
             ambient: light.ambient.extend(1.0).into(),
             diffuse: light.diffuse.extend(1.0).into(),
             fog: light.fog.extend(fog.1).into(),
-            sky: light.sky.extend(1.0).into(),
+            sky: light.sky.extend(23.0 / 128.0).into(),
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
             splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], SHADOW_SIZE as f32]],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
@@ -2292,7 +2293,7 @@ impl Renderer {
         self.globals.plant = look.plant.extend(1.0).into();
         self.globals.specular = look.specular.extend(1.0).into();
         self.globals.fog = look.fog.extend(self.globals.fog[3]).into();
-        self.globals.sky = look.sky.extend(1.0).into();
+        self.globals.sky = look.sky.extend((look.sky_shadow_transparency / 128.0).max(0.0)).into();
         self.calm_light = look.calm;
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
