@@ -34,6 +34,17 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alph
     return out;
 }
 
+fn dome_cloud_amount(tex: vec3<f32>) -> f32 {
+    let hi = max(max(tex.r, tex.g), tex.b);
+    let saturation = (hi - min(min(tex.r, tex.g), tex.b)) / max(hi, 0.001);
+    // Ясное небо r1m1 — насыщенность около 0,55, дождевые тучи и белые облака — до 0,2.
+    return 1.0 - smoothstep(0.2, 0.45, saturation);
+}
+
+fn sun_tint() -> vec3<f32> {
+    return g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
+}
+
 // Солнце (опция движка, у оригинала его нет): диск и ореол по направлению света погоды, цветом её солнечного
 // света. Облака купола его закрывают по своей цветности: голубое небо насыщенное, облако — серое или белое
 // (насыщенность мала); за облаком диск почти пропадает, ореол слабеет втрое — пятно света сквозь облако.
@@ -49,15 +60,21 @@ fn sun(dir: vec3<f32>, tex: vec3<f32>) -> vec4<f32> {
     let rise = smoothstep(0.0, 0.12, s.y);
     let disc = smoothstep(0.99975, 0.99988, c);
     let glow = pow(c, 900.0) * 0.8 + pow(c, 60.0) * 0.18;
-    let hi = max(max(tex.r, tex.g), tex.b);
-    let saturation = (hi - min(min(tex.r, tex.g), tex.b)) / max(hi, 0.001);
-    // Пороги сняты с кадров r1m1: ясное небо — насыщенность ~0,55, дождевые тучи и белые облака — 0,2 и ниже.
-    let cloud = 1.0 - smoothstep(0.2, 0.45, saturation);
+    let cloud = dome_cloud_amount(tex);
     // Сила солнца от рендера: 1, в ненастье 0,35.
     let strength = (disc * (1.0 - cloud * 0.92) + glow * (1.0 - cloud * 0.7)) * g.options.y * rise;
     // Цвет света погоды, доведённый до яркости 1: на закате — тёплый, днём — почти белый.
-    let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
-    return vec4<f32>(mix(tint, vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
+    return vec4<f32>(mix(sun_tint(), vec3<f32>(1.0), disc * 0.6) * strength, clamp(strength, 0.0, 1.0));
+}
+
+// Рассеяние света внутри облака. Слагаемое пропорционально непрозрачности и видно даже при скрытом диске.
+// Широкая подсветка с мягкой серединой сохраняет детали тучи, а её яркость ограничена цветом солнечного света.
+fn cloud_sunlight(color: vec3<f32>, opacity: f32, dir: vec3<f32>) -> vec3<f32> {
+    let sun_dir = normalize(g.sun.xyz);
+    let daylight = smoothstep(0.0, 0.12, sun_dir.y) * (1.0 - g.blend.y);
+    let c = max(dot(normalize(dir), sun_dir), 0.0);
+    let glow = (0.22 * pow(c, 24.0) + 0.10 * pow(c, 100.0)) * daylight;
+    return max(sun_tint() * opacity - color, vec3<f32>(0.0)) * glow;
 }
 
 // Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Основная камера — карта облаков прохода
@@ -107,7 +124,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         // Купол — ровный цвет чистого неба текстуры погоды, облака — перед ним; солнце — за облаками.
         let c = vol_clouds(in);
         let s = sun(in.dir, vec3<f32>(0.0, 0.0, 1.0));
-        let color = (g.vsky.rgb * g.sky.rgb * 2.0 + s.rgb) * c.a + c.rgb;
+        let color = (g.vsky.rgb * g.sky.rgb * 2.0 + s.rgb) * c.a + c.rgb + cloud_sunlight(c.rgb, 1.0 - c.a, in.dir);
         let a = max(in.alpha, s.a * c.a);
         if (g.fog_opts.x > 0.5) {
             return vec4<f32>(sky_fog(color, in.dir, a), 1.0);
@@ -117,10 +134,13 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let tex =mix(textureSample(clouds_prev, clouds_sampler, in.uv).rgb, textureSample(clouds, clouds_sampler, in.uv).rgb, g.blend.x);
     let s = sun(in.dir, tex);
     let a = max(in.alpha, s.a);
+    let base = tex * g.sky.rgb * 2.0;
+    let cloud = dome_cloud_amount(tex);
+    let color = base + cloud_sunlight(base * cloud, cloud, in.dir) + s.rgb;
     if (g.fog_opts.x > 0.5) {
-        return vec4<f32>(sky_fog(tex * g.sky.rgb * 2.0 + s.rgb, in.dir, a), 1.0);
+        return vec4<f32>(sky_fog(color, in.dir, a), 1.0);
     }
-    return vec4<f32>(tex * g.sky.rgb * 2.0 + s.rgb, a);
+    return vec4<f32>(color, a);
 }
 
 // Звёзды ночью — поверх облаков, по неподвижным координатам, цвет текстуры как есть; в плавной смене времени

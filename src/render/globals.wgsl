@@ -590,8 +590,8 @@ fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
         return g.fog.rgb;
     }
     let c = max(dot(dir / max(length(dir), 1.0e-3), normalize(g.sun.xyz)), 0.0);
-    let broad = mix(0.19 * pow(c, 8.0), 0.48 * pow(c, 3.0), g.fog_opts.w);
-    let m = (broad + 0.14 * pow(c, 36.0)) * g.fog_opts.z;
+    let broad = mix(0.24 * pow(c, 8.0), 0.60 * pow(c, 3.0), g.fog_opts.w);
+    let m = (broad + 0.17 * pow(c, 36.0)) * g.fog_opts.z;
     let tint = g.diffuse.rgb / max(max(g.diffuse.r, g.diffuse.g), max(g.diffuse.b, 0.001));
     return mix(g.fog.rgb, tint, m);
 }
