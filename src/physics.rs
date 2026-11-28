@@ -2127,7 +2127,7 @@ impl Physics {
             return;
         }
         let bodies: Vec<RigidBodyHandle> = std::iter::once(chassis).chain(self.wheel_bodies(chassis)).collect();
-        let mut buried = false;
+        let mut center_depth = 0.0f32;
         for &body in &bodies {
             let rb = &self.bodies[body];
             if !rb.is_dynamic() || !rb.is_enabled() {
@@ -2135,13 +2135,13 @@ impl Physics {
             }
             for &collider in rb.colliders() {
                 let center = self.colliders[collider].translation();
-                buried |= center.y < self.ground.surface(center.x, center.z);
+                center_depth = center_depth.max(self.ground.surface(center.x, center.z) - center.y);
             }
         }
-        if !buried {
+        if center_depth <= 0.0 {
             return;
         }
-        let mut depth = 0.0f32;
+        let mut depth = center_depth;
         for &b in &bodies {
             for &c in self.bodies[b].colliders() {
                 let Some(co) = self.colliders.get(c) else { continue };
@@ -2151,6 +2151,11 @@ impl Physics {
                     .is_some_and(|pair| pair.has_any_active_contact)
                 {
                     return;
+                }
+                // Остов может лежать на боку. Выводим его центры на поверхность: подъём до
+                // самого низкого угла оставлял остов в воздухе и заново начинал падение.
+                if wreck {
+                    continue;
                 }
                 let pos = co.position();
                 let center = pos.translation.vector;
