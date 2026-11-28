@@ -2893,6 +2893,7 @@ impl Drive {
             }
         };
         let mut physics = physics::Physics::new(&level.terrain);
+        physics.impact_min_speed = 1.0_f32.min(game.config_f32("ai_min_hit_velocity", 40.0) / 3.6);
         let solids = physics.add_statics(game, level);
         // Ломаемые объекты, севшие на землю при постановке, — модель туда же.
         for &i in &physics.grounded {
@@ -8710,9 +8711,6 @@ impl Drive {
         // В оригинале коэффициент растёт на коротких кадрах: удар приходится на один кадр.
         let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
         for impact in std::mem::take(&mut self.physics.impacts) {
-            if impact.speed <= 1.0_f32.min(floor) {
-                continue;
-            }
             self.crash_effect(game, level, &impact);
             self.crash_dent(&impact);
             let over = (impact.speed - floor).max(0.0);

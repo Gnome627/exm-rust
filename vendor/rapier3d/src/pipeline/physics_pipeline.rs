@@ -340,6 +340,7 @@ impl PhysicsPipeline {
         ccd_solver: &mut CCDSolver,
         events: &dyn EventHandler,
         fixed: Option<&QueryPipeline>,
+        hooks: &dyn PhysicsHooks,
     ) {
         self.counters.ccd.toi_computation_time.start();
         // Handle CCD
@@ -351,6 +352,7 @@ impl PhysicsPipeline {
             narrow_phase,
             events,
             fixed,
+            hooks,
         );
         ccd_solver.clamp_motions(integration_parameters.dt, bodies, &impacts);
         self.counters.ccd.toi_computation_time.pause();
@@ -538,6 +540,7 @@ impl PhysicsPipeline {
                         bodies,
                         colliders,
                         narrow_phase,
+                        hooks,
                     )
                 } else {
                     None
@@ -608,6 +611,7 @@ impl PhysicsPipeline {
                         ccd_solver,
                         events,
                         query_pipeline.as_deref(),
+                        hooks,
                     );
                 }
             }
