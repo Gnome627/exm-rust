@@ -91,7 +91,7 @@ pub(super) fn ghosts() -> &'static [[[f32; 4]; 3]; 3] {
                     ((index[i + 1] - index[i]) / (index[i + 1] + index[i])).powi(2) * COATING[i][channel]
                 };
                 // Диск солнца ярче диапазона готового кадра. Масштаб задаёт экспозицию виртуального объектива.
-                radiance[channel] = 320.0 * reflectance(rear) * reflectance(front);
+                radiance[channel] = 145.0 * reflectance(rear) * reflectance(front);
                 if channel == 1 {
                     projection[3] = sensor_pupil * STOP_RADIUS / (pupil.stop * focal);
                     barrel[0] = pupil.reflection * STOP_RADIUS / (pupil.stop * clear_radius);

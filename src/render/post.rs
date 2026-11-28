@@ -124,12 +124,13 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 // По координате на сенсоре восстанавливаем луч на диафрагме и отражающей поверхности.
-fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>, blur: f32) -> f32 {
+fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>, baffle: vec2<f32>, blur: f32) -> f32 {
     let radius = length(pupil);
     let diaphragm = 1.0 - smoothstep(1.0 - blur, 1.0 + blur, radius);
     let glass = 1.0 - smoothstep(0.86, 1.05, length(reflection));
-    // К краю круглой апертуры освещённость плавно падает.
-    return diaphragm * glass * (1.0 - 0.25 * min(radius * radius, 1.0));
+    // Тень оправы закрывает часть зрачка. Её вогнутый край остаётся виден уже чуть в стороне от оси.
+    let shade = smoothstep(1.02 - 0.55 * blur, 1.02 + 0.55 * blur, length(pupil - baffle));
+    return diaphragm * glass * shade * (1.0 - 0.25 * min(radius * radius, 1.0));
 }
 
 fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
@@ -138,6 +139,11 @@ fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
     let sensor = vec2<f32>(params.sun_flare.w, 1.0) / params.sun_optics.x;
     let p = (uv - vec2<f32>(0.5)) * sensor;
     let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * sensor;
+    // Подобранная тень оправы: быстро заходит на зрачок вблизи оси, затем почти не смещается,
+    // чтобы узкая освещённая дуга оставалась видна и при большом угле.
+    let field = length(sun);
+    let offset = 0.52 + 1.85 * exp(-7.0 * field);
+    let baffle = select(vec2<f32>(3.0, 0.0), sun * (offset / max(field, 0.0001)), field > 0.0001);
     var flux = vec3<f32>(0.0);
     for (var i = 0; i < 3; i++) {
         let ghost = params.ghosts[i];
@@ -151,7 +157,7 @@ fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
             let reflection = pupil * ghost.barrel.x + sun * ghost.barrel.y;
             // Конечный размер солнца размывает границу его изображения в каждом отражении.
             let blur = clamp(SUN_CORE_RADIUS * abs(ghost.projection[ch] / ghost.projection.w), 0.14, MAX_PUPIL_BLUR);
-            flux[ch] += ghost_pupil(pupil, reflection, blur) * ghost.radiance[ch];
+            flux[ch] += ghost_pupil(pupil, reflection, baffle, blur) * ghost.radiance[ch];
         }
     }
     return flux * visible * params.sun_flare.z;
