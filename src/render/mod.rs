@@ -145,8 +145,8 @@ struct Globals {
     blend: [f32; 4],
     /// Туман: x — качество, y — средняя высота земли, z — сила рассеяния к солнцу, w — сила сумеречного слоя.
     fog_opts: [f32; 4],
-    /// Тени от облаков (`cloudshadow.rs`, №170): x — доля прямого солнца, которую снимает облако (0 — выкл), y —
-    /// повторов карты облаков на метр (как на куполе), z — высота слоя облаков над точкой, м.
+    /// Тени от облаков (№170): x — максимальная доля снятого прямого света, y — повторов карты на метр,
+    /// z — высота купола над камерой, м, w — относительная сила на краю облака (0 — опция выключена).
     clouds: [f32; 4],
     /// Качание растений (№171, `wind_term`): x, y — изгиб деревьев `m_treeBendTerm`, z — фаза качания травы (2·t),
     /// w — дальность травы `g_grassDrawDist`.
@@ -4480,13 +4480,13 @@ impl Renderer {
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
-        // пропадают. x — доля проявления, w — сила опции (`cloud_light`: плотное облако гасит солнце целиком при любой).
-        let cloud_power = crate::graphics::CLOUD_SHADOWS[(self.graphics.cloud_shadows as usize).min(crate::graphics::CLOUD_SHADOWS.len() - 1)];
+        // пропадают в режиме «Сильные». В режиме «Слабые» даже плотное облако снимает только 35% прямого света (№386).
+        let (cloud_max, cloud_edge) = crate::graphics::CLOUD_SHADOWS[(self.graphics.cloud_shadows as usize).min(crate::graphics::CLOUD_SHADOWS.len() - 1)];
         let low_sun = ((sun_dir.y - 0.08) / 0.17).clamp(0.0, 1.0);
-        self.globals.clouds[0] = if self.shadows_on && cloud_power > 0.0 { low_sun * self.globals.blend[2] } else { 0.0 };
+        self.globals.clouds[0] = if self.shadows_on { cloud_max * low_sun * self.globals.blend[2] } else { 0.0 };
         // С опцией узор купола привязан к миру (решение пользователя 05.11.2026) — и ночью, и в ненастье, чтобы небо не
         // прыгало при смене погоды (`clouds.w > 0`); без опции — как у оригинала, за камерой.
-        self.globals.clouds[3] = cloud_power;
+        self.globals.clouds[3] = cloud_edge;
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let sources = self.light_sources(ultra);
