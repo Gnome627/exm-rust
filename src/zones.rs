@@ -17,17 +17,14 @@ use std::path::Path;
 pub struct Props {
     /// Во сколько раз дольше ждать следующую волну (`ZoneRespawnTimeOutIncreaseCoeff`).
     pub respawn_increase: f32,
-    /// Первая волна приходит раньше на случайные 0…столько секунд (`ZoneDefaultFirstSpawnTime`).
-    pub first_spawn: f32,
 }
 
 impl Props {
     pub fn load(path: &Path) -> Self {
-        let mut p = Props { respawn_increase: 1.0, first_spawn: 1.0 };
+        let mut p = Props { respawn_increase: 1.0 };
         if let Ok(doc) = xml::load(path) {
             if let Some(z) = doc.child("InfectionZones") {
                 p.respawn_increase = z.attr_f32("ZoneRespawnTimeOutIncreaseCoeff").unwrap_or(p.respawn_increase);
-                p.first_spawn = z.attr_f32("ZoneDefaultFirstSpawnTime").unwrap_or(p.first_spawn);
             }
         }
         p
@@ -138,22 +135,20 @@ pub fn load(game: &Game, map_dir: &Path) -> Vec<Zone> {
 }
 
 impl Zone {
-    /// Шаг зоны (`InfectionZone::Update`). `player` — место машины игрока; `team_size` — сколько
-    /// машин в банде сейчас; `strength` — сила игрока и врагов рядом с ним; `rand01` — `rand()`
-    /// оригинала, делённый на 32767.
-    pub fn update(&mut self, dt: f32, player: Vec3, team_size: usize, strength: impl FnOnce() -> (f32, f32), props: Props, rand01: &mut dyn FnMut() -> f32) -> Option<Ask> {
-        // `_WatchPlayerInside`: вход запускает отсчёт с запасом — первая волна приходит раньше.
+    /// Шаг зоны (`InfectionZone::Update`): отсчёт ведётся, пока игрок внутри и нет активной волны.
+    pub fn update(&mut self, dt: f32, player: Vec3, wave_active: bool, strength: impl FnOnce() -> (f32, f32)) -> Option<Ask> {
         let now = inside(&self.polygon, Vec2::new(player.x, player.z));
         if now != self.inside {
             self.timeout = self.base_timeout;
-            self.time = if self.inside { 0.0 } else { (self.timeout - rand01() * props.first_spawn).max(0.0) };
+            // #150: при новом входе ждём весь DropOutTimeOut, включая первую волну.
+            self.time = 0.0;
             self.inside = now;
         }
         if !self.inside {
             return None;
         }
         // `_WatchRespawn`: отсчёт идёт, только пока прошлой волны нет.
-        if team_size > 0 {
+        if wave_active {
             self.time = 0.0;
             return None;
         }
@@ -252,19 +247,25 @@ mod tests {
 
     #[test]
     fn waves_come_while_player_inside() {
-        let props = Props { respawn_increase: 1.0, first_spawn: 1.0 };
         let mut z = zone();
-        let mut r = || 0.5;
-        assert!(z.update(1.0, Vec3::new(500.0, 0.0, 500.0), 0, || (1000.0, 0.0), props, &mut r).is_none());
-        // Вошёл: отсчёт начат с 19,5 из 20 — волна через полсекунды с небольшим.
-        assert!(z.update(0.1, Vec3::new(50.0, 0.0, 50.0), 0, || (1000.0, 0.0), props, &mut r).is_none());
-        let mut asked = None;
-        for _ in 0..10 {
-            asked = asked.or(z.update(0.1, Vec3::new(50.0, 0.0, 50.0), 0, || (1000.0, 100.0), props, &mut r));
-        }
-        assert!(matches!(asked, Some(Ask::DropOut { rest }) if rest == 900.0));
+        let at = Vec3::new(50.0, 0.0, 50.0);
+        let outside = Vec3::new(500.0, 0.0, 500.0);
+        let weak_enemies = || (1000.0, 100.0);
+        assert!(z.update(1.0, outside, false, weak_enemies).is_none());
+        assert!(z.update(1.0, at, false, weak_enemies).is_none());
+        assert_eq!(z.runtime(), (20.0, 1.0, true));
+        assert!(z.update(19.0, at, false, weak_enemies).is_none());
         // Враги рядом сильнее половины игрока — волны нет.
-        assert!(z.update(0.1, Vec3::new(50.0, 0.0, 50.0), 0, || (1000.0, 600.0), props, &mut r).is_none());
+        assert!(z.update(0.1, at, false, || (1000.0, 600.0)).is_none());
+        assert!(matches!(z.update(0.1, at, false, weak_enemies), Some(Ask::DropOut { rest }) if rest == 900.0));
+        z.dropped(Props { respawn_increase: 1.5 });
+        assert!(z.update(35.0, at, true, weak_enemies).is_none());
+        assert_eq!(z.runtime(), (30.0, 0.0, true));
+        assert!(z.update(30.0, at, false, weak_enemies).is_none());
+        assert!(matches!(z.update(0.1, at, false, weak_enemies), Some(Ask::DropOut { .. })));
+        assert!(z.update(1.0, outside, false, weak_enemies).is_none());
+        assert!(z.update(1.0, at, true, weak_enemies).is_none());
+        assert_eq!(z.runtime(), (20.0, 0.0, true));
     }
 
     #[test]

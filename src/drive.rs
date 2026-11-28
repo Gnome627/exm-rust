@@ -570,7 +570,7 @@ struct Piece {
     dents: crate::deform::Dents,
     dents_dirty: bool,
     /// Точки модели (кабина, кузов): середина вмятины садится на ближайшую — коробка корпуса шире модели.
-    surface: Option<std::sync::Arc<Vec<Vec3>>>,
+    surface: Option<std::sync::Arc<crate::deform::Surface>>,
     shift: Vec3,
 }
 
@@ -1928,8 +1928,8 @@ impl combat::View for SceneView<'_> {
     }
 
     fn center(&self, id: i32) -> Option<Vec3> {
-        match self.unit(id) {
-            Some((who, _)) => Some(self.drive.center(who, self.level)),
+        match self.drive.who_of(id) {
+            Some(who) => Some(self.drive.center(who, self.level)),
             None => self.pos(id),
         }
     }
@@ -1959,6 +1959,11 @@ impl combat::View for SceneView<'_> {
             return self.drive.turrets.iter().find(|x| x.target == t).map(|x| x.gun.spec.firing_range);
         }
         self.unit(id).and(self.fighters.get(&id)).map(|f| f.range)
+    }
+
+    fn turret_radius(&self, id: i32) -> Option<f32> {
+        let &target = self.drive.turret_of.get(&id)?;
+        Some(self.level.targets[target].intersection)
     }
 
     /// `GetHeightWithCollisions(x, z, false)`: луч сверху с 3000 м по неподвижному — рельеф, дороги, постройки.
@@ -3204,17 +3209,16 @@ impl Drive {
     /// Колесо — урон по шасси (у оригинала `Wheel` не часть машины, и урон по нему пропадал; решение пользователя
     /// 25.10.2026: по колёсам и шасси проходит любой урон).
     fn owner_of(&self, collider: physics::ColliderHandle) -> Option<(Who, usize)> {
-        if let Some(part) = self.player.car.part_of(collider) {
-            return Some((Who::Player, part));
-        }
-        if let Some(found) = self.others.iter().enumerate().find_map(|(i, u)| Some((Who::Other(i), u.car.part_of(collider)?))) {
-            return Some(found);
-        }
-        let body = self.physics.wheel_owner(collider)?;
-        if self.player.car.body() == body {
-            return Some((Who::Player, 0));
-        }
-        self.others.iter().position(|u| u.car.body() == body).map(|i| (Who::Other(i), 0))
+        let wheel = self.physics.wheel_owner(collider);
+        let body = wheel.or_else(|| self.physics.collider_body(collider))?;
+        let (who, car) = if self.player.car.body() == body {
+            (Who::Player, &self.player.car)
+        } else {
+            let (i, unit) = self.others.iter().enumerate().find(|(_, u)| u.car.body() == body)?;
+            (Who::Other(i), &unit.car)
+        };
+        let part = if wheel.is_some() { 0 } else { car.part_of(collider)? };
+        Some((who, part))
     }
 
     fn belong(&self, who: Who, level: &Level) -> i32 {
@@ -5556,7 +5560,7 @@ impl Drive {
         gun.fire_dir(owner).cross((point - base).normalize_or_zero()).length() < 0.02
     }
 
-    /// Линия от `from` до `to` ничем не закрыта, кроме машин `except` и самого стрелка
+    /// Линия от `from` до `to` ничем не закрыта, кроме объектов `except` и самого стрелка
     /// (`ai::PointIsReachable`).
     fn line_clear(&self, who: Who, except: &[Who], from: Vec3, to: Vec3) -> bool {
         let d = to - from;
@@ -5564,13 +5568,13 @@ impl Drive {
         if distance < 0.001 {
             return true;
         }
-        let mut bodies: Vec<physics::RigidBodyHandle> = except.iter().filter_map(|&w| self.unit(w)).map(|u| u.car.body()).collect();
-        bodies.extend(self.unit(who).map(|u| u.car.body()));
-        let own = match who {
-            Who::Turret(t) => self.turrets.iter().find(|x| x.target == t).map_or(&[][..], |x| &x.own[..]),
-            _ => &[][..],
-        };
-        match self.physics.sight_ray(&bodies, own, from, d / distance, distance) {
+        let excluded = std::iter::once(who).chain(except.iter().copied());
+        let bodies: Vec<_> = excluded.clone().filter_map(|w| self.unit(w)).map(|u| u.car.body()).collect();
+        let placements: Vec<_> = excluded.filter_map(|w| match w {
+            Who::Turret(t) => self.turrets.iter().find(|x| x.target == t),
+            _ => None,
+        }).flat_map(|t| t.own.iter().copied()).collect();
+        match self.physics.sight_ray(&bodies, &placements, from, d / distance, distance) {
             None => true,
             Some((hit, _)) => hit * hit + 0.01 > distance * distance,
         }
@@ -7330,6 +7334,12 @@ impl Drive {
                     self.others[i].gunner.order = None;
                     dropped.push(id);
                 }
+                Order::Hold { fire } => {
+                    if let Some(e) = sh.world.get_mut(id) {
+                        (e.destination, e.moving) = (None, false);
+                    }
+                    self.others[i].gunner.order = Some(Some(fire));
+                }
                 Order::Go { to, fire } => {
                     if let (Some(to), Some(e)) = (to, sh.world.get_mut(id)) {
                         (e.destination, e.moving) = (Some((to, Vec3::ZERO, false)), true);
@@ -7641,26 +7651,36 @@ impl Drive {
         let Some(host_id) = self.entity_of(Who::Player) else { return };
         let place = self.physics.car_transform(&self.player.car);
         let (host_pos, host_dir) = (place.w_axis.truncate(), place.z_axis.truncate());
+        // Lua видит местного игрока даже у гостя. Волны ведёт только хост.
+        {
+            let mut sh = shared.borrow_mut();
+            sh.world.zones_inside = self.zones.iter().filter(|z| z.contains(host_pos)).filter_map(|z| sh.world.find(&z.name)).collect();
+        }
+        if self.net_guest() {
+            return;
+        }
         // Сеть, хост: машины других игроков (issue #34: высадки были только у хоста).
-        let remote: Vec<(Who, i32, Vec3, Vec3)> = (0..self.others.len())
+        let players: Vec<(Who, i32, Vec3, Vec3)> = std::iter::once((Who::Player, host_id, host_pos, host_dir)).chain((0..self.others.len())
             .filter(|&i| self.others[i].remote && !self.others[i].dead && !self.others[i].gone && !self.others[i].hidden)
             .filter_map(|i| {
                 let id = self.entity_of(Who::Other(i))?;
                 let t = self.physics.car_transform(&self.others[i].car);
                 Some((Who::Other(i), id, t.w_axis.truncate(), t.z_axis.truncate()))
-            })
+            }))
             .collect();
         let mut zones = std::mem::take(&mut self.zones);
-        for zone in &mut zones {
-            // Игрок зоны: хост, если он внутри, иначе первый игрок сети внутри (`_WatchPlayerInside` по каждому).
-            let (focus, player_id, player_pos, player_dir) = match remote.iter().find(|r| !zone.contains(host_pos) && zone.contains(r.2)) {
-                Some(&(w, id, pos, dir)) => (w, id, pos, dir),
-                None => (Who::Player, host_id, host_pos, host_dir),
-            };
-            let team_vehicles: Vec<i32> = {
-                let sh = shared.borrow();
-                zone.team.and_then(|t| sh.world.get(t)).map_or(Vec::new(), |t| t.children.iter().copied().filter(|&c| sh.world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_)))).collect())
-            };
+        let teams: Vec<_> = {
+            let sh = shared.borrow();
+            zones.iter().map(|z| z.team.map_or_else(Vec::new, |team| sh.team_members(team))).collect()
+        };
+        let mut engaged: std::collections::HashSet<i32> = zones.iter().zip(&teams)
+            .filter(|(_, members)| !members.is_empty())
+            .flat_map(|(zone, _)| players.iter().filter(|r| zone.contains(r.2)).map(|r| r.1))
+            .collect();
+        for (zone, team_vehicles) in zones.iter_mut().zip(teams) {
+            let inside: Vec<_> = players.iter().filter(|r| zone.contains(r.2)).collect();
+            // Игрок зоны: хост, если он внутри, иначе первый игрок сети внутри.
+            let (focus, player_id, player_pos, player_dir) = inside.first().map_or(players[0], |&&r| r);
             // Волна встала в мир — нападает (`AttackNow` сразу после `Generate` в оригинале).
             if let (true, Some(team)) = (zone.pending_attack, zone.team) {
                 let spawned = !team_vehicles.is_empty() && team_vehicles.iter().all(|&v| self.who_of(v).is_some());
@@ -7676,8 +7696,7 @@ impl Drive {
             if let Some(team) = zone.team {
                 // Отстала ли банда (`BlindTeamDist`, `CriticalTeamDist`) — от ближайшего игрока сети (№283, issue #116: банду,
                 // с которой дрался гость, убирало по расстоянию до хоста).
-                let players: Vec<Vec3> = std::iter::once(host_pos).chain(remote.iter().map(|r| r.2)).collect();
-                let dist = team_vehicles.iter().filter_map(|&v| shared.borrow().world.get(v).map(|e| e.pos)).flat_map(|p| players.iter().map(move |q| p.distance(*q))).reduce(f32::min);
+                let dist = team_vehicles.iter().filter_map(|&v| shared.borrow().world.get(v).map(|e| e.pos)).flat_map(|p| players.iter().map(move |r| p.distance(r.2))).reduce(f32::min);
                 match zone.watch_team(physics::STEP, dist) {
                     Some(zones::Ask::Stop) => {
                         if let Some(ai) = shared.borrow_mut().ais.get_mut(&team) {
@@ -7700,12 +7719,15 @@ impl Drive {
                 }
             }
             let props = self.zone_props;
+            // В пересекающихся зонах один игрок не получает две волны одновременно.
+            let wave_active = !team_vehicles.is_empty() || inside.iter().any(|r| engaged.contains(&r.1));
             let ask = {
                 let strength = || {
                     // `_GetPlayerSchwarz` — сила машины игрока (`Vehicle::GetSchwarz`), без денег: деньги прибавляет только
                     // `Player::GetSchwarz` (награды поручений). С деньгами банды выходили крупнее и чаще.
                     let Some(fu) = self.unit(focus) else { return (0.0, 0.0) };
-                    let player = fu.schwarz(game);
+                    // Кооператив: одна банда на зону, её сила учитывает машины всех игроков внутри.
+                    let player = inside.iter().filter_map(|r| self.unit(r.0)).map(|u| u.schwarz(game)).sum();
                     // Враги в шаре обзора игрока (`GetNearbyObstacles`).
                     let enemies: f32 = (0..self.others.len())
                         .map(Who::Other)
@@ -7719,23 +7741,17 @@ impl Drive {
                     let (p, e) = strength();
                     println!("  зона {}: игрок внутри, сила игрока {p:.0}, врагов рядом {e:.0}, банда {:?} ({} машин), {}", zone.name, zone.team, team_vehicles.len(), zone.timer());
                 }
-                let mut rand01 = || shared.borrow_mut().rand.unit();
-                zone.update(physics::STEP, player_pos, team_vehicles.len(), strength, props, &mut rand01)
+                zone.update(physics::STEP, player_pos, wave_active, strength)
             };
             if let Some(zones::Ask::DropOut { rest }) = ask {
-                if self.drop_out(game, level, zone, rest, player_pos, player_dir) {
+                if self.tolerance(zone.belong, self.belong(focus, level)) <= game::ENEMY && self.drop_out(game, level, zone, rest, player_pos, player_dir) {
                     zone.dropped(props);
                     self.zone_waves += 1;
+                    engaged.extend(inside.iter().map(|r| r.1));
                 }
             }
         }
         self.zones = zones;
-        // Где игрок (`InfectionZone::IsPlayerInside`): по многоугольнику зоны, у машины игрока.
-        if let Some(script) = self.script.as_ref() {
-            let mut sh = script.shared.borrow_mut();
-            let inside: std::collections::HashSet<i32> = self.zones.iter().filter(|z| !self.player.dead && z.contains(host_pos)).filter_map(|z| sh.world.find(&z.name)).collect();
-            sh.world.zones_inside = inside;
-        }
     }
 
     /// Выпустить банду зоны (`InfectionZone::_TryDropOut`, `InfectionTeam::Generate`): банда
@@ -7766,10 +7782,7 @@ impl Drive {
             zone.team = Some(id);
         }
         let Some(team) = zone.team else { return false };
-        if shared.borrow().world.get(team).is_some_and(|t| t.children.iter().any(|&c| shared.borrow().world.get(c).is_some_and(|e| e.alive && matches!(e.kind, Kind::Vehicle(_))))) {
-            return false;
-        }
-        if self.tolerance(zone.belong, self.player.belong) > game::ENEMY {
+        if !shared.borrow().team_members(team).is_empty() {
             return false;
         }
         // `_GetGoodRandomDropOutPoints`: до двух точек, ближние первыми.
@@ -8697,6 +8710,9 @@ impl Drive {
         // В оригинале коэффициент растёт на коротких кадрах: удар приходится на один кадр.
         let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
         for impact in std::mem::take(&mut self.physics.impacts) {
+            if impact.speed <= 1.0_f32.min(floor) {
+                continue;
+            }
             self.crash_effect(game, level, &impact);
             self.crash_dent(&impact);
             let over = (impact.speed - floor).max(0.0);
@@ -8723,7 +8739,7 @@ impl Drive {
 
     /// Вмятина от удара корпусом (`deform.rs`): машине доля удара по массам — лёгкая мнётся сильнее тяжёлой.
     fn crash_dent(&mut self, impact: &physics::Impact) {
-        if self.deform <= 0.0 {
+        if self.deform <= 0.0 || impact.speed <= crate::deform::CRASH_SPEED {
             return;
         }
         // Колесо (посадка с прыжка, наезд на бордюр) кузов не мнёт: оно `owner_of` отдаётся шасси, а шасси — ближайшей

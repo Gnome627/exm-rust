@@ -4014,8 +4014,9 @@ impl Menu {
             return Vec::new();
         }
         let credits = self.credits.as_ref().map(|c| c.wnd);
+        let hovered = self.hovered_widget();
         self.ui.paint(&|id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>| {
-            self.paint_widget(id, original, clipped, out);
+            self.paint_widget(id, original, clipped, hovered, out);
             if Some(id) == credits {
                 self.credits_pointer(out);
             }
@@ -4038,10 +4039,17 @@ impl Menu {
         })
     }
 
-    fn paint_widget(&self, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+    fn hovered_widget(&self) -> Option<usize> {
+        if self.msgbox.is_some() {
+            return None;
+        }
+        self.widget_at(self.mouse.0, self.mouse.1)
+    }
+
+    fn paint_widget(&self, id: usize, original: &Rect, clipped: &Rect, hovered: Option<usize>, out: &mut Vec<Sprite>) {
         let Some(wd) = self.widgets.get(&id) else { return };
         let w = &self.ui.wnds[id];
-        let over = inside(original, self.mouse.0, self.mouse.1);
+        let over = hovered == Some(id) && inside(original, self.mouse.0, self.mouse.1);
         let disabled = w.style & WS_DISABLE != 0;
         let full = Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h);
         let state = if disabled {
@@ -4709,6 +4717,9 @@ mod tests {
         let mut main_items = Vec::new();
         under(&m, m.wnd_of(Top::Main).expect("главное меню"), &mut main_items);
         let w = find(&m, Top::Main, "itemOptions");
+        let r = m.ui.screen_rect(w);
+        m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "move", 0.0);
+        assert_eq!(m.hovered_widget(), Some(w));
         click(&mut m, &game, w);
         let w = find(&m, Top::Options, "tabBtnControl");
         click(&mut m, &game, w);
@@ -4720,6 +4731,8 @@ mod tests {
         assert!(m.msgbox.is_none(), "щелчок ушёл в раскладку");
         for id in main_items {
             let r = m.ui.screen_rect(id);
+            m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "move", 0.0);
+            assert_ne!(m.hovered_widget(), Some(id), "подсветилась кнопка главного меню");
             m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "down", 0.0);
             m.mouse(&game, r.x + r.w * 0.5, r.y + r.h * 0.5, "up", 0.0);
             assert!(m.msgbox.is_none() && m.top() == Some(Top::Options), "под настройками нажалась кнопка главного меню");

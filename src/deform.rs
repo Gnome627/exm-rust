@@ -72,24 +72,62 @@ pub fn wave(near: f32, power: f32) -> Size {
 }
 
 /// Точки модели части (вершины всех мешей, без повторов) — куда садится середина вмятины; один список на модель.
-pub fn surface(id: &str, model: &gam::Model) -> std::sync::Arc<Vec<Vec3>> {
+pub struct Surface {
+    // Индекс сохраняет прежний порядок выбора при равных расстояниях и проекциях.
+    points: Vec<(Vec3, usize)>,
+}
+
+pub fn surface(id: &str, model: &gam::Model) -> std::sync::Arc<Surface> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
-    static CACHE: Mutex<Option<HashMap<String, Arc<Vec<Vec3>>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<String, Arc<Surface>>>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap();
     c.get_or_insert_with(HashMap::new)
         .entry(id.to_ascii_lowercase())
         .or_insert_with(|| {
             let mut seen = std::collections::HashSet::new();
-            let pts = model.meshes.iter().flat_map(|m| m.vertices.iter()).map(|v| Vec3::from(v.pos)).filter(|p| seen.insert(p.to_array().map(f32::to_bits))).collect();
-            Arc::new(pts)
+            let points = model.meshes.iter().flat_map(|m| m.vertices.iter())
+                .map(|v| Vec3::from(v.pos))
+                .filter(|p| p.is_finite() && seen.insert(p.to_array().map(f32::to_bits)));
+            Arc::new(Surface::new(points))
         })
         .clone()
 }
 
 /// Ближайшая к `p` точка модели.
-pub fn nearest(points: &[Vec3], p: Vec3) -> Option<Vec3> {
-    points.iter().copied().min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+pub fn nearest(surface: &Surface, p: Vec3) -> Option<Vec3> {
+    let (left, right) = surface.split_at_x(p.x);
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    let mut index = usize::MAX;
+    for (points, reverse) in [(left, true), (right, false)] {
+        for j in 0..points.len() {
+            let (point, i) = points[if reverse { points.len() - 1 - j } else { j }];
+            let dx = point.x - p.x;
+            if dx * dx > distance {
+                break;
+            }
+            let d = point.distance_squared(p);
+            if d < distance || (d == distance && i < index) {
+                best = Some(point);
+                distance = d;
+                index = i;
+            }
+        }
+    }
+    best
+}
+
+impl Surface {
+    fn new(points: impl IntoIterator<Item = Vec3>) -> Self {
+        let mut points: Vec<_> = points.into_iter().enumerate().map(|(i, point)| (point, i)).collect();
+        points.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        Self { points }
+    }
+
+    fn split_at_x(&self, x: f32) -> (&[(Vec3, usize)], &[(Vec3, usize)]) {
+        self.points.split_at(self.points.partition_point(|(point, _)| point.x < x))
+    }
 }
 
 /// Складка удара корпусом в точке `r` от середины вмятины: поперёк удара, от его оси наружу, волной вдоль удара —
@@ -112,8 +150,18 @@ fn fold(dent: &Dent, r: Vec3) -> Vec3 {
 
 /// Точка модели в шаре `reach` вокруг `c`, дальше всех выступающая против вдавливания `push` (что преграда встречает
 /// первой).
-pub fn foremost(points: &[Vec3], c: Vec3, push: Vec3, reach: f32) -> Option<Vec3> {
-    points.iter().copied().filter(|p| p.distance_squared(c) < reach * reach).max_by(|a, b| (-a.dot(push)).total_cmp(&-b.dot(push)))
+pub fn foremost(surface: &Surface, c: Vec3, push: Vec3, reach: f32) -> Option<Vec3> {
+    let reach2 = reach * reach;
+    let (left, right) = surface.split_at_x(c.x);
+    let in_x = |point: Vec3| {
+        let dx = point.x - c.x;
+        dx * dx < reach2
+    };
+    left.iter().rev().take_while(|(p, _)| in_x(*p))
+        .chain(right.iter().take_while(|(p, _)| in_x(*p)))
+        .filter(|(p, _)| p.distance_squared(c) < reach2)
+        .max_by(|(a, i), (b, j)| (-a.dot(push)).total_cmp(&-b.dot(push)).then_with(|| i.cmp(j)))
+        .map(|(p, _)| *p)
 }
 
 /// Спад вмятины к краю шара: 1 в середине, 0 и плоско на краю.
@@ -379,11 +427,15 @@ mod tests {
     #[test]
     fn nearest_surface_point() {
         let pts = [Vec3::new(0.0, -0.5, 1.9), Vec3::new(0.9, 0.4, -1.0)];
-        assert_eq!(nearest(&pts, Vec3::new(1.4, 1.3, 2.0)), Some(pts[0]));
-        assert_eq!(nearest(&[], Vec3::ZERO), None);
+        assert_eq!(nearest(&Surface::new(pts), Vec3::new(1.4, 1.3, 2.0)), Some(pts[0]));
+        assert_eq!(nearest(&Surface::new([]), Vec3::ZERO), None);
         // Удар назад (-Z): первым встречает самая передняя точка в досягаемости, дальняя не берётся.
         let pts = [Vec3::new(0.0, 1.5, 3.8), Vec3::new(0.0, 0.6, 4.0), Vec3::new(0.0, 0.0, 6.0)];
-        assert_eq!(foremost(&pts, pts[0], Vec3::NEG_Z, 1.2), Some(pts[1]));
+        assert_eq!(foremost(&Surface::new(pts), pts[0], Vec3::NEG_Z, 1.2), Some(pts[1]));
+        let pts = [Vec3::X, Vec3::NEG_X, Vec3::X * 3.0];
+        let surface = Surface::new(pts);
+        assert_eq!(nearest(&surface, Vec3::ZERO), Some(pts[0]));
+        assert_eq!(foremost(&surface, Vec3::ZERO, Vec3::Z, 2.0), Some(pts[1]));
     }
 
     #[test]

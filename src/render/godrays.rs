@@ -122,14 +122,21 @@ fn air_terrain(p: vec3<f32>) -> f32 {
 // солнцу на расстоянии, которое даёт глубина каскада (`q.z` точки против глубины в карте; метры — через глубину на
 // метр, строку z матрицы, как запас `SHADOW_BIAS_TEXELS`). Если он в шаре машины, тень тает от половины до полутора
 // её радиусов позади неё: у камеры, стоящей за машиной, её тень иначе тянулась через весь кадр.
-fn own_shadow(p: vec3<f32>, q: vec4<f32>, uv: vec2<f32>, index: i32) -> f32 {
+fn own_shadow(p: vec3<f32>, sun: vec3<f32>, q: vec4<f32>, uv: vec2<f32>, index: i32) -> f32 {
+    let radius = r.player.w;
+    let delta = r.player.xyz - p;
+    let closest = delta - sun * max(dot(delta, sun), 0.0);
+    let reach = radius * 1.25;
+    // Если луч к солнцу проходит мимо шара машины, глубину заслонителя читать незачем.
+    if (dot(closest, closest) >= reach * reach) {
+        return 0.0;
+    }
     let dims = vec2<i32>(textureDimensions(shadow_map));
     let texel = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
     let caster = textureLoad(shadow_map, texel, index, 0);
     let m = g.shadow_vp[index];
     let behind = max(q.z - caster, 0.0) / length(vec3<f32>(m[0].z, m[1].z, m[2].z));
-    let radius = r.player.w;
-    let at = p + normalize(g.sun.xyz) * behind;
+    let at = p + sun * behind;
     let inside = 1.0 - smoothstep(radius, radius * 1.25, distance(at, r.player.xyz));
     return inside * smoothstep(radius * 0.5, radius * 1.5, behind);
 }
@@ -159,7 +166,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let ld = select(dot(to, r.forward.xyz), SKY, sky);
     // Тень и свет — только в конусе вокруг солнца (#102): вне него итог марша — нули (№293: марш сорока шагов там не
     // считается; кадр целиком вне конуса проход и так не рисует).
-    let c = dot(dir, normalize(g.sun.xyz));
+    let sun = normalize(g.sun.xyz);
+    let c = dot(dir, sun);
     let cone = smoothstep(CONE_EDGE_COS, CONE_FULL_COS, c);
     if (cone <= 0.0) {
         return vec4<f32>(0.0, 0.0, ld, 0.0);
@@ -187,6 +195,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let f = (f32(i) + jitter) / f32(STEPS);
         let t = len * f * f;
         let w = len * 2.0 * f / f32(STEPS) * (1.0 - exp(-t / NEAR)) * exp(-t / DECAY);
+        air = air + w;
+        let at = r.camera.xyz + dir * t;
+        let sunny = air_terrain(at) * w;
+        // В полной тени рельефа каскад предметов не влияет ни на свет, ни на затемнение луча.
+        if (sunny <= 0.0) {
+            continue;
+        }
         let depth = start + t * along;
         var v = 1.0;
         if (depth < end) {
@@ -205,13 +220,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
             v = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, index, q.z - 0.0006);
             if (v < 1.0 && r.player.w > 0.0) {
-                v = mix(v, 1.0, own_shadow(r.camera.xyz + dir * t, q, uv, index));
+                v = mix(v, 1.0, own_shadow(at, sun, q, uv, index));
             }
         }
-        let sunny = air_terrain(r.camera.xyz + dir * t) * w;
         lit = lit + v * sunny;
         dark = dark + (1.0 - v) * sunny;
-        air = air + w;
     }
     // Доли всего воздуха марша: перед близкой поверхностью воздуха мало, и затемнять почти нечем.
     let full = band(r.color.w);
@@ -430,9 +443,9 @@ impl GodRays {
         GodRays { view, blurred, size: (1, 1), march, march_layout, blur, composite, composite_layout, params, binds: Default::default() }
     }
 
-    /// Малый кадр для кадра размером `frame` или 1×1 (`None` — лучей нет).
-    pub fn ensure(&mut self, device: &wgpu::Device, frame: Option<(u32, u32)>) {
-        let size = frame.map_or((1, 1), |(w, h)| ((w / DIV).max(1), (h / DIV).max(1)));
+    /// Сохраняем малый кадр, пока солнце вне поля зрения. При повороте камеры текстуры уже готовы.
+    pub fn ensure(&mut self, device: &wgpu::Device, (w, h): (u32, u32)) {
+        let size = ((w / DIV).max(1), (h / DIV).max(1));
         if size != self.size {
             self.size = size;
             (self.view, self.blurred) = (rays_texture(device, size), rays_texture(device, size));
