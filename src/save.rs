@@ -509,8 +509,14 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
             n.child_or_add("Runtime").set("NumVehicleWithoutName", w.vehicles_without_name);
         }
         Kind::Location => {
-            if w.inactive.contains(&id) {
-                n.set("Active", 0);
+            // Перезаписываем флаги исходного узла: Lua может и открыть, и закрыть локацию.
+            for (key, active) in [
+                ("Active", !w.inactive.contains(&id)),
+                ("PassageActive", !w.passage_off.contains(&id)),
+            ] {
+                if had(&n, key) || !active {
+                    n.set(key, u8::from(active));
+                }
             }
             // `Location::SaveRuntimeValues`: кто внутри — `InsideId`. Без них после загрузки стоящие в локации машины
             // въезжали в неё заново (r3m2: Урал в гараже будил `trExcahgeVeh`, и игрока переносило к гаражу).

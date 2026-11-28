@@ -9917,7 +9917,6 @@ impl Drive {
             renderer.set_dynamic_next(h, logic.props.action_block, None);
             renderer.set_dynamic_next(h, logic.props.action_die, None);
             renderer.set_dynamic_next(h, crate::anim::ATTACK2, Some(crate::anim::ATTACK2));
-            renderer.set_dynamic_action(game, h, crate::anim::ATTACK2, true);
         }
         let place = Mat4::from_rotation_translation(rot, pos);
         let gun = platform_gam.load_point("LP_GUN").map(|m| place * m);
@@ -9956,14 +9955,21 @@ impl Drive {
             }
             logic.effects = effects;
             if let Some(h) = arm_handle {
-                renderer.set_dynamic_action(game, h, arm_action, true);
-                renderer.set_dynamic_elapsed(h, arm_elapsed);
-                if !effects {
+                if effects {
+                    renderer.set_dynamic_action(game, h, arm_action, true);
+                } else {
+                    // Boss02Arm::_SetNodeAction: при выключенных эффектах восстанавливается только анимация.
                     renderer.set_dynamic_effect_actions(game, h, &[crate::anim::DEATH2]);
+                    renderer.set_dynamic_anim_action(h, arm_action, true);
                 }
+                renderer.set_dynamic_elapsed(h, arm_elapsed);
             }
             if let Some(h) = handle {
-                renderer.set_dynamic_action(game, h, action, true);
+                if dead {
+                    renderer.set_dynamic_anim_action(h, action, true);
+                } else {
+                    renderer.set_dynamic_action(game, h, action, true);
+                }
                 renderer.set_dynamic_elapsed(h, elapsed);
             }
         } else if dead {
@@ -9978,15 +9984,20 @@ impl Drive {
             if let Some(c) = logic.container.take() {
                 shared.borrow_mut().world.remove(c);
             }
-        } else if let Some(c) = container {
-            match platform_gam.load_point("LP_LOAD01") {
-                Some(m) => {
-                    let (_, r, t) = (place * m).to_scale_rotation_translation();
-                    if let Some(e) = shared.borrow_mut().world.get_mut(c) {
-                        (e.pos, e.rot) = (t, r);
+        } else {
+            if let Some(h) = arm_handle {
+                renderer.set_dynamic_action(game, h, arm_action, true);
+            }
+            if let Some(c) = container {
+                match platform_gam.load_point("LP_LOAD01") {
+                    Some(m) => {
+                        let (_, r, t) = (place * m).to_scale_rotation_translation();
+                        if let Some(e) = shared.borrow_mut().world.get_mut(c) {
+                            (e.pos, e.rot) = (t, r);
+                        }
                     }
+                    None => println!("Error: LoadPoint not found: LP_LOAD01 for model '{platform_model}'"),
                 }
-                None => println!("Error: LoadPoint not found: LP_LOAD01 for model '{platform_model}'"),
             }
         }
         if let Some(h) = handle {
