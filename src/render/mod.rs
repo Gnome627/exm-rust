@@ -4237,7 +4237,8 @@ impl Renderer {
         let x = 0.5 + 0.5 * clip.x / clip.w;
         let y = 0.5 - 0.5 * clip.y / clip.w;
         let edge = x.min(y).min(1.0 - x).min(1.0 - y);
-        let strength = (edge / 0.055).clamp(0.0, 1.0) * (sun_dir.y / 0.12).min(1.0) * self.globals.options[1];
+        let edge_fade = (edge / 0.055).clamp(0.0, 1.0).sqrt();
+        let strength = edge_fade * (sun_dir.y / 0.12).min(1.0) * self.globals.options[1];
         [x, y, strength, aspect]
     }
 

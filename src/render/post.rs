@@ -127,7 +127,7 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>, blur: f32) -> f32 {
     let radius = length(pupil);
     let diaphragm = 1.0 - smoothstep(1.0 - blur, 1.0 + blur, radius);
-    let glass = 1.0 - smoothstep(0.86, 1.05, length(reflection));
+    let glass = 1.0 - smoothstep(0.86, 1.12, length(reflection));
     return diaphragm * glass * (1.0 - 0.25 * min(radius * radius, 1.0));
 }
 
@@ -140,7 +140,7 @@ fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
     // Срез краем линзы проявляется раньше, с сохранением обычного виньетирования у края кадра.
     // Поправка меняет только высоту луча для отсечения, центр и размер блика считаются по оптике.
     let field = length(sun);
-    let clipping_field = mix(field, max(field, 0.82), 1.0 - exp(-16.0 * field));
+    let clipping_field = mix(field, max(field, 0.80), 1.0 - exp(-16.0 * field));
     let clip_sun = sun * (clipping_field / max(field, 0.0001));
     var flux = vec3<f32>(0.0);
     for (var i = 0; i < 3; i++) {
@@ -176,7 +176,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     // Радиальный сдвиг растёт к углам. Центральная часть кадра остаётся резкой.
     if (params.step.w > 0.0 && params.step.z == 0.0) {
         let radial = in.uv - vec2<f32>(0.5);
-        let shift = radial * dot(radial, radial) * 0.009;
+        let shift = radial * dot(radial, radial) * 0.015;
         c.r = textureSample(scene, lin, in.uv + shift).r;
         c.b = textureSample(scene, lin, in.uv - shift).b;
     }
