@@ -188,7 +188,7 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         let edge = abs(vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward))) - vec2<f32>(body.w, shape.z);
         let distance = length(max(edge, vec2<f32>(0.0))) + min(max(edge.x, edge.y), 0.0);
         let fade = (1.0 - smoothstep(0.7, 3.0, height)) * (1.0 - smoothstep(0.0, 0.45, delta.y));
-        blocked = max(blocked, 0.4 * fade * (1.0 - smoothstep(-0.25, 0.8 + 0.5 * height, distance)));
+        blocked = max(blocked, 0.16 * fade * (1.0 - smoothstep(-0.25, 0.8 + 0.5 * height, distance)));
     }
     return 1.0 - blocked;
 }
