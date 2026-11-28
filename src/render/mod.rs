@@ -35,6 +35,7 @@ mod vclouds;
 pub(crate) use vclouds::CloudProfile;
 mod particles;
 mod post;
+mod lens;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -4932,7 +4933,7 @@ impl Renderer {
             } else {
                 target
             };
-            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics, sun_flare);
+            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics, sun_flare, 0.5 / (0.5 * camera.fov_y().to_radians()).tan());
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "постэффекты");
             }

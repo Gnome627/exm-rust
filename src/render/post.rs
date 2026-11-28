@@ -26,6 +26,14 @@
 use crate::posteffects::Frame;
 
 const SHADER: &str = r#"
+struct Ghost {
+    // Положение RGB и масштаб изображения диафрагмы на сенсоре.
+    projection: vec4<f32>,
+    radiance: vec4<f32>,
+    // Высота луча на отражающей границе в долях её свободного радиуса.
+    barrel: vec4<f32>,
+};
+
 struct Params {
     // x — альфа размытия движения, y — блум (0/1), z — лист (0/1), w — сепия (0/1).
     on: vec4<f32>,
@@ -38,6 +46,9 @@ struct Params {
     step: vec4<f32>,
     // UV солнца, сила гало, соотношение сторон.
     sun_flare: vec4<f32>,
+    // Масштаб проекции из угловых координат в кадр (x).
+    sun_optics: vec4<f32>,
+    ghosts: array<Ghost, 3>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -80,12 +91,24 @@ fn scene_peak(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_halo_visibility() -> @location(0) vec4<f32> {
     let uv = params.sun_flare.xy;
-    let dx = vec2<f32>(0.085 / params.sun_flare.w, 0.0);
-    let dy = vec2<f32>(0.0, 0.085);
+    let aspect = vec2<f32>(params.sun_flare.w, 1.0);
+    let scale = params.sun_optics.x;
+    let field = (uv - vec2<f32>(0.5)) * aspect / scale;
+    let angular_scale = scale * (1.0 + dot(field, field));
+    let background = clamp(0.10 * angular_scale, 0.055, 0.16);
+    let dx = vec2<f32>(background / aspect.x, 0.0);
+    let dy = vec2<f32>(0.0, background);
     let sky = 0.25 * (scene_peak(uv + dx) + scene_peak(uv - dx) + scene_peak(uv + dy) + scene_peak(uv - dy));
-    let disc = scene_peak(uv);
-    let visible = smoothstep(0.76, 0.98, disc) * smoothstep(0.025, 0.13, disc - sky);
-    return vec4<f32>(visible, 0.0, 0.0, 1.0);
+    let radius = 0.014 * angular_scale;
+    var visible = 0.0;
+    // Девять выборок по диску вместо проверки одной точки: облако или край рельефа гасят блики постепенно.
+    for (var i = 0; i < 9; i++) {
+        let angle = f32(i) * 0.785398;
+        let offset = select(vec2<f32>(0.0), vec2<f32>(cos(angle), sin(angle)) * radius / aspect, i < 8);
+        let disc = scene_peak(uv + offset);
+        visible += smoothstep(0.76, 0.98, disc) * smoothstep(0.025, 0.13, disc - sky);
+    }
+    return vec4<f32>(visible / 9.0, 0.0, 0.0, 1.0);
 }
 
 // `post_blur_vs20`/`post_blur_ps20`: четыре соседа крестом поровну.
@@ -97,37 +120,37 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     return mix(c1, c2, 0.5);
 }
 
-// Блики лежат на оси от солнца к оптическому центру. Размеры указаны в долях высоты кадра.
-fn flare_spot(p: vec2<f32>, radius: f32) -> f32 {
-    return 1.0 - smoothstep(0.0, radius, length(p));
-}
-
-fn flare_aperture(p: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(p);
+// По координате на сенсоре восстанавливаем луч на диафрагме и отражающей поверхности.
+fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>) -> f32 {
+    let q = abs(pupil);
     let hex = max(q.x, dot(q, vec2<f32>(0.5, 0.8660254)));
-    return 1.0 - smoothstep(radius * 0.35, radius, hex);
+    let aperture = mix(hex, length(q), 0.35);
+    let diaphragm = 1.0 - smoothstep(0.78, 1.08, aperture);
+    let glass = 1.0 - smoothstep(0.86, 1.05, length(reflection));
+    return diaphragm * glass;
 }
 
 fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
-    let aspect = vec2<f32>(params.sun_flare.w, 1.0);
-    let p = (uv - vec2<f32>(0.5)) * aspect;
-    let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * aspect;
     let visible = textureLoad(halo_tex, vec2<i32>(0), 0).r;
-    let spread = length(sun);
-    let strength = params.sun_flare.z * visible * smoothstep(0.055, 0.21, spread);
-    let axis = sun / max(spread, 0.001);
-
-    // У широкого блика край мягкий и ярче со стороны источника.
-    let ghost = p - sun * 0.24;
-    let radius = length(ghost) / 0.088;
-    let facing = dot(ghost, axis) / max(length(ghost), 0.001);
-    let rim = (1.0 - smoothstep(0.05, 0.32, abs(radius - 0.65))) * (0.52 + 0.30 * facing);
-    let haze = flare_spot(ghost, 0.12) * 0.42;
-    let broad = (rim + haze) * vec3<f32>(0.23, 0.30, 0.38);
-    let warm = flare_spot(p - sun * 0.70, 0.061) * vec3<f32>(0.42, 0.34, 0.21);
-    let small = flare_spot(p - sun * 0.48, 0.020) * vec3<f32>(0.21, 0.25, 0.19);
-    let aperture = flare_aperture(p + sun * 0.29, 0.043) * vec3<f32>(0.24, 0.18, 0.13);
-    return (broad + warm + small + aperture) * strength;
+    if (visible == 0.0) { return vec3<f32>(0.0); }
+    let sensor = vec2<f32>(params.sun_flare.w, 1.0) / params.sun_optics.x;
+    let p = (uv - vec2<f32>(0.5)) * sensor;
+    let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * sensor;
+    var flux = vec3<f32>(0.0);
+    for (var i = 0; i < 3; i++) {
+        let ghost = params.ghosts[i];
+        // За границами изображения диафрагмы выборки RGB дают ноль.
+        let displacement = p - sun * ghost.projection.y;
+        let dispersion = max(abs(ghost.projection.x - ghost.projection.y), abs(ghost.projection.z - ghost.projection.y));
+        let extent = vec2<f32>(1.25 * abs(ghost.projection.w)) + abs(sun) * dispersion;
+        if (any(abs(displacement) > extent)) { continue; }
+        for (var ch = 0; ch < 3; ch++) {
+            let pupil = (p - sun * ghost.projection[ch]) / ghost.projection.w;
+            let reflection = pupil * ghost.barrel.x + sun * ghost.barrel.y;
+            flux[ch] += ghost_pupil(pupil, reflection) * ghost.radiance[ch];
+        }
+    }
+    return flux * visible * params.sun_flare.z;
 }
 
 fn sat(c: vec3<f32>) -> vec3<f32> {
@@ -164,7 +187,11 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         c = sat(r + glow);
     }
     if (params.sun_flare.z > 0.0) {
-        c = mix(c, vec3<f32>(1.0), sat(lens_flare(in.uv)));
+        let flux = lens_flare(in.uv);
+        // Суммирование света с мягким ограничением светов в готовом кадре.
+        let linear = c * c;
+        let headroom = 1.0 - linear;
+        c = sqrt(linear + headroom * flux / (headroom + flux + 0.12));
     }
     if (params.on.z > 0.0) {
         c = sat(mix(c, params.mask.rgb, params.mask.a));
@@ -332,7 +359,7 @@ impl PostPass {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(history) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(96) }) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(SLOT) }) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(halo) },
             ],
         })
@@ -353,7 +380,7 @@ impl PostPass {
 
     /// Кадр из `scene` с графическими и сценарными постэффектами в `target`.
     /// Без размытия движения история не пишется — в следующий раз её альфа не берётся.
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, graphics: &crate::graphics::Graphics, sun_flare: [f32; 4]) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, graphics: &crate::graphics::Graphics, sun_flare: [f32; 4], sensor_scale: f32) {
         let div = if graphics.bloom == 1 { 4 } else { 2 };
         if div != self.small.div {
             self.small = Small::new(device, self.format, self.size, div);
@@ -382,7 +409,10 @@ impl PostPass {
                 6 => [0.0, 0.0, 1.0, 0.0],
                 _ => [0.0, 0.0, 0.0, graphics.chromatic_aberration as u8 as f32],
             };
-            slot[..6].copy_from_slice(&[on, b, mask, sepia, step, sun_flare]);
+            slot[..7].copy_from_slice(&[on, b, mask, sepia, step, sun_flare, [sensor_scale, 0.0, 0.0, 0.0]]);
+        }
+        if sun_flare[2] > 0.0 {
+            slots[0][7..].copy_from_slice(super::lens::ghosts().as_flattened());
         }
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&slots));
         let (prev, next) = (self.current, 1 - self.current);
