@@ -258,7 +258,7 @@ fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool) -> f32 {
     if (solid) {
         ring += rain_impact_ring(p + vec2<f32>(0.39, 0.67), v, px, chance);
     }
-    let strength = select(0.32, 0.58, solid);
+    let strength = select(0.22, 0.40, solid);
     return strength * facing_up * sqrt(g.puddles.y) * ring;
 }
 
@@ -266,20 +266,24 @@ fn rain_impact_ring(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32) -> f32 {
     let cell = floor(p);
     let phase = g.puddles.z * RIPPLE_RATE + puddle_hash(cell);
     let age = fract(phase);
-    if (puddle_hash(cell + floor(phase) * vec2<f32>(3.7, 17.1) + 41.3) >= chance) {
+    let event = cell + floor(phase) * vec2<f32>(3.7, 17.1);
+    if (puddle_hash(event + 41.3) >= chance) {
         return 0.0;
     }
+    // Размер выбирается при ударе и сохраняется, пока кольцо расходится.
+    let size = mix(0.52, 1.20, puddle_hash(event + vec2<f32>(13.7, 53.1)));
     let center = 0.5 + 0.28 * (vec2<f32>(puddle_hash(cell + 11.2), puddle_hash(cell + 29.7)) - 0.5);
     let delta = fract(p) - center;
     let radius = length(delta);
     let dir = delta / max(radius, 1e-4);
     let across = length(cross(v, vec3<f32>(dir.x, 0.0, dir.y)));
     let footprint = px / max(across, 0.05);
-    let width = sqrt(0.052 * 0.052 + footprint * footprint);
-    let x = (radius - mix(0.035, 0.30, age)) / width;
+    let crest_width = 0.052 * mix(0.55, 1.0, size);
+    let width = sqrt(crest_width * crest_width + footprint * footprint);
+    let x = (radius - size * mix(0.035, 0.30, age)) / width;
     let ring = 1.0 - smoothstep(0.0, 1.5, abs(x));
     let fade = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.26, 1.0, age));
-    let resolved = 1.0 - smoothstep(0.075, 0.18, footprint);
+    let resolved = 1.0 - smoothstep(0.075, 0.18, footprint / min(size, 1.0));
     // На дальних планах расширенный гребень может дойти до края клетки.
     let edge = min(fract(p), 1.0 - fract(p));
     let inside = smoothstep(0.0, 0.08, min(edge.x, edge.y));
