@@ -3,11 +3,38 @@ use crate::dynamics::{IslandManager, RigidBodyHandle, RigidBodySet};
 use crate::geometry::{Aabb, ColliderHandle, ColliderParent, ColliderSet, CollisionEvent, NarrowPhase};
 use crate::math::Real;
 use crate::parry::utils::SortedPair;
-use crate::pipeline::{EventHandler, QueryPipeline};
-use crate::prelude::{query_pipeline_generators, ActiveEvents, CollisionEventFlags};
+use crate::pipeline::{ActiveHooks, EventHandler, PairFilterContext, PhysicsHooks, QueryPipeline};
+use crate::prelude::{query_pipeline_generators, ActiveEvents, CollisionEventFlags, SolverFlags};
 use parry::query::{DefaultQueryDispatcher, QueryDispatcher};
 use parry::utils::hashmap::HashMap;
 use std::collections::BinaryHeap;
+
+fn ccd_pair_allowed(
+    bodies: &RigidBodySet,
+    colliders: &ColliderSet,
+    collider1: ColliderHandle,
+    collider2: ColliderHandle,
+    hooks: &dyn PhysicsHooks,
+) -> bool {
+    let co1 = &colliders[collider1];
+    let co2 = &colliders[collider2];
+    let active = co1.flags.active_hooks | co2.flags.active_hooks;
+    let context = PairFilterContext {
+        bodies,
+        colliders,
+        collider1,
+        collider2,
+        rigid_body1: co1.parent.map(|p| p.handle),
+        rigid_body2: co2.parent.map(|p| p.handle),
+    };
+    if co1.is_sensor() || co2.is_sensor() {
+        return !active.contains(ActiveHooks::FILTER_INTERSECTION_PAIR)
+            || hooks.filter_intersection_pair(&context);
+    }
+    !active.contains(ActiveHooks::FILTER_CONTACT_PAIRS)
+        || hooks.filter_contact_pair(&context)
+            .is_some_and(|flags| flags.contains(SolverFlags::COMPUTE_IMPULSES))
+}
 
 /// exm: swept AABBs of the colliders of non-fixed bodies only (see `predict_impacts_at_next_positions`).
 struct SweptAabbOfMovingWithNextPosition<'a> {
@@ -140,6 +167,7 @@ impl CCDSolver {
         bodies: &RigidBodySet,
         colliders: &ColliderSet,
         narrow_phase: &NarrowPhase,
+        hooks: &dyn PhysicsHooks,
     ) -> Option<Real> {
         // Update the query pipeline.
         self.query_pipeline.update_with_generator(
@@ -205,7 +233,7 @@ impl CCDSolver {
                                     || (co1.is_sensor() || co2.is_sensor())                         // Ignore sensors.
                                     || !co1.flags.collision_groups.test(co2.flags.collision_groups) // Apply collision groups.
                                     || !co1.flags.solver_groups.test(co2.flags.solver_groups)
-                                // Apply solver groups.
+                                    || !ccd_pair_allowed(bodies, colliders, *ch1, *ch2, hooks)
                                 {
                                     return true;
                                 }
@@ -264,6 +292,7 @@ impl CCDSolver {
         narrow_phase: &NarrowPhase,
         events: &dyn EventHandler,
         fixed: Option<&QueryPipeline>,
+        hooks: &dyn PhysicsHooks,
     ) -> PredictedImpacts {
         let mut frozen = HashMap::<_, Real>::default();
         let mut all_toi = BinaryHeap::new();
@@ -348,6 +377,7 @@ impl CCDSolver {
                                 // Ignore self-intersections and apply groups filter.
                                 if bh1 == bh2
                                     || !co1.flags.collision_groups.test(co2.flags.collision_groups)
+                                    || !ccd_pair_allowed(bodies, colliders, *ch1, *ch2, hooks)
                                 {
                                     return true;
                                 }
@@ -469,6 +499,7 @@ impl CCDSolver {
                         // Ignore self-intersection and apply groups filter.
                         if bh1 == bh2
                             || !co1.flags.collision_groups.test(co2.flags.collision_groups)
+                            || !ccd_pair_allowed(bodies, colliders, *ch1, *ch2, hooks)
                         {
                             return true;
                         }

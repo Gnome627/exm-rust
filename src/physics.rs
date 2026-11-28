@@ -288,6 +288,7 @@ impl rapier3d::parry::partitioning::QbvhDataGenerator<ColliderHandle> for Moving
 }
 
 pub struct Physics {
+    pub(crate) impact_min_speed: f32,
     /// Неподвижное тело, на котором висит вся обстановка.
     world_body: RigidBodyHandle,
     /// Положения подвижных тел до последнего шага и доля шага, на которую кадр отстаёт от физики (`Some` — пока кадр
@@ -723,6 +724,7 @@ impl Physics {
             own_updates: HashMap::new(),
             wheel_axles: HashMap::new(),
             wheel_owners: HashMap::new(),
+            impact_min_speed: f32::NEG_INFINITY,
             wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
             passable: HashSet::new(),
@@ -1503,11 +1505,15 @@ impl Physics {
         let tile = crate::level::TILE;
         // Квадраты воды, которых касается тело: по клеткам под его следом на земле, уровень — между низом и верхом.
         let pairs = |lo: glam::Vec2, hi: glam::Vec2, bottom: f32, top: f32, round: Option<(glam::Vec2, f32)>| {
+            if !lo.is_finite() || !hi.is_finite() || !bottom.is_finite() || !top.is_finite() {
+                return 0;
+            }
             let mut n = 0;
             let (c0, c1) = ((lo.x / tile).floor().max(0.0) as i64, (hi.x / tile).floor() as i64);
             let (r0, r1) = ((lo.y / tile).floor().max(0.0) as i64, (hi.y / tile).floor() as i64);
-            for r in r0..=r1 {
-                for c in c0..=c1 {
+            let last = water.side as i64 - 1;
+            for r in r0..=r1.min(last) {
+                for c in c0..=c1.min(last) {
                     let (x0, z0) = (c as f32 * tile, r as f32 * tile);
                     let level = water.level_at(x0 + tile * 0.5, z0 + tile * 0.5);
                     if level <= 0.0 || level <= bottom || level >= top {
@@ -2778,6 +2784,9 @@ impl Physics {
                     let other_body = self.colliders.get(other).and_then(|c| c.parent()).map(|b| if before.contains_key(&b) { b } else { self.wheel_owner(other).unwrap_or(b) });
                     let closing = point_velocity(Some(c.body), &point) - point_velocity(other_body, &point);
                     let speed = closing.dot(&manifold.data.normal).abs();
+                    if speed <= self.impact_min_speed {
+                        continue;
+                    }
                     let other_is_car = other_body.is_some_and(|b| before.contains_key(&b));
                     let breakable = self.breakable_colliders.get(&other).map(|&i| self.breakables[i].placement);
                     let surface = self.surface(other);
@@ -3711,6 +3720,14 @@ mod tests {
         go(&mut p, 5.0);
         assert_eq!(p.water_forces(&car, Vec3::ONE), (0, 0));
         assert_eq!(p.bodies[car.body].linvel().z, 5.0);
+
+        // Даже коллайдер с ошибочными габаритами обходит только существующие тайлы.
+        let collider = car.colliders[0].0;
+        p.colliders[collider].set_shape(SharedShape::cuboid(1.0e12, 1.0e12, 1.0e12));
+        let chassis_y = p.bodies[car.body].translation().y;
+        water(&mut p, chassis_y);
+        let (boxes, _) = p.water_forces(&car, Vec3::ONE);
+        assert!(boxes >= 16 * 16);
     }
 
     #[test]
@@ -4250,6 +4267,30 @@ mod tests {
         assert!(chest.distance(Vec3::new(100.0, 1.5, 108.0)) < 0.2, "проходимый ящик сдвинут: {chest}");
         assert!(chest.y > 1.3, "проходимый ящик провалился под землю: {chest}");
         assert!(car_z > 110.0, "машина не проехала сквозь ящик: z {car_z}");
+    }
+
+    #[test]
+    fn ccd_respects_passable_contacts() {
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        for substeps in [1, 2] {
+            let run = |passable| {
+                let mut p = Physics::new(&terrain);
+                p.params.max_ccd_substeps = substeps;
+                let wall = p.bodies.insert(RigidBodyBuilder::kinematic_position_based().translation(Vector3::new(102.0, 10.0, 100.0)));
+                p.colliders.insert_with_parent(ColliderBuilder::cuboid(0.1, 1.0, 1.0), wall, &mut p.bodies);
+                let body = p.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(100.0, 10.0, 100.0))
+                    .linvel(Vector3::new(240.0, 0.0, 0.0)).ccd_enabled(true));
+                p.colliders.insert_with_parent(ColliderBuilder::ball(0.2), body, &mut p.bodies);
+                if passable {
+                    p.set_passable(body);
+                }
+                p.refresh_queries(true);
+                p.advance(&[], 0);
+                p.bodies[body].translation().x
+            };
+            assert!(run(false) < 102.0);
+            assert!(run(true) > 103.0);
+        }
     }
 
     /// #133: прямой проезд через стыки и поворот в Т-образной секции труб на Игнотте.
