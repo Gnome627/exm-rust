@@ -62,6 +62,9 @@ struct VsOut {
     @location(6) glow: vec3<f32>,
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) uv2: vec2<f32>,
+    // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
+    @location(8) rain_pos: vec2<f32>,
+    @location(9) rain_view: vec3<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -133,6 +136,16 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
+    out.rain_pos = world.xz;
+    out.rain_view = g.camera.xyz - world.xyz;
+    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+        material.flags.x < 0.5 && material.flags.z < 0.5) {
+        let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
+        let view = out.rain_view;
+        out.rain_pos = pos.xz * scale.xz;
+        out.rain_view = vec3<f32>(dot(view, in.m0.xyz), dot(view, in.m1.xyz), dot(view, in.m2.xyz)) /
+            max(scale, vec3<f32>(1e-5));
+    }
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
@@ -539,7 +552,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
         var impact = 0.0;
         if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
-            impact = rain_impact(in.world, vn.y, 0.49, 0.30);
+            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true);
         }
         if (road && g.puddles.x > 0.0) {
             color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);

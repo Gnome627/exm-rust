@@ -139,7 +139,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     if (g.puddles.y > 0.0) {
         let face = cross(dpdx(in.world), dpdy(in.world));
         let up = abs(face.y) / max(length(face), 1e-8);
-        impact = rain_impact(in.world, up, 0.18, 0.12);
+        impact = rain_impact(in.world.xz, g.camera.xyz - in.world, up, false);
     }
     var area = 0.0;
     if (g.puddles.x > 0.0) {
@@ -310,7 +310,7 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     let color = tile * ground_sky_light(in.world, lit, lit * shade(vis), slope);
     var impact = 0.0;
     if (g.puddles.y > 0.0) {
-        impact = rain_impact(under, terrain_normal(under.xz).y, 0.18, 0.12) * (1.0 - alpha);
+        impact = rain_impact(under.xz, g.camera.xyz - under, terrain_normal(under.xz).y, false) * (1.0 - alpha);
     }
     var area = 0.0;
     if (g.puddles.x > 0.0) {
