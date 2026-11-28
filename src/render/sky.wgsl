@@ -73,7 +73,10 @@ fn cloud_sunlight(color: vec3<f32>, opacity: f32, dir: vec3<f32>) -> vec3<f32> {
     let sun_dir = normalize(g.sun.xyz);
     let daylight = smoothstep(0.0, 0.12, sun_dir.y) * (1.0 - g.blend.y);
     let c = max(dot(normalize(dir), sun_dir), 0.0);
-    let glow = (0.22 * pow(c, 24.0) + 0.10 * pow(c, 100.0)) * daylight;
+    let clear_glow = 0.22 * pow(c, 24.0) + 0.10 * pow(c, 100.0);
+    // В ненастье диск почти скрыт: более широкое светлое пятно отмечает направление на солнце.
+    let storm_glow = 0.44 * pow(c, 16.0) + 0.16 * pow(c, 80.0);
+    let glow = mix(clear_glow, storm_glow, g.puddles.y) * daylight;
     return max(sun_tint() * opacity - color, vec3<f32>(0.0)) * glow;
 }
 

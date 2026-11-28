@@ -4448,7 +4448,8 @@ impl Renderer {
         if self.terrain_shadow.ensure(&self.device, self.graphics.sun_override) {
             self.rebuild_globals_bind();
         }
-        self.globals.fog_opts[2] = scatter;
+        // В ненастье туман заметнее подхватывает солнечный свет (№388). Высота дымки по-прежнему берётся из `scatter`.
+        self.globals.fog_opts[2] = daylight * (1.0 - 0.45 * self.inclement);
         // Объёмные облака (№226): режим определяет карту покрытия; цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
         let placement = self.graphics.vol_clouds.then_some(self.graphics.cloud_placement)
