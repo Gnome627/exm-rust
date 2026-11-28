@@ -179,6 +179,8 @@ struct Globals {
     puddles: [f32; 4],
     /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
     puddle_tiles: [[u32; 4]; 2],
+    /// Днища ближайших машин для тени от неба: центр и полуширина, ось поперёк и полудлина.
+    vehicle_sky: [[[f32; 4]; 2]; 8],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -733,6 +735,7 @@ pub struct Renderer {
     size: (u32, u32),
     background: wgpu::Color,
     globals: Globals,
+    vehicle_sky_casters: Vec<[[f32; 4]; 2]>,
     globals_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     sun_dir: Vec3,
@@ -1633,6 +1636,7 @@ impl Renderer {
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
+            vehicle_sky: [[[0.0; 4]; 2]; 8],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -2106,6 +2110,7 @@ impl Renderer {
             // Фон залит цветом тумана: в него уходит и горизонт, и край купола неба.
             background: wgpu::Color { r: light.fog.x as f64, g: light.fog.y as f64, b: light.fog.z as f64, a: 1.0 },
             globals,
+            vehicle_sky_casters: Vec::new(),
             globals_buffer,
             globals_bind,
             sun_dir: light.sun_dir,
@@ -3331,6 +3336,22 @@ impl Renderer {
         Some((eye, (far - near).normalize_or_zero()))
     }
 
+    pub fn vehicle_sky_enabled(&self) -> bool {
+        self.globals.sky[3] > 0.0 && self.ao_power() > 0.0
+    }
+
+    pub fn clear_vehicle_sky(&mut self) {
+        self.vehicle_sky_casters.clear();
+    }
+
+    pub fn add_vehicle_sky(&mut self, bottom: Vec3, right: Vec3, half: Vec3) {
+        let right = glam::Vec2::new(right.x, right.z).normalize_or_zero();
+        if right == glam::Vec2::ZERO || half.x <= 0.0 || half.z <= 0.0 {
+            return;
+        }
+        self.vehicle_sky_casters.push([bottom.extend(half.x).into(), [right.x, right.y, half.z, half.x + half.z + 2.5]]);
+    }
+
     /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
     pub fn remember_camera(&mut self, camera: &Camera) {
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
@@ -4332,6 +4353,18 @@ impl Renderer {
         self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
+        let vehicle_sky = &mut self.globals.vehicle_sky;
+        let casters = &mut self.vehicle_sky_casters;
+        let count = vehicle_sky.len().min(casters.len());
+        if casters.len() > count {
+            let distance = |entry: &[[f32; 4]; 2]| {
+                let [x, y, z, _] = entry[0];
+                Vec3::new(x, y, z).distance_squared(camera.pos)
+            };
+            casters.select_nth_unstable_by(count, |a, b| distance(a).total_cmp(&distance(b)));
+        }
+        vehicle_sky[..count].copy_from_slice(&casters[..count]);
+        vehicle_sky[count..].fill([[0.0; 4]; 2]);
         self.globals.forward = camera.forward().extend(0.0).into();
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —

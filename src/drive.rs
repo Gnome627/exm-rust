@@ -1641,7 +1641,7 @@ impl Unit {
             return;
         }
         if self.hull0.is_empty() {
-            self.hull0 = physics.car_boxes(&self.car);
+            self.hull0 = physics.car_boxes(&self.car).collect();
         }
         for &(h, part, center, half) in &self.hull0 {
             let Some(p) = self.parts.get(part) else { continue };
@@ -1756,6 +1756,21 @@ impl Unit {
         }
         lap(0);
         let chassis = physics.car_transform(&self.car);
+        if !self.hidden && !self.gone && renderer.vehicle_sky_enabled() {
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            for (_, part, center, half) in physics.car_boxes(&self.car) {
+                if self.parts.get(part).is_some_and(|p| p.attached() && p.handle.is_some()) {
+                    low = low.min(center - half);
+                    high = high.max(center + half);
+                }
+            }
+            if low.is_finite() && high.is_finite() {
+                let half = (high - low) * 0.5;
+                let bottom = ((high + low) * 0.5).with_y(low.y);
+                renderer.add_vehicle_sky(chassis.transform_point3(bottom), chassis.x_axis.truncate(), half);
+            }
+        }
         for i in 0..self.parts.len() {
             let Some(handle) = self.parts[i].handle else { continue };
             let at = match self.parts[i].fate {
@@ -8991,6 +9006,7 @@ impl Drive {
         }
         self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
+        renderer.clear_vehicle_sky();
         self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
         let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;

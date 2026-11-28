@@ -3525,16 +3525,15 @@ impl Physics {
 
     /// Положение корпуса в мире.
     /// Коробки корпуса машины (без шаров орудий): коллайдер, часть, середина и полуразмеры в осях машины.
-    pub fn car_boxes(&self, car: &Car) -> Vec<(ColliderHandle, usize, glam::Vec3, glam::Vec3)> {
+    pub fn car_boxes<'a>(&'a self, car: &'a Car) -> impl Iterator<Item = (ColliderHandle, usize, glam::Vec3, glam::Vec3)> + 'a {
         car.colliders
             .iter()
-            .filter_map(|&(h, part)| {
+            .filter_map(move |&(h, part)| {
                 let c = self.colliders.get(h)?;
                 let b = c.shape().as_cuboid()?;
                 let t = c.position_wrt_parent()?.translation;
                 Some((h, part, glam::Vec3::new(t.x, t.y, t.z), glam::Vec3::new(b.half_extents.x, b.half_extents.y, b.half_extents.z)))
             })
-            .collect()
     }
 
     /// Коробка корпуса заново (вмятины, `deform.rs`). Масса тела та же: плотность коробок корпуса нулевая.

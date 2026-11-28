@@ -76,6 +76,7 @@ struct Globals {
     puddles: vec4<f32>,
     // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
     puddle_tiles: array<vec4<u32>, 2>,
+    vehicle_sky: array<array<vec4<f32>, 2>, 8>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -167,27 +168,61 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
 }
 
+// Приближение тени от днища в мире: рассеянный свет перекрыт даже там,
+// где камера не видит геометрию кузова над точкой дороги.
+fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
+    var blocked = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let body = g.vehicle_sky[i][0];
+        if (body.w <= 0.0) {
+            break;
+        }
+        let shape = g.vehicle_sky[i][1];
+        let delta = world - body.xyz;
+        if (any(abs(delta.xz) > vec2<f32>(shape.w)) || delta.y > 0.45 || delta.y < -3.0) {
+            continue;
+        }
+        let height = max(-delta.y, 0.0);
+        let right = shape.xy;
+        let forward = vec2<f32>(-right.y, right.x);
+        let edge = abs(vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward))) - vec2<f32>(body.w, shape.z);
+        let distance = length(max(edge, vec2<f32>(0.0))) + min(max(edge.x, edge.y), 0.0);
+        let fade = (1.0 - smoothstep(0.7, 3.0, height)) * (1.0 - smoothstep(0.0, 0.45, delta.y));
+        blocked = max(blocked, 0.4 * fade * (1.0 - smoothstep(-0.25, 0.8 + 0.5 * height, distance)));
+    }
+    return 1.0 - blocked;
+}
+
+fn ground_screen_visibility(world: vec3<f32>, slope: f32) -> f32 {
+    // Грунт неподвижен, поэтому выбираем только по проекции в камеру карты AO.
+    let depth = dot(world - g.ao_camera.xyz, g.ao_forward.xyz);
+    if (depth <= 0.0 || depth > g.ao.z) {
+        return 1.0;
+    }
+    let q = g.ao_view_proj * vec4<f32>(world, 1.0);
+    if (q.w <= 0.0 || any(abs(q.xy) >= q.ww)) {
+        return 1.0;
+    }
+    let uv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5;
+    let taps = ao_taps(uv, depth, slope, true);
+    if (taps.y < 0.05) {
+        return 1.0;
+    }
+    return clamp(taps.x / taps.y, 0.0, 1.0);
+}
+
 // Тень от неба по лайтмапу. Её сила по погоде не зависит от видимости солнечных каскадов.
 fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f32) -> vec3<f32> {
     if (g.ao.x <= 0.0 || g.sky.a <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
         return lit;
     }
-    // Грунт неподвижен, поэтому выбираем только по проекции в камеру карты AO.
-    let depth = dot(world - g.ao_camera.xyz, g.ao_forward.xyz);
-    if (depth <= 0.0 || depth > g.ao.z) {
+    let depth = dot(world - g.camera.xyz, g.forward.xyz);
+    if (depth > g.ao.z) {
         return lit;
     }
-    let q = g.ao_view_proj * vec4<f32>(world, 1.0);
-    if (q.w <= 0.0 || any(abs(q.xy) >= q.ww)) {
-        return lit;
-    }
-    let uv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5;
-    let taps = ao_taps(uv, depth, slope, true);
-    if (taps.y < 0.05) {
-        return lit;
-    }
+    let raw_visibility = min(ground_screen_visibility(world, slope), vehicle_sky_visibility(world));
     // При типичных для дождя 35/128 видимость возводится примерно в квадрат.
-    let visibility = pow(clamp(taps.x / taps.y, 0.0, 1.0), g.ao.x * g.sky.a * 8.0);
+    let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 8.0);
     // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
     // тёмный цвет грозовых облаков сам по себе не означает, что рассеянного света нет.
     let sky_tint = g.sky.rgb / max(max(g.sky.r, g.sky.g), max(g.sky.b, 1.0e-3));
