@@ -4402,7 +4402,7 @@ impl Renderer {
                 self.globals.ao_camera = pos.extend(1.0).into();
                 self.globals.ao_forward = fwd.extend(0.0).into();
                 let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
-                self.globals.ao = [ao_power, debug as u8 as f32, 0.0, 0.0];
+                self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }
             None => self.globals.ao = [0.0; 4],
         }
@@ -4633,7 +4633,7 @@ impl Renderer {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: self.color.as_ref().unwrap_or(out),
-                    resolve_target: self.color.as_ref().map(|_| out),
+                    resolve_target: self.color.as_ref().filter(|_| ao_power <= 0.0).map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -4682,6 +4682,29 @@ impl Renderer {
                 self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
+                if gi == 2 && ao_power > 0.0 {
+                    // До травы и земли в глубине только непрозрачные модели. Снимок нужен для AO грунта.
+                    drop(pass);
+                    self.ao.capture_models(&self.device, &mut encoder, &self.depth);
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, "глубина моделей для AO");
+                    }
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene after model depth"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: self.color.as_ref().unwrap_or(out),
+                            resolve_target: self.color.as_ref().map(|_| out),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
                 let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
@@ -4857,10 +4880,10 @@ impl Renderer {
         if !ssr_on {
             self.ssr_camera = None;
         }
-        // Затенение окружения (№307) — по глубине всей сцены; читают модели следующего кадра.
+        // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
         if ao_power > 0.0 {
             let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.device, &self.queue, &mut encoder, &self.depth, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }

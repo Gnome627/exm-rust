@@ -68,7 +68,7 @@ struct Globals {
     ao_view_proj: mat4x4<f32>,
     ao_camera: vec4<f32>,
     ao_forward: vec4<f32>,
-    ao: vec4<f32>,
+    ao: vec4<f32>, // x — сила, y — отладка моделей, z — дальность карты
     // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
     vblend: vec4<f32>,
     // Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — сухо), y — сила дождя, z — часы, с; w — угол точки экрана
@@ -124,7 +124,7 @@ const LIGHT_TILES: i32 = 7;
 
 // Карта затенения в точке экрана `uv`, где ожидается глубина `want`: четыре соседних точки карты, каждая с весом
 // близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.
-fn ao_taps(uv: vec2<f32>, want: f32, slope: f32) -> vec2<f32> {
+fn ao_taps(uv: vec2<f32>, want: f32, slope: f32, ground: bool) -> vec2<f32> {
     let size = vec2<i32>(textureDimensions(ao_map));
     // Точка карты i снята с точки кадра 4i (`ao.rs`, `SCALE`): её середина на экране — i + 0,125 точки карты.
     let f = uv * vec2<f32>(size) - 0.125;
@@ -139,8 +139,8 @@ fn ao_taps(uv: vec2<f32>, want: f32, slope: f32) -> vec2<f32> {
         let px = clamp(base + o, vec2<i32>(0), size - 1);
         let s = textureLoad(ao_map, px, 0);
         let bilinear = mix(1.0 - t.x, t.x, f32(o.x)) * mix(1.0 - t.y, t.y, f32(o.y));
-        let w = bilinear * clamp(1.0 - abs(s.g - want) / tol, 0.0, 1.0);
-        acc = acc + vec2<f32>(s.r * w, w);
+        let w = bilinear * clamp(1.0 - abs(s.g - want) / tol, 0.0, 1.0) * select(1.0, s.a, ground);
+        acc = acc + vec2<f32>(select(s.r, s.b, ground) * w, w);
     }
     return acc;
 }
@@ -153,11 +153,11 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
         return 1.0;
     }
     let c = g.view_proj * vec4<f32>(p, 1.0);
-    let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope);
+    let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope, false);
     let q = g.ao_view_proj * vec4<f32>(p, 1.0);
     var there = vec2<f32>(0.0);
     if (q.w > 0.0) {
-        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope);
+        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope, false);
     }
     let best = select(here, there, there.y > here.y);
     if (best.y < 0.05 || c.w <= 0.0) {
@@ -165,6 +165,32 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     }
     // Сила опции — степень видимости: 100% — как есть, 200% — вдвое темнее в логарифме, щель остаётся щелью.
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
+}
+
+// Лайтмап уже содержит рассеянный свет. Оцениваем его по цвету неба и ограничиваем
+// рассеянной долей лайтмапа, чтобы затенение не гасило прямой свет.
+fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f32) -> vec3<f32> {
+    if (g.ao.x <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
+        return lit;
+    }
+    // Грунт неподвижен, поэтому выбираем только по проекции в камеру карты AO.
+    let depth = dot(world - g.ao_camera.xyz, g.ao_forward.xyz);
+    if (depth <= 0.0 || depth > g.ao.z) {
+        return lit;
+    }
+    let q = g.ao_view_proj * vec4<f32>(world, 1.0);
+    if (q.w <= 0.0 || any(abs(q.xy) >= q.ww)) {
+        return lit;
+    }
+    let uv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5;
+    let taps = ao_taps(uv, depth, slope, true);
+    if (taps.y < 0.05) {
+        return lit;
+    }
+    let visibility = pow(clamp(taps.x / taps.y, 0.0, 1.0), g.ao.x);
+    let direct_share = select(0.0, clamp(g.weather.y, 0.0, 1.0), g.weather.z > 0.5);
+    let sky = min(min(baked * (1.0 - direct_share), lit), g.sky.rgb * 0.5);
+    return lit - sky * (1.0 - visibility);
 }
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).

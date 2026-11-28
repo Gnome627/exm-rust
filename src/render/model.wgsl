@@ -425,7 +425,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (material.flags.w > 0.5) {
         // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
-        light = ground * light;
+        light = ground_sky_light(in.world, ground, ground * light, depth_slope);
     } else if (material.flags.y < 0.5) {
         // В плавной смене времени суток тень на модели проявляется вместе с тенью земли (`blend.z`, №55).
         lum = max(dot(n, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
@@ -439,8 +439,8 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             let t = ground_tint(in.world, vn);
             ambient_light = ambient_light * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
         }
-        // Затенение окружения (№307): гасит только общий свет, как `ambient · a` у retruxx. Не у качающихся (листва:
-        // её глубина рябит от кадра к кадру) — и не у рельефа, дорог, травы: те его не читают (тёмные рёбра рельефа).
+        // Затенение окружения моделей (№307): гасит только общий свет, как `ambient · a` у retruxx.
+        // Качающиеся модели его не читают: глубина листвы рябит от кадра к кадру.
         if (material.flags.z < 0.5) {
             let ao = ambient_occlusion(in.world, depth_slope);
             ambient_light = ambient_light * ao;

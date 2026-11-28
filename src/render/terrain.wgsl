@@ -131,7 +131,8 @@ fn ground_color(in: VsOut) -> vec3<f32> {
         light = mix(light, ground_light_level(inner, 5.0), smoothstep(0.0, 96.0, away));
     }
     let vis = ground_visibility(in.world, in.world, light);
-    var color = tile * light * shade(vis);
+    let slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
+    var color = tile * ground_sky_light(in.world, light, light * shade(vis), slope);
     // Лужи (№319) — только когда земля мокрая (условие одно на кадр). Грунт — долей мокрости: у границы с травой
     // лужи мельчают, а не бледнеют.
     if (g.puddles.x > 0.0) {
@@ -301,7 +302,8 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     // земли (низина × грунт), а не полотна: у внешней кромки (альфа 0) подложка — та же земля, что рядом, и лужа идёт
     // без шва, а где земля рядом сухая (трава), сухо и под краем. Под дорогу вода уходит с плотностью полотна (× 1 − альфа):
     // на скатах у обочины её нет, лужицы самого полотна — только в ровной середине (`puddle_road_area`).
-    var color = tile * lit * shade(vis);
+    let slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
+    var color = tile * ground_sky_light(in.world, lit, lit * shade(vis), slope);
     if (g.puddles.x > 0.0) {
         let area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world)) * (1.0 - alpha);
         if (area > 0.0) {
