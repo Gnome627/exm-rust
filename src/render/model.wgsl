@@ -534,8 +534,18 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // и скаты у обочин и обрывалась краем модели). Лужа земли у дороги уходит под прозрачный край в подложке `fs_road`.
     // Наклон полотна не проверяется: нормали полотна грунтовок неровные, и лужа резалась прямыми краями его
     // треугольников; лужицы и так стоят в ровной середине.
-    if (material.flags.w > 0.5 && g.puddles.x > 0.0 && g.weather.w < 0.5) {
-        color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), vec3<f32>(0.0, 1.0, 0.0), visibility);
+    if (g.weather.w < 0.5) {
+        let road = material.flags.w > 0.5;
+        // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
+        var impact = 0.0;
+        if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
+            impact = rain_impact(in.world, vn.y, 0.49, 0.30);
+        }
+        if (road && g.puddles.x > 0.0) {
+            color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);
+        } else {
+            color *= 1.0 + impact;
+        }
     }
     if (material.shade.x > 0.5) {
         // Блик (№305). `cosA` исходных шейдеров — `lum`: он уже с тенью солнца, у оригинала теней на моделях не было, а
