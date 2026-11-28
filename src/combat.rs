@@ -334,6 +334,7 @@ pub trait View {
     fn max_speed(&self, id: i32) -> f32;
     /// Дальность стрельбы цели (`GetMaxFiringRangeAI` машины или турели).
     fn range(&self, id: i32) -> Option<f32>;
+    fn turret_radius(&self, id: i32) -> Option<f32>;
     /// Высота земли с постройками и дорогами (`GetHeightWithCollisions`).
     fn height(&self, x: f32, z: f32) -> f32;
     /// Сторона карты, м.
@@ -373,6 +374,7 @@ pub struct Role {
     chase: Chase,
     sniper: SniperState,
     peak: Vec3,
+    turret_position: Option<Vec3>,
     denied_height: f32,
     last_change: f64,
     swing_dir: Vec2,
@@ -384,6 +386,8 @@ pub struct Role {
 pub enum Order {
     /// Цель пропала или больше не враг: машина встаёт, команда бросает тактику.
     Drop,
+    /// Остановиться на огневой позиции и продолжать стрельбу.
+    Hold { fire: i32 },
     /// Куда ехать (`SetExternalDestination`; нет — ехать, куда ехала) и в кого стрелять (нет — не стрелять).
     Go { to: Option<Vec3>, fire: Option<i32> },
 }
@@ -413,7 +417,7 @@ fn clamp_land(view: &dyn View, x: f32, z: f32) -> (f32, f32) {
 
 impl Role {
     pub fn new(proto: usize, target: i32) -> Self {
-        Role { proto, target, chase: Chase::Pending, sniper: SniperState::Idle, peak: Vec3::ZERO, denied_height: 10_000.0, last_change: 0.0, swing_dir: Vec2::X, swing_angle: 0.0 }
+        Role { proto, target, chase: Chase::Pending, sniper: SniperState::Idle, peak: Vec3::ZERO, turret_position: None, denied_height: 10_000.0, last_change: 0.0, swing_dir: Vec2::X, swing_angle: 0.0 }
     }
 
     pub fn kind<'a>(&self, tactics: &'a Tactics) -> &'a RoleProto {
@@ -429,6 +433,9 @@ impl Role {
         let my_pos = view.pos(me).unwrap_or(Vec3::ZERO);
         let fire = Some(target);
         let Some(target_pos) = view.pos(target) else { return Order::Drop };
+        if let Some(radius) = view.turret_radius(target) {
+            return self.attack_turret(me, my_pos, target_pos, radius, view);
+        }
         let to = match tactics.roles[self.proto].kind {
             RoleKind::Meat | RoleKind::Cheater => {
                 if matches!(self.chase, Chase::Pending) {
@@ -476,6 +483,40 @@ impl Role {
             RoleKind::Sniper => return self.snipe(me, view),
         };
         Order::Go { to, fire }
+    }
+
+    /// Бой с дотом (#149): занять позицию в дальности оружия и стрелять оттуда.
+    fn attack_turret(&mut self, me: i32, pos: Vec3, turret: Vec3, radius: f32, view: &dyn View) -> Order {
+        let fire = Some(self.target);
+        let aim = view.center(self.target).unwrap_or(turret);
+        let size = view.size(me);
+        let clearance = radius + Vec2::new(size.x, size.z).length() * 0.5;
+        let offset = Vec2::new(pos.x - turret.x, pos.z - turret.z);
+        let range = view.range(me).unwrap_or(0.0);
+        let except = [self.target];
+        let can_fire = pos.distance(aim) < range && view.damage_at(me, None, aim, &except) > 0.0;
+        if offset.length() >= clearance && (range <= clearance || can_fire) {
+            self.turret_position = None;
+            return Order::Hold { fire: self.target };
+        }
+        let firing_position = self.turret_position.get_or_insert_with(|| {
+            let away = offset.try_normalize().unwrap_or(Vec2::X);
+            let side = away.perp();
+            // Та же доля дальности, что у штатного поиска позиции снайпера.
+            let distance = (range * (2.0 / 3.0)).max(clearance);
+            let muzzle_height = view.center(me).map_or(0.0, |p| (p.y - pos.y).max(0.0));
+            let positions = [away, side, -side, -away].map(|dir| {
+                let (x, z) = clamp_land(view, turret.x + dir.x * distance, turret.z + dir.y * distance);
+                Vec3::new(x, view.height(x, z), z)
+            });
+            positions.into_iter()
+                .filter(|p| Vec2::new(p.x - turret.x, p.z - turret.z).length() >= clearance)
+                .filter(|p| view.damage_at(me, Some(*p + Vec3::Y * muzzle_height), aim, &except) > 0.0)
+                .min_by(|a, b| a.distance_squared(pos).total_cmp(&b.distance_squared(pos)))
+                .or_else(|| positions.into_iter().find(|p| Vec2::new(p.x - turret.x, p.z - turret.z).length() >= clearance))
+                .unwrap_or(pos)
+        });
+        Order::Go { to: Some(*firing_position), fire }
     }
 
     /// `CreateChaseMotionTactic`: «мясо» кружит на 2–5 своих размеров или выписывает восьмёрку на
@@ -775,7 +816,8 @@ pub fn attack_order(sh: &mut Shared, team: i32) -> Param {
     } else {
         let positions: Vec<Vec3> = vehicles.iter().filter_map(|v| sh.world.get(*v)).map(|e| e.pos).collect();
         let center = positions.iter().sum::<Vec3>() / positions.len().max(1) as f32;
-        if (center - targets_center(sh, team)).length() > 250.0 {
+        let chasing = vehicles.iter().filter_map(|v| sh.roles.get(v)).any(|r| sh.world.get(r.target).is_some_and(|e| e.class != "StaticAutoGun"));
+        if chasing && (center - targets_center(sh, team)).length() > 250.0 {
             // Догонять — дело команды, только если её машин не ведёт ничто другое: спутник
             // (`GetNpcMotionControllerId`) или внешний путь (`bIsMovingAlongExternalPath`).
             let driven = vehicles.iter().any(|&v| sh.world.controller_of(v).is_some() || sh.on_paths.contains(&v));

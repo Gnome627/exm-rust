@@ -1928,8 +1928,8 @@ impl combat::View for SceneView<'_> {
     }
 
     fn center(&self, id: i32) -> Option<Vec3> {
-        match self.unit(id) {
-            Some((who, _)) => Some(self.drive.center(who, self.level)),
+        match self.drive.who_of(id) {
+            Some(who) => Some(self.drive.center(who, self.level)),
             None => self.pos(id),
         }
     }
@@ -1959,6 +1959,11 @@ impl combat::View for SceneView<'_> {
             return self.drive.turrets.iter().find(|x| x.target == t).map(|x| x.gun.spec.firing_range);
         }
         self.unit(id).and(self.fighters.get(&id)).map(|f| f.range)
+    }
+
+    fn turret_radius(&self, id: i32) -> Option<f32> {
+        let &target = self.drive.turret_of.get(&id)?;
+        Some(self.level.targets[target].intersection)
     }
 
     /// `GetHeightWithCollisions(x, z, false)`: луч сверху с 3000 м по неподвижному — рельеф, дороги, постройки.
@@ -5556,7 +5561,7 @@ impl Drive {
         gun.fire_dir(owner).cross((point - base).normalize_or_zero()).length() < 0.02
     }
 
-    /// Линия от `from` до `to` ничем не закрыта, кроме машин `except` и самого стрелка
+    /// Линия от `from` до `to` ничем не закрыта, кроме объектов `except` и самого стрелка
     /// (`ai::PointIsReachable`).
     fn line_clear(&self, who: Who, except: &[Who], from: Vec3, to: Vec3) -> bool {
         let d = to - from;
@@ -5564,13 +5569,13 @@ impl Drive {
         if distance < 0.001 {
             return true;
         }
-        let mut bodies: Vec<physics::RigidBodyHandle> = except.iter().filter_map(|&w| self.unit(w)).map(|u| u.car.body()).collect();
-        bodies.extend(self.unit(who).map(|u| u.car.body()));
-        let own = match who {
-            Who::Turret(t) => self.turrets.iter().find(|x| x.target == t).map_or(&[][..], |x| &x.own[..]),
-            _ => &[][..],
-        };
-        match self.physics.sight_ray(&bodies, own, from, d / distance, distance) {
+        let excluded = std::iter::once(who).chain(except.iter().copied());
+        let bodies: Vec<_> = excluded.clone().filter_map(|w| self.unit(w)).map(|u| u.car.body()).collect();
+        let placements: Vec<_> = excluded.filter_map(|w| match w {
+            Who::Turret(t) => self.turrets.iter().find(|x| x.target == t),
+            _ => None,
+        }).flat_map(|t| t.own.iter().copied()).collect();
+        match self.physics.sight_ray(&bodies, &placements, from, d / distance, distance) {
             None => true,
             Some((hit, _)) => hit * hit + 0.01 > distance * distance,
         }
@@ -7329,6 +7334,12 @@ impl Drive {
                     combat::set_attacking(sh, id, false);
                     self.others[i].gunner.order = None;
                     dropped.push(id);
+                }
+                Order::Hold { fire } => {
+                    if let Some(e) = sh.world.get_mut(id) {
+                        (e.destination, e.moving) = (None, false);
+                    }
+                    self.others[i].gunner.order = Some(Some(fire));
                 }
                 Order::Go { to, fire } => {
                     if let (Some(to), Some(e)) = (to, sh.world.get_mut(id)) {
