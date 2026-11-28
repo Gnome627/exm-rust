@@ -20,8 +20,10 @@
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Во сколько раз карта меньше кадра по стороне: затенение плавное, края держит выборка по глубине у модели.
 const SCALE: u32 = 4;
-/// Радиус, в котором ищется горизонт, м: щели и выступы машин, контакт колёс и днища с землёй.
+/// Радиус, в котором ищется горизонт на моделях, м: щели и выступы машин.
 const RADIUS: f32 = 1.0;
+/// Радиус затенения грунта и дорог, м: видимый край тени должен доставать от днища грузовика до земли за колёсами.
+const GROUND_RADIUS: f32 = 2.5;
 /// Направлений по экрану и шагов на каждом.
 const DIRS: u32 = 6;
 const STEPS: u32 = 3;
@@ -131,7 +133,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         n = -n;
     }
     // Радиус в точках карты на глубине точки.
-    let rpx = clamp(RADIUS * p.size.w / depth, f32(STEPS), 128.0);
+    let radius = select(RADIUS, GROUND_RADIUS, c.w > 0.0);
+    let rpx = clamp(radius * p.size.w / depth, f32(STEPS), 128.0);
     // Поворот направлений и сдвиг шагов — постоянный узор 4×4 по точке карты (матрица Байера), не по кадрам: второй
     // проход усредняет окно 4×4, и каждая точка собирает все 16 поворотов. При постоянных направлениях сдвиги,
     // округлённые до точек карты, ложились на гранях столбцами.
@@ -158,7 +161,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
             if (l2 < 1.0e-6) {
                 continue;
             }
-            let falloff = clamp(1.0 - l2 / (RADIUS * RADIUS), 0.0, 1.0);
+            let t = clamp(1.0 - l2 / (radius * radius), 0.0, 1.0);
+            let falloff = select(t, t * t * (3.0 - 2.0 * t), c.w > 0.0);
             let horizon = (dot(v, n) * inverseSqrt(l2) - BIAS) * falloff;
             h = max(h, vec2<f32>(horizon, select(0.0, horizon, q.w < 0.0)));
         }
@@ -198,6 +202,21 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
             weight = weight + w;
             let ground_weight = w * s.a;
             ground = ground + vec2<f32>(s.b * ground_weight, ground_weight);
+        }
+    }
+    // У тени от протяжённого неба мягкая кромка. Дальние выборки только для
+    // земли, с тем же отсечением по глубине и без примеси видимости моделей.
+    if (c.a > 0.0) {
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                if (x == 0 && y == 0) {
+                    continue;
+                }
+                let at = clamp(px + vec2<i32>(x, y) * 3, vec2<i32>(0), size - 1);
+                let s = textureLoad(raw, at, 0);
+                let w = s.a * clamp(1.0 - abs(s.g - c.g) / tol, 0.0, 1.0);
+                ground = ground + vec2<f32>(s.b * w, w);
+            }
         }
     }
     textureStore(out, px, vec4<f32>(sum / weight, c.g, ground.x / max(ground.y, 1e-6), c.a));
@@ -302,7 +321,7 @@ impl AoPass {
             ],
         });
         let consts = format!(
-            "const SCALE: i32 = {SCALE};\nconst SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
+            "const SCALE: i32 = {SCALE};\nconst SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst GROUND_RADIUS: f32 = {GROUND_RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
             super::ssr::SKY_DEPTH
         );
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };

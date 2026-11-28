@@ -189,7 +189,10 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f
     }
     let visibility = pow(clamp(taps.x / taps.y, 0.0, 1.0), g.ao.x);
     let direct_share = select(0.0, clamp(g.weather.y, 0.0, 1.0), g.weather.z > 0.5);
-    let sky = min(min(baked * (1.0 - direct_share), lit), g.sky.rgb * 0.5);
+    // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
+    // тёмный цвет грозовых облаков сам по себе не означает, что рассеянного света нет.
+    let sky_tint = g.sky.rgb / max(max(g.sky.r, g.sky.g), max(g.sky.b, 1.0e-3));
+    let sky = min(baked * (1.0 - direct_share), lit) * sky_tint;
     return lit - sky * (1.0 - visibility);
 }
 
