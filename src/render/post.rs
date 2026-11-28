@@ -36,8 +36,8 @@ struct Params {
     sepia: vec4<f32>,
     // Шаг размытия в долях текстуры (x, y).
     step: vec4<f32>,
-    // x — гало, y — аберрация.
-    lens: vec4<f32>,
+    // UV солнца, сила гало, соотношение сторон.
+    sun_flare: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -71,18 +71,21 @@ fn fs_down(in: VsOut) -> @location(0) vec4<f32> {
     return clamp(vec4<f32>(c.rgb, a), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
-fn halo_source(uv: vec2<f32>) -> vec3<f32> {
+fn scene_peak(uv: vec2<f32>) -> f32 {
     let c = textureSample(scene, lin, uv).rgb;
-    let peak = max(c.r, max(c.g, c.b));
-    return c * smoothstep(0.84, 1.0, peak);
+    return max(c.r, max(c.g, c.b));
 }
 
+// Один пиксель хранит видимость диска. Сравниваем его с фоном вокруг, чтобы светлое небо само не давало блики.
 @fragment
-fn fs_halo_down(in: VsOut) -> @location(0) vec4<f32> {
-    let d = 1.0 / vec2<f32>(textureDimensions(scene));
-    let c = halo_source(in.uv + d) + halo_source(in.uv - d)
-        + halo_source(in.uv + vec2<f32>(d.x, -d.y)) + halo_source(in.uv + vec2<f32>(-d.x, d.y));
-    return vec4<f32>(c * 0.25, 1.0);
+fn fs_halo_visibility() -> @location(0) vec4<f32> {
+    let uv = params.sun_flare.xy;
+    let dx = vec2<f32>(0.085 / params.sun_flare.w, 0.0);
+    let dy = vec2<f32>(0.0, 0.085);
+    let sky = 0.25 * (scene_peak(uv + dx) + scene_peak(uv - dx) + scene_peak(uv + dy) + scene_peak(uv - dy));
+    let disc = scene_peak(uv);
+    let visible = smoothstep(0.76, 0.98, disc) * smoothstep(0.025, 0.13, disc - sky);
+    return vec4<f32>(visible, 0.0, 0.0, 1.0);
 }
 
 // `post_blur_vs20`/`post_blur_ps20`: четыре соседа крестом поровну.
@@ -92,6 +95,26 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let c1 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(0.0, s.y)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(0.0, s.y)), 0.5);
     let c2 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(s.x, 0.0)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(s.x, 0.0)), 0.5);
     return mix(c1, c2, 0.5);
+}
+
+// Блики лежат на оси от солнца к оптическому центру. Размеры указаны в долях высоты кадра.
+fn flare_ring(p: vec2<f32>, radius: f32) -> f32 {
+    let r = length(p) / radius;
+    let rim = 1.0 - smoothstep(0.03, 0.24, abs(r - 0.77));
+    return (1.0 - smoothstep(0.14, 1.08, r)) * 0.42 + rim * 0.58;
+}
+
+fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
+    let aspect = vec2<f32>(params.sun_flare.w, 1.0);
+    let p = (uv - vec2<f32>(0.5)) * aspect;
+    let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * aspect;
+    let visible = textureLoad(halo_tex, vec2<i32>(0), 0).r;
+    let strength = params.sun_flare.z * visible * smoothstep(0.055, 0.21, length(sun));
+    let warm = flare_ring(p - sun * 0.66, 0.046) * vec3<f32>(0.48, 0.31, 0.13);
+    let green = flare_ring(p - sun * 0.43, 0.026) * vec3<f32>(0.20, 0.45, 0.30);
+    let blue = flare_ring(p - sun * 0.20, 0.067) * vec3<f32>(0.19, 0.35, 0.54);
+    let red = flare_ring(p + sun * 0.24, 0.033) * vec3<f32>(0.37, 0.15, 0.09);
+    return (warm + green + blue + red) * strength;
 }
 
 fn sat(c: vec3<f32>) -> vec3<f32> {
@@ -107,7 +130,7 @@ fn r11(c: vec3<f32>) -> vec3<f32> {
 fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(scene, lin, in.uv).rgb;
     // Радиальный сдвиг растёт к углам. Центральная часть кадра остаётся резкой.
-    if (params.lens.y > 0.0 && params.step.z == 0.0) {
+    if (params.step.w > 0.0 && params.step.z == 0.0) {
         let radial = in.uv - vec2<f32>(0.5);
         let shift = radial * dot(radial, radial) * 0.009;
         c.r = textureSample(scene, lin, in.uv + shift).r;
@@ -127,9 +150,8 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         let glow = r11(vec3<f32>(2.0 * params.bloom.z * b.a));
         c = sat(r + glow);
     }
-    if (params.lens.x > 0.0) {
-        let glow = textureSample(halo_tex, lin, in.uv).rgb;
-        c = sat(c + (vec3<f32>(1.0) - c) * glow * 0.55);
+    if (params.sun_flare.z > 0.0) {
+        c = mix(c, vec3<f32>(1.0), sat(lens_flare(in.uv)));
     }
     if (params.on.z > 0.0) {
         c = sat(mix(c, params.mask.rgb, params.mask.a));
@@ -178,8 +200,8 @@ impl Small {
 }
 
 pub struct PostPass {
-    halo_down: wgpu::RenderPipeline,
-    halo: [wgpu::TextureView; 2],
+    halo_visibility: wgpu::RenderPipeline,
+    halo: wgpu::TextureView,
     down: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
@@ -236,10 +258,10 @@ impl PostPass {
             })
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 10, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 8, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         PostPass {
-            halo_down: pipeline("fs_halo_down"),
-            halo: Self::halo_targets(device, format, width, height),
+            halo_visibility: pipeline("fs_halo_visibility"),
+            halo: texture(device, "post sun visibility", format, 1, 1),
             down: pipeline("fs_down"),
             blur: pipeline("fs_blur"),
             compose: pipeline("fs_compose"),
@@ -258,10 +280,6 @@ impl PostPass {
         .rebound(device)
     }
 
-    fn halo_targets(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> [wgpu::TextureView; 2] {
-        ["post halo 1", "post halo 2"].map(|label| texture(device, label, format, width / 4, height / 4))
-    }
-
     /// Группы привязок заново — после смены целей.
     fn rebound(mut self, device: &wgpu::Device) -> Self {
         self.rebind(device);
@@ -275,22 +293,18 @@ impl PostPass {
             binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[pass % 2], 2 + pass as u64));
         }
         for h in 0..2 {
-            binds.push(self.bind(device, &self.halo[0], &s.history[h], &s.bloom[0], 0));
+            binds.push(self.bind(device, &self.halo, &s.history[h], &s.bloom[0], 0));
         }
         for h in 0..2 {
             binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 6));
         }
         binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[0], 7));
-        for pass in 0..2 {
-            binds.push(self.bind(device, &self.scene, &s.history[0], &self.halo[pass], 8 + pass as u64));
-        }
         self.binds = binds;
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.size = (width, height);
         self.scene = texture(device, "post scene", self.format, width, height);
-        self.halo = Self::halo_targets(device, self.format, width, height);
         self.small = Small::new(device, self.format, self.size, self.small.div);
         self.fresh = false;
         self.rebind(device);
@@ -326,7 +340,7 @@ impl PostPass {
 
     /// Кадр из `scene` с графическими и сценарными постэффектами в `target`.
     /// Без размытия движения история не пишется — в следующий раз её альфа не берётся.
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, graphics: &crate::graphics::Graphics) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, graphics: &crate::graphics::Graphics, sun_flare: [f32; 4]) {
         let div = if graphics.bloom == 1 { 4 } else { 2 };
         if div != self.small.div {
             self.small = Small::new(device, self.format, self.size, div);
@@ -345,22 +359,17 @@ impl PostPass {
         };
         let on = [blur_alpha, bloom_on, frame.mask.is_some() as u8 as f32, sepia_on];
         // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`),
-        // 6 — история, 7 — выборка источников гало, 8 и 9 — его размытие.
-        let mut slots = [[[0.0f32; 4]; 16]; 10];
-        let lens = [graphics.halo as u8 as f32, graphics.chromatic_aberration as u8 as f32, 0.0, 0.0];
+        // 6 — история, 7 — оценка видимости солнца.
+        let mut slots = [[[0.0f32; 4]; 16]; 8];
         let width = frame.bloom.map_or(0.0, |bl| bl.width);
         for (i, slot) in slots.iter_mut().enumerate() {
             let w = width + 0.25 + i.saturating_sub(2) as f32;
             let step = match i {
                 2..=5 => [w / self.size.0 as f32, w / self.size.1 as f32, 0.0, 0.0],
                 6 => [0.0, 0.0, 1.0, 0.0],
-                8..=9 => {
-                    let radius = if i == 8 { 6.0 } else { 12.0 };
-                    [radius / self.size.0 as f32, radius / self.size.1 as f32, 0.0, 0.0]
-                }
-                _ => [0.0; 4],
+                _ => [0.0, 0.0, 0.0, graphics.chromatic_aberration as u8 as f32],
             };
-            slot[..6].copy_from_slice(&[on, b, mask, sepia, step, lens]);
+            slot[..6].copy_from_slice(&[on, b, mask, sepia, step, sun_flare]);
         }
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&slots));
         let (prev, next) = (self.current, 1 - self.current);
@@ -371,11 +380,8 @@ impl PostPass {
                 Self::quad(encoder, "post bloom blur", &self.small.bloom[1 - pass % 2], &self.blur, &self.binds[1 + pass]);
             }
         }
-        if graphics.halo {
-            Self::quad(encoder, "post halo down", &self.halo[0], &self.halo_down, &self.binds[9]);
-            for pass in 0..2 {
-                Self::quad(encoder, "post halo blur", &self.halo[1 - pass], &self.blur, &self.binds[10 + pass]);
-            }
+        if sun_flare[2] > 0.0 {
+            Self::quad(encoder, "post sun visibility", &self.halo, &self.halo_visibility, &self.binds[9]);
         }
         let bind = &self.binds[5 + prev];
         Self::quad(encoder, "post compose", target, &self.compose, bind);

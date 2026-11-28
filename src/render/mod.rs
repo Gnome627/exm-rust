@@ -4224,6 +4224,22 @@ impl Renderer {
         (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
 
+    /// Координаты диска солнца и сила линзовых бликов для постобработки.
+    fn sun_flare(&self, sun_dir: Vec3, aspect: f32) -> [f32; 4] {
+        if !self.graphics.halo || self.globals.options[1] <= 0.0 || sun_dir.y <= 0.0 {
+            return [0.0; 4];
+        }
+        let clip = Mat4::from_cols_array_2d(&self.globals.view_proj) * sun_dir.extend(0.0);
+        if clip.w <= 0.0 {
+            return [0.0; 4];
+        }
+        let x = 0.5 + 0.5 * clip.x / clip.w;
+        let y = 0.5 - 0.5 * clip.y / clip.w;
+        let edge = x.min(y).min(1.0 - x).min(1.0 - y);
+        let strength = (edge / 0.055).clamp(0.0, 1.0) * (sun_dir.y / 0.12).min(1.0) * self.globals.options[1];
+        [x, y, strength, aspect]
+    }
+
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
@@ -4500,7 +4516,8 @@ impl Renderer {
         let gamma = self.graphics.gamma();
         // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
         let post_frame = self.post_frame;
-        let post_on = post_frame.any() || self.graphics.halo || self.graphics.chromatic_aberration;
+        let sun_flare = self.sun_flare(sun_dir, aspect);
+        let post_on = post_frame.any() || sun_flare[2] > 0.0 || self.graphics.chromatic_aberration;
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
         let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
@@ -4915,7 +4932,7 @@ impl Renderer {
             } else {
                 target
             };
-            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics);
+            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics, sun_flare);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "постэффекты");
             }
