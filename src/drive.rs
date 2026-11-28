@@ -570,7 +570,7 @@ struct Piece {
     dents: crate::deform::Dents,
     dents_dirty: bool,
     /// Точки модели (кабина, кузов): середина вмятины садится на ближайшую — коробка корпуса шире модели.
-    surface: Option<std::sync::Arc<Vec<Vec3>>>,
+    surface: Option<std::sync::Arc<crate::deform::Surface>>,
     shift: Vec3,
 }
 
@@ -3209,17 +3209,16 @@ impl Drive {
     /// Колесо — урон по шасси (у оригинала `Wheel` не часть машины, и урон по нему пропадал; решение пользователя
     /// 25.10.2026: по колёсам и шасси проходит любой урон).
     fn owner_of(&self, collider: physics::ColliderHandle) -> Option<(Who, usize)> {
-        if let Some(part) = self.player.car.part_of(collider) {
-            return Some((Who::Player, part));
-        }
-        if let Some(found) = self.others.iter().enumerate().find_map(|(i, u)| Some((Who::Other(i), u.car.part_of(collider)?))) {
-            return Some(found);
-        }
-        let body = self.physics.wheel_owner(collider)?;
-        if self.player.car.body() == body {
-            return Some((Who::Player, 0));
-        }
-        self.others.iter().position(|u| u.car.body() == body).map(|i| (Who::Other(i), 0))
+        let wheel = self.physics.wheel_owner(collider);
+        let body = wheel.or_else(|| self.physics.collider_body(collider))?;
+        let (who, car) = if self.player.car.body() == body {
+            (Who::Player, &self.player.car)
+        } else {
+            let (i, unit) = self.others.iter().enumerate().find(|(_, u)| u.car.body() == body)?;
+            (Who::Other(i), &unit.car)
+        };
+        let part = if wheel.is_some() { 0 } else { car.part_of(collider)? };
+        Some((who, part))
     }
 
     fn belong(&self, who: Who, level: &Level) -> i32 {
@@ -8711,6 +8710,9 @@ impl Drive {
         // В оригинале коэффициент растёт на коротких кадрах: удар приходится на один кадр.
         let coeff = game.config_f32("ai_min_frame_time", 0.05) / physics::STEP * game.config_f32("ai_clash_coeff", 0.01);
         for impact in std::mem::take(&mut self.physics.impacts) {
+            if impact.speed <= 1.0_f32.min(floor) {
+                continue;
+            }
             self.crash_effect(game, level, &impact);
             self.crash_dent(&impact);
             let over = (impact.speed - floor).max(0.0);
@@ -8737,7 +8739,7 @@ impl Drive {
 
     /// Вмятина от удара корпусом (`deform.rs`): машине доля удара по массам — лёгкая мнётся сильнее тяжёлой.
     fn crash_dent(&mut self, impact: &physics::Impact) {
-        if self.deform <= 0.0 {
+        if self.deform <= 0.0 || impact.speed <= crate::deform::CRASH_SPEED {
             return;
         }
         // Колесо (посадка с прыжка, наезд на бордюр) кузов не мнёт: оно `owner_of` отдаётся шасси, а шасси — ближайшей

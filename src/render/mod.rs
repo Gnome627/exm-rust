@@ -4867,8 +4867,8 @@ impl Renderer {
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
         // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
         let rays = self.god_rays_color(&camera, aspect);
-        self.god_rays.ensure(&self.device, rays.is_some().then_some(self.size));
         if let Some((color, strength)) = rays {
+            self.god_rays.ensure(&self.device, self.size);
             let out = if post_on {
                 &self.post_pass.scene
             } else if grade_on {

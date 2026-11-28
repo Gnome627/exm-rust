@@ -300,6 +300,7 @@ pub struct Physics {
     own_updates: HashMap<RigidBodyHandle, distance::OwnUpdate>,
     /// Оси колёс в мире на этом шаге — обработчику контакта колеса.
     wheel_axles: HashMap<ColliderHandle, Vector3<f32>>,
+    wheel_owners: HashMap<ColliderHandle, RigidBodyHandle>,
     /// Сцепление колёс не как у грунта на этом шаге: масло (`GetOnOilMode` — нет сцепления нигде) и множитель
     /// турбоускорения на грунте рельефа. Колёса с обычным сцеплением здесь не лежат.
     wheel_grip: HashMap<ColliderHandle, (bool, f32)>,
@@ -721,6 +722,7 @@ impl Physics {
             car_wheels: HashMap::new(),
             own_updates: HashMap::new(),
             wheel_axles: HashMap::new(),
+            wheel_owners: HashMap::new(),
             wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
             passable: HashSet::new(),
@@ -1320,6 +1322,13 @@ impl Physics {
             return;
         }
         car.dead = true;
+        // У неподвижного остова колёса и корпус могут уснуть вместе. Столкновение снова разбудит их.
+        let wheels = self.wheel_bodies(car.body);
+        for body in std::iter::once(car.body).chain(wheels) {
+            let activation = self.bodies[body].activation_mut();
+            activation.normalized_linear_threshold = RigidBodyActivation::default_normalized_linear_threshold();
+            activation.angular_threshold = RigidBodyActivation::default_angular_threshold();
+        }
         let impulse = car.mass * throw_coeff * 9.81 * STEP;
         self.bodies[car.body].apply_impulse(Vector3::new(0.0, impulse, 0.0), true);
     }
@@ -1329,6 +1338,7 @@ impl Physics {
         let gone = self.car_wheels.get_mut(&car.body).and_then(|ws| ws.get_mut(wheel)).and_then(Option::take);
         if let Some(w) = gone {
             self.wheel_axles.remove(&w.collider);
+            self.wheel_owners.remove(&w.collider);
             self.wheel_grip.remove(&w.collider);
             self.remove_body(w.body);
         }
@@ -1339,7 +1349,11 @@ impl Physics {
 
     /// Тело корпуса машины, чьё колесо — этот коллайдер.
     pub fn wheel_owner(&self, collider: ColliderHandle) -> Option<RigidBodyHandle> {
-        self.car_wheels.iter().find(|(_, ws)| ws.iter().flatten().any(|w| w.collider == collider)).map(|(&b, _)| b)
+        self.wheel_owners.get(&collider).copied()
+    }
+
+    pub fn collider_body(&self, collider: ColliderHandle) -> Option<RigidBodyHandle> {
+        self.colliders.get(collider)?.parent()
     }
 
     /// Тела колёс машины (на месте).
@@ -1351,6 +1365,7 @@ impl Physics {
     fn remove_wheels(&mut self, chassis: RigidBodyHandle) {
         for w in self.car_wheels.remove(&chassis).unwrap_or_default().into_iter().flatten() {
             self.wheel_axles.remove(&w.collider);
+            self.wheel_owners.remove(&w.collider);
             self.wheel_grip.remove(&w.collider);
             self.spaces.remove(&w.body);
             self.remove_body(w.body);
@@ -1398,6 +1413,7 @@ impl Physics {
     /// связи и есть то, что решатель продолжит; без переноса заданная телу скорость пропала бы.
     fn sync_wheel_joints(&mut self) {
         let h = self.params.dt;
+        let mut wheel_speeds = Vec::new();
         for &chassis in self.car_wheels.keys() {
             let Some(link) = self.multibody_joints.rigid_body_link(chassis).copied() else { continue };
             let Some(mb) = self.multibody_joints.get_multibody_mut_internal(link.multibody) else { continue };
@@ -1414,21 +1430,25 @@ impl Physics {
                 b.set_linvel(lin, false);
                 b.set_angvel(ang, false);
             }
-            let mut coords = Vec::new();
+            wheel_speeds.clear();
+            let mut root_speed = None;
             for l in mb.links() {
                 let b = &self.bodies[l.rigid_body_handle()];
                 let Some(parent) = l.parent_id().and_then(|p| mb.link(p)) else {
-                    coords.push((0, [b.linvel().x, b.linvel().y, b.linvel().z, b.angvel().x, b.angvel().y, b.angvel().z].to_vec()));
+                    root_speed = Some([b.linvel().x, b.linvel().y, b.linvel().z, b.angvel().x, b.angvel().y, b.angvel().z]);
                     continue;
                 };
                 let p = &self.bodies[parent.rigid_body_handle()];
                 let frame = parent.local_to_world().rotation * l.joint().data.local_frame1.rotation;
                 let lin = frame.inverse() * (b.linvel() - p.linvel() - p.angvel().cross(&(b.center_of_mass() - p.center_of_mass())));
                 let ang = frame.inverse() * (b.angvel() - p.angvel());
-                coords.push((l.assembly_id(), vec![lin.y, ang.x]));
+                wheel_speeds.push((l.assembly_id(), [lin.y, ang.x]));
             }
             let mut v = mb.generalized_velocity_mut();
-            for (at, values) in coords {
+            if let Some(values) = root_speed.filter(|values| values.len() <= v.len()) {
+                v.as_mut_slice()[..values.len()].copy_from_slice(&values);
+            }
+            for &(at, values) in &wheel_speeds {
                 if at + values.len() > v.len() {
                     continue;
                 }
@@ -2102,20 +2122,38 @@ impl Physics {
     /// heightfield rapier (`Terrain::surface`: треугольники с той же диагональю), а не билинейная: на скрученной ячейке
     /// крутого склона билинейная выше поверхности на полметра, колесо, стоящее на земле, считалось закопанным, и машину
     /// подбрасывало толчками.
-    fn unbury(&mut self, chassis: RigidBodyHandle) {
+    fn unbury(&mut self, chassis: RigidBodyHandle, wreck: bool) {
+        if self.bodies[chassis].is_sleeping() {
+            return;
+        }
         let bodies: Vec<RigidBodyHandle> = std::iter::once(chassis).chain(self.wheel_bodies(chassis)).collect();
         let mut buried = false;
-        let mut depth = 0.0f32;
-        for &b in &bodies {
-            let Some(rb) = self.bodies.get(b) else { continue };
+        for &body in &bodies {
+            let rb = &self.bodies[body];
             if !rb.is_dynamic() || !rb.is_enabled() {
                 return;
             }
-            for &c in rb.colliders() {
+            for &collider in rb.colliders() {
+                let center = self.colliders[collider].translation();
+                buried |= center.y < self.ground.surface(center.x, center.z);
+            }
+        }
+        if !buried {
+            return;
+        }
+        let mut depth = 0.0f32;
+        for &b in &bodies {
+            for &c in self.bodies[b].colliders() {
                 let Some(co) = self.colliders.get(c) else { continue };
+                // Остов может лежать поперёк склона с частью формы ниже рельефа. Если решатель уже
+                // держит его на рельефе, подъём всего корпуса лишь начинает падение заново.
+                if wreck && self.terrain.and_then(|ground| self.narrow.contact_pair(c, ground))
+                    .is_some_and(|pair| pair.has_any_active_contact)
+                {
+                    return;
+                }
                 let pos = co.position();
                 let center = pos.translation.vector;
-                buried |= center.y < self.ground.surface(center.x, center.z);
                 let points: Vec<Point3<f32>> = match co.shape().as_cuboid() {
                     Some(cube) => {
                         let h = cube.half_extents;
@@ -2131,7 +2169,7 @@ impl Physics {
                 }
             }
         }
-        if !buried || depth <= 0.0 {
+        if depth <= 0.0 {
             return;
         }
         for b in bodies {
@@ -2588,6 +2626,7 @@ impl Physics {
                 .collision_groups(InteractionGroups::new(Group::GROUP_2 | Group::GROUP_6, Group::ALL))
                 .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS | ActiveHooks::FILTER_CONTACT_PAIRS);
             let collider = self.colliders.insert_with_parent(collider, wb, &mut self.bodies);
+            self.wheel_owners.insert(collider, body);
             self.bodies[wb].recompute_mass_properties_from_colliders(&self.colliders);
             // Пружина шарнира ODE: жёсткость ERP / (CFM · шаг), вязкость (1 − ERP) / CFM; масса в физике × 10 — и они.
             let stiffness = wheel.erp / (wheel.cfm * ODE_STEP) * MASS_SCALE;
@@ -2654,8 +2693,8 @@ impl Physics {
     /// списках шага: они же «игроки» для невидимых стен `player_passmap.bin`.
     pub fn step(&mut self, controlled: &mut [(&mut Car, Input)], parked: &mut [&mut Car]) {
         self.remember_poses();
-        for body in controlled.iter().map(|(c, _)| c.body).chain(parked.iter().map(|c| c.body)) {
-            if !self.own_active(body) { self.unbury(body); }
+        for car in controlled.iter().map(|(car, _)| &**car).chain(parked.iter().map(|car| &**car)) {
+            if !self.own_active(car.body) { self.unbury(car.body, car.dead); }
         }
         let t0 = std::time::Instant::now();
         // Скорости машин до шага и сил колёс: по ним — удар о ломаемый объект (`CollideVehicleAndBreakableObject`
@@ -2748,8 +2787,11 @@ impl Physics {
                         Obstacle::Fixed
                     };
                     let (p, n) = (glam::Vec3::new(point.x, point.y, point.z), glam::Vec3::new(manifold.data.normal.x, manifold.data.normal.y, manifold.data.normal.z));
-                    let all: Vec<_> = pair.manifolds.iter().flat_map(|m| m.points.iter()).map(|c| first.position() * c.local_p1).collect();
-                    let middle = all.iter().fold(glam::Vec3::ZERO, |a, q| a + glam::Vec3::new(q.x, q.y, q.z)) / all.len().max(1) as f32;
+                    let (sum, count) = pair.manifolds.iter().flat_map(|m| &m.points).fold((Vec3::ZERO, 0), |(sum, count), c| {
+                        let q = first.position() * c.local_p1;
+                        (sum + Vec3::new(q.x, q.y, q.z), count + 1)
+                    });
+                    let middle = sum / count.max(1) as f32;
                     self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n, middle, surface, breakable });
                     // Вторая машина получает свой удар от того же касания.
                     if other_is_car {
@@ -2896,6 +2938,9 @@ impl Physics {
     /// Здесь колесо — луч, и мотор — сила на ободе, которая доводит скорость колеса до целевой.
     /// `player` — машиной правит человек; остальные ждут на месте (`SetThrottle(0, true)`).
     fn control(&mut self, car: &mut Car, input: Input, player: bool) {
+        if car.dead && self.bodies[car.body].is_sleeping() {
+            return;
+        }
         let e = car.engine;
         let own = self.own_active(car.body);
         let (rotation, velocity, mass) = {
@@ -3091,7 +3136,7 @@ impl Physics {
         for (wb, k) in drags {
             let b = &mut self.bodies[wb];
             let v = *b.linvel();
-            b.apply_impulse(-v * (k * STEP * MASS_SCALE), true);
+            b.apply_impulse(-v * (k * STEP * MASS_SCALE), !car.dead);
         }
         let body = &mut self.bodies[car.body];
         // `_ApplyStabilizingForces`: на скорости машину прижимает к земле, а руль доворачивает
@@ -4088,6 +4133,24 @@ mod tests {
         run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
         p.remove_car(&a);
         run(&mut p, &mut [&mut b, &mut t], 10);
+    }
+
+    #[test]
+    fn wreck_can_settle_and_wake_after_impact() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        p.kill_car(&mut car, 4.0);
+        for _ in 0..600 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        assert!(p.bodies[car.body].is_sleeping(), "остов не успокоился");
+        assert!(p.wheel_bodies(car.body).iter().all(|&b| p.bodies[b].is_sleeping()));
+        p.push_car(car.body, Vec3::new(0.0, p.car_mass(&car), 0.0));
+        p.step(&mut [], &mut [&mut car]);
+        assert!(!p.bodies[car.body].is_sleeping(), "толчок не разбудил остов");
     }
 
     /// #113: хост в сети закрепляет свою машину (`pin_car`) у выезда, пока ждёт гостей, и у ворот города. С колёсами —
