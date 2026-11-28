@@ -857,39 +857,36 @@ impl System {
             return;
         }
         let time = l.time;
-        let mut i = 0;
-        while i < l.particles.len() {
-            let p = &mut l.particles[i];
+        let origin = l.xform.w_axis.truncate();
+        l.particles.retain_mut(|p| {
             for a in &self.attrs {
                 a.affect_particle(p, time, &local, self.orient, self.scaleparts, rng);
             }
             self.emitter.local_stop(p, time);
             p.fade -= dt;
-            if p.fade > 0.0 {
-                if self.have_trail {
-                    // `TrailLen` системы — из данных: 0 и меньше давали `clamp(0, -1)` (№328).
-                    let idx = crate::cpp::clamp(((1.0 - p.fade / p.ttl) * (self.trail_len - 1) as f32) as i32, 0, self.trail_len - 1);
-                    if idx >= p.trail.len() as i32 && p.trail.len() < MAX_TRAIL as usize {
-                        p.trail.push(Trail { origin: p.origin, locorigin: p.locorigin, size: p.size, clr: p.clr });
-                    }
-                }
-                p.step(dt);
-                if self.update_xform {
-                    p.origin = l.xform.w_axis.truncate();
-                }
-                i += 1;
-            } else {
-                l.particles.remove(i);
+            if !(p.fade > 0.0) {
+                return false;
             }
-        }
-        let attrs = std::mem::take(&mut self.attrs);
-        for a in &attrs {
+            if self.have_trail {
+                // `TrailLen` системы — из данных: 0 и меньше давали `clamp(0, -1)` (№328).
+                let idx = crate::cpp::clamp(((1.0 - p.fade / p.ttl) * (self.trail_len - 1) as f32) as i32, 0, self.trail_len - 1);
+                if idx >= p.trail.len() as i32 && p.trail.len() < MAX_TRAIL as usize {
+                    p.trail.push(Trail { origin: p.origin, locorigin: p.locorigin, size: p.size, clr: p.clr });
+                }
+            }
+            p.step(dt);
+            if self.update_xform {
+                p.origin = origin;
+            }
+            true
+        });
+        for a in &self.attrs {
             a.affect_list(l, &local, self.orient, self.scaleparts, rng);
         }
-        self.attrs = attrs;
         l.step(dt);
         let emit = l.thin(self.emitter.emit(l.time as f64, dt));
-        let target = l.particles.len() as u32 + emit;
+        let survivors = l.particles.len();
+        let target = survivors as u32 + emit;
         if (l.particles.len() as u32) < l.max_particles {
             loop {
                 if l.particles.len() as u32 >= target {
@@ -934,8 +931,8 @@ impl System {
                 p.accel = Vec3::ZERO;
                 p.rotaccel = Vec3::ZERO;
                 p.ttl = p.fade;
-                p.origin = l.xform.w_axis.truncate();
-                l.particles.insert(0, p);
+                p.origin = origin;
+                l.particles.push(p);
                 if l.backflag {
                     l.numvert -= 1;
                 } else {
@@ -945,6 +942,12 @@ impl System {
                     break;
                 }
             }
+        }
+        // Новые частицы идут перед прежними, последняя рождённая — первой, как при вставке в начало.
+        let born = l.particles.len() - survivors;
+        if born != 0 {
+            l.particles[survivors..].reverse();
+            l.particles.rotate_right(born);
         }
         for (add, poses) in std::mem::take(&mut l.pending) {
             if add {

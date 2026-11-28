@@ -291,6 +291,8 @@ struct Animated {
     clips: crate::anim::Clips,
     info: crate::anim::AnimInfo,
     meshes: Vec<usize>,
+    /// Номера костей, от которых зависят вершины каждого меша из `meshes`.
+    mesh_bones: Vec<Vec<usize>>,
     /// Кадр ставит хозяин, время его не двигает (`PROP_DM_MANUAL_ANIMCONTROL`: подвеска колеса).
     manual: bool,
     /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
@@ -332,7 +334,20 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
+        let mesh_bones = meshes.iter().map(|&i| {
+            let mesh = &model.meshes[gpu[i].source];
+            if mesh.mesh_type == gam::MESH_TRI {
+                return usize::try_from(mesh.node).into_iter().collect();
+            }
+            let mut used = vec![false; model.bones.len()];
+            for bone in mesh.influences.iter().flat_map(|inf| &inf.list[..inf.count as usize]) {
+                if let Some(used) = usize::try_from(bone.bone).ok().and_then(|i| used.get_mut(i)) {
+                    *used = true;
+                }
+            }
+            used.into_iter().enumerate().filter_map(|(i, used)| used.then_some(i)).collect()
+        }).collect();
+        Some(Animated { model, clips, info, meshes, mesh_bones, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -350,7 +365,7 @@ impl Animated {
     /// Вершины мешей в нынешней позе (номер меша и вершины); поза та же, что у прошлой выгрузки, — пусто. Считается
     /// без очереди: позы многих моделей — параллельно, а запись в буферы — потом одним потоком.
     fn deform(&mut self, gpu: &[MeshGpu]) -> Vec<(usize, Vec<gam::Vertex>)> {
-        let bones = self.info.pose(&self.model).to_vec();
+        let bones = self.info.pose(&self.model);
         if bones == self.uploaded {
             return Vec::new();
         }
@@ -358,8 +373,12 @@ impl Animated {
         let out = self
             .meshes
             .iter()
-            .filter_map(|&i| {
-                let v = crate::anim::deform(&self.model, gpu[i].source, &bones, dented.get(&gpu[i].source))?;
+            .zip(&self.mesh_bones)
+            .filter_map(|(&i, used)| {
+                if posed.contains_key(&i) && used.iter().all(|&bone| bones.get(bone) == self.uploaded.get(bone)) {
+                    return None;
+                }
+                let v = crate::anim::deform(&self.model, gpu[i].source, bones, dented.get(&gpu[i].source))?;
                 if posed.get(&i).is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == bytemuck::cast_slice::<_, u8>(&v)) {
                     return None;
                 }
@@ -367,7 +386,8 @@ impl Animated {
                 Some((i, v))
             })
             .collect();
-        self.uploaded = bones;
+        self.uploaded.clear();
+        self.uploaded.extend_from_slice(bones);
         out
     }
 }

@@ -262,7 +262,7 @@ impl AnimInfo {
     /// Поза на этот кадр (`AnimatedModel::Update` без вершин): матрицы костей в осях модели
     /// (`MatrixForBone`: своя поверх родителя).
     pub fn pose(&mut self, model: &Model) -> &[Mat4] {
-        if self.fixed {
+        if self.fixed || !self.dirty {
             return &self.matrices;
         }
         self.interpolate(model);
