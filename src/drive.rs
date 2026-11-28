@@ -9958,7 +9958,7 @@ impl Drive {
                 if effects {
                     renderer.set_dynamic_action(game, h, arm_action, true);
                 } else {
-                    // Boss02Arm::_SetNodeAction: при выключенных эффектах восстанавливается только анимация.
+                    // Boss02Arm::_SetCustomNodeAction: при выключенных эффектах восстанавливается только анимация.
                     renderer.set_dynamic_effect_actions(game, h, &[crate::anim::DEATH2]);
                     renderer.set_dynamic_anim_action(h, arm_action, true);
                 }
