@@ -137,6 +137,8 @@ pub struct Graphics {
     pub sun_override: bool,
     /// Блум постэффектов (`g_postEffectBloom` оригинала): 0 — нет, 1 — размытие в четверть экрана, 2 — в половину.
     pub bloom: u32,
+    pub halo: bool,
+    pub chromatic_aberration: bool,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
     /// Фильтрация текстур мира (issue #23): номер в [`FILTERING`] — билинейная, трилинейная, анизотропная 2×–16×.
@@ -209,7 +211,7 @@ impl Default for Graphics {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
         // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: false, chromatic_aberration: false, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -427,6 +429,8 @@ impl Graphics {
             "exm_ray_reflection_quality" | "exm_ray_shadows" | "exm_ray_shadow_quality" => return true,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
+            "exm_halo" => { self.halo = n.unwrap_or(0) != 0; return true; }
+            "exm_chromatic_aberration" => { self.chromatic_aberration = n.unwrap_or(0) != 0; return true; }
             "exm_ao" => self.ao = n.unwrap_or(1) != 0,
             "exm_ao_power" => self.ao_power = n.unwrap_or(self.ao_power).clamp(AO_MIN, AO_MAX),
             _ => {}
@@ -455,6 +459,7 @@ impl Graphics {
         s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
         s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
+        s += &format!("\n\texm_halo=\"{}\"\n\texm_chromatic_aberration=\"{}\"", self.halo as u8, self.chromatic_aberration as u8);
         s += &format!("\n\texm_ao=\"{}\"\n\texm_ao_power=\"{}\"", self.ao as u8, self.ao_power);
         s
     }
@@ -613,6 +618,8 @@ mod tests {
         (g.god_rays, g.god_rays_power) = (true, 30);
         (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
         (g.fog, g.shadow_distance) = (Fog::Volumetric, 80);
+        assert!(!g.halo && !g.chromatic_aberration);
+        g.apply_str("halo=1,chromatic_aberration=1");
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
@@ -620,6 +627,7 @@ mod tests {
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
         assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 180));
         assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 80));
+        assert!(back.halo && back.chromatic_aberration);
         // Дальность теней — в пределах и по шагу ползунка.
         assert_eq!((shadow_distance(0), shadow_distance(63), shadow_distance(66), shadow_distance(9000)), (40, 60, 70, 100));
     }

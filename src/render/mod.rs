@@ -4500,7 +4500,7 @@ impl Renderer {
         let gamma = self.graphics.gamma();
         // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
         let post_frame = self.post_frame;
-        let post_on = post_frame.any();
+        let post_on = post_frame.any() || self.graphics.halo || self.graphics.chromatic_aberration;
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
         let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
@@ -4915,7 +4915,7 @@ impl Renderer {
             } else {
                 target
             };
-            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, self.graphics.bloom);
+            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "постэффекты");
             }

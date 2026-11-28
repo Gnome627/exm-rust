@@ -67,6 +67,8 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("exm_cloud_shadows.2", "Сильные"),
     // Строки «флажок + ползунок» и прочее окна видео.
     ("gfx.ambient", "Ground Ambient"),
+    ("gfx.halo", "Эффект гало"),
+    ("gfx.chromatic_aberration", "Хроматическая аберрация"),
     ("gfx.god_rays", "Сумеречные лучи"),
     ("gfx.ambient_occlusion", "Ambient Occlusion"),
     ("gfx.ray_tracing", "Трассировка отражений"),
