@@ -187,6 +187,7 @@ struct Voice {
 
 struct Mixer {
     rate: u32,
+    /// Каналы добавляются с растущими номерами, удаление сохраняет порядок сведения.
     voices: Vec<Voice>,
     groups: Vec<Group>,
     listener: (Vec3, Vec3, Vec3),
@@ -195,6 +196,10 @@ struct Mixer {
 }
 
 impl Mixer {
+    fn voice_index(&self, id: u64) -> Option<usize> {
+        self.voices.binary_search_by_key(&id, |voice| voice.id).ok()
+    }
+
     /// Громкость и панорама канала: группа (0…255 → 0…1), своя, 3D — затухание FMOD 3 и сторона.
     fn gains(&self, v: &Voice) -> (f32, f32) {
         if v.raw {
@@ -334,7 +339,15 @@ impl Mixer {
             }
         }
         if !done.is_empty() {
-            self.voices.retain(|v| !done.contains(&v.id));
+            // Номера завершённых каналов уже в порядке обхода voices.
+            let mut done = done.into_iter().peekable();
+            self.voices.retain(|voice| {
+                if done.peek() == Some(&voice.id) {
+                    done.next();
+                    return false;
+                }
+                true
+            });
         }
         for s in out.iter_mut() {
             // `clamp` NaN пропускает: последняя защита вывода (№281).
@@ -626,12 +639,15 @@ impl Sound {
 
     pub fn stop(&self, ch: u64) {
         if let Some(m) = &self.mixer {
-            m.lock().unwrap().voices.retain(|v| v.id != ch);
+            let mut m = m.lock().unwrap();
+            if let Some(i) = m.voice_index(ch) {
+                m.voices.remove(i);
+            }
         }
     }
 
     pub fn is_playing(&self, ch: u64) -> bool {
-        self.mixer.as_ref().is_some_and(|m| m.lock().unwrap().voices.iter().any(|v| v.id == ch))
+        self.mixer.as_ref().is_some_and(|m| m.lock().unwrap().voice_index(ch).is_some())
     }
 
     /// `PauseAllSounds` (кроме музыки — `PauseGroup`): пауза игры.
@@ -672,8 +688,9 @@ impl Sound {
 
     fn with(&self, ch: u64, f: impl FnOnce(&mut Voice)) {
         if let Some(m) = &self.mixer {
-            if let Some(v) = m.lock().unwrap().voices.iter_mut().find(|v| v.id == ch) {
-                f(v);
+            let mut m = m.lock().unwrap();
+            if let Some(i) = m.voice_index(ch) {
+                f(&mut m.voices[i]);
             }
         }
     }

@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use crate::sound::{Sound, GROUP_2D, GROUP_3D};
 use crate::ui::UiSound;
 use glam::{Mat4, Vec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Откуда просьба интерфейса: у каждой станции окон свои номера каналов.
@@ -40,6 +40,8 @@ pub struct Audio {
     /// Заготовки эффектов и живые узлы звука эффектов: события рендера, разовые эффекты боя, моторы машин.
     effects: Library,
     nodes: HashMap<u64, FxNode>,
+    /// Модель → прикреплённые звуковые узлы, включая отпущенные доигрывать.
+    children: HashMap<usize, HashSet<u64>>,
     next_once: u64,
     /// `rand()` для вариантов `multi`-эффектов: свой, чтобы звук окна не менял случайности игры.
     seed: u32,
@@ -96,7 +98,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -260,8 +262,18 @@ impl Audio {
         for s in &mut node.srcs {
             Self::play_src(&mut self.sound, s, at, freq);
         }
+        self.stop_node(key, true);
         self.nodes.insert(key, node);
         true
+    }
+
+    fn unlink_child(&mut self, owner: usize, key: u64) {
+        if let Some(keys) = self.children.get_mut(&owner) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.children.remove(&owner);
+            }
+        }
     }
 
     /// `DeleteEffectNode`: сразу — каналы стихают; иначе `SgSoundSourceNode::CanBeFree` — тройной звук переходит на
@@ -269,6 +281,9 @@ impl Audio {
     fn stop_node(&mut self, key: u64, immediate: bool) {
         if immediate {
             if let Some(n) = self.nodes.remove(&key) {
+                if let Some((owner, _)) = n.parent {
+                    self.unlink_child(owner, key);
+                }
                 for ch in n.srcs.iter().filter_map(|s| s.ch) {
                     self.sound.stop(ch);
                 }
@@ -328,21 +343,30 @@ impl Audio {
                 }
                 Event::Attach { key, owner, local } => {
                     if let Some(n) = self.nodes.get_mut(&key) {
-                        n.parent = Some((owner, local));
+                        let old = n.parent.replace((owner, local)).map(|(handle, _)| handle);
+                        if old != Some(owner) {
+                            if let Some(old) = old {
+                                self.unlink_child(old, key);
+                            }
+                            self.children.entry(owner).or_default().insert(key);
+                        }
                     }
                 }
                 Event::Parent { owner, world } => {
-                    for n in self.nodes.values_mut() {
-                        if let Some((_, local)) = n.parent.filter(|(handle, _)| *handle == owner) {
-                            if let Some(world) = world {
-                                n.at = (world * local).w_axis.truncate();
-                                for ch in n.srcs.iter().filter_map(|s| s.ch) {
-                                    self.sound.set_position(ch, n.at);
-                                }
-                            } else {
-                                n.parent = None;
+                    for key in self.children.get(&owner).into_iter().flatten() {
+                        let n = self.nodes.get_mut(key).unwrap();
+                        if let Some(world) = world {
+                            let (_, local) = n.parent.unwrap();
+                            n.at = (world * local).w_axis.truncate();
+                            for ch in n.srcs.iter().filter_map(|s| s.ch) {
+                                self.sound.set_position(ch, n.at);
                             }
+                        } else {
+                            n.parent = None;
                         }
+                    }
+                    if world.is_none() {
+                        self.children.remove(&owner);
                     }
                 }
             }
@@ -552,20 +576,22 @@ impl Audio {
 
     /// Ушедшие узлы, чьи каналы доиграли, забываются.
     fn free_nodes(&mut self, dt: f32) {
+        let sound = &self.sound;
         let expired: Vec<u64> = self
             .nodes
             .iter_mut()
             .filter_map(|(k, n)| {
-                let t = n.ttl.as_mut()?;
-                *t -= dt;
-                (*t <= 0.0).then_some(*k)
+                let expired = n.ttl.as_mut().is_some_and(|t| {
+                    *t -= dt;
+                    *t <= 0.0
+                });
+                let finished = n.freeing && !n.srcs.iter().any(|s| s.ch.is_some_and(|c| sound.is_playing(c)));
+                (expired || finished).then_some(*k)
             })
             .collect();
         for k in expired {
             self.stop_node(k, true);
         }
-        let sound = &self.sound;
-        self.nodes.retain(|_, n| !n.freeing || n.srcs.iter().any(|s| s.ch.is_some_and(|c| sound.is_playing(c))));
     }
 
     /// Счётчики для `exm_perf.log`: узлы эффектов, каналы интерфейса и голоса микшера.
@@ -600,6 +626,32 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_sound_follows_parent_until_detached_or_finished() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut audio = Audio::new(&game, &Settings::load(&game));
+        for key in 1..=3 {
+            audio.nodes.insert(key, FxNode { effect: String::new(), srcs: Vec::new(), at: Vec3::ZERO, freq: 1.0, freeing: false, ttl: None, parent: None });
+        }
+        let attach = |key, owner| Event::Attach { key, owner, local: Mat4::from_translation(Vec3::Y) };
+        let move_parent = |owner, at| Event::Parent { owner, world: Some(Mat4::from_translation(at)) };
+        audio.effect_events(vec![attach(1, 10), attach(2, 10), attach(3, 10), attach(2, 20)]);
+        audio.effect_events(vec![move_parent(10, Vec3::X), move_parent(20, Vec3::Z)]);
+        assert_eq!(audio.nodes[&1].at, Vec3::X + Vec3::Y);
+        assert_eq!(audio.nodes[&2].at, Vec3::Z + Vec3::Y);
+        audio.stop_node(1, false);
+        audio.effect_events(vec![move_parent(10, Vec3::Z)]);
+        assert_eq!(audio.nodes[&1].at, Vec3::Z + Vec3::Y);
+        audio.nodes.get_mut(&3).unwrap().ttl = Some(0.1);
+        audio.free_nodes(0.2);
+        assert!(!audio.children.contains_key(&10));
+        assert_eq!(audio.nodes.len(), 1);
+        audio.effect_events(vec![Event::Parent { owner: 20, world: None }, move_parent(20, Vec3::X)]);
+        assert!(audio.children.is_empty());
+        assert!(audio.nodes[&2].parent.is_none());
+        assert_eq!(audio.nodes[&2].at, Vec3::Z + Vec3::Y);
+    }
 
     /// Окна, едущие разом, не складывают свои звуки движения: десять просьб одной петли — один голос; он звучит, пока
     /// его держит хоть одно окно. Разовые щелчки подряд (позже `UI_SAME_SOUND`) звучат каждый.

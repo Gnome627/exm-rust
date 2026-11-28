@@ -32,6 +32,7 @@ mod ao;
 mod cloudshadow;
 mod weathertex;
 mod vclouds;
+pub(crate) use vclouds::CloudProfile;
 mod particles;
 mod post;
 pub mod ui;
@@ -290,6 +291,8 @@ struct Animated {
     clips: crate::anim::Clips,
     info: crate::anim::AnimInfo,
     meshes: Vec<usize>,
+    /// Номера костей, от которых зависят вершины каждого меша из `meshes`.
+    mesh_bones: Vec<Vec<usize>>,
     /// Кадр ставит хозяин, время его не двигает (`PROP_DM_MANUAL_ANIMCONTROL`: подвеска колеса).
     manual: bool,
     /// Поза костей последней выгрузки вершин: та же — пересчитывать нечего.
@@ -331,7 +334,20 @@ impl Animated {
         info.set_action(&model, &clips, crate::anim::STAND1);
         let moving = crate::anim::animated_meshes(&model);
         let meshes: Vec<usize> = gpu.iter().enumerate().filter(|(_, m)| moving.contains(&m.source)).map(|(i, _)| i).collect();
-        Some(Animated { model, clips, info, meshes, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
+        let mesh_bones = meshes.iter().map(|&i| {
+            let mesh = &model.meshes[gpu[i].source];
+            if mesh.mesh_type == gam::MESH_TRI {
+                return usize::try_from(mesh.node).into_iter().collect();
+            }
+            let mut used = vec![false; model.bones.len()];
+            for bone in mesh.influences.iter().flat_map(|inf| &inf.list[..inf.count as usize]) {
+                if let Some(used) = usize::try_from(bone.bone).ok().and_then(|i| used.get_mut(i)) {
+                    *used = true;
+                }
+            }
+            used.into_iter().enumerate().filter_map(|(i, used)| used.then_some(i)).collect()
+        }).collect();
+        Some(Animated { model, clips, info, meshes, mesh_bones, manual: false, uploaded: Vec::new(), dented: HashMap::new(), posed: HashMap::new() })
     }
 
     /// Шаг анимации и вершины в новой позе (`UpdateItem`: `MoveFrame`, `Update`).
@@ -349,7 +365,7 @@ impl Animated {
     /// Вершины мешей в нынешней позе (номер меша и вершины); поза та же, что у прошлой выгрузки, — пусто. Считается
     /// без очереди: позы многих моделей — параллельно, а запись в буферы — потом одним потоком.
     fn deform(&mut self, gpu: &[MeshGpu]) -> Vec<(usize, Vec<gam::Vertex>)> {
-        let bones = self.info.pose(&self.model).to_vec();
+        let bones = self.info.pose(&self.model);
         if bones == self.uploaded {
             return Vec::new();
         }
@@ -357,8 +373,12 @@ impl Animated {
         let out = self
             .meshes
             .iter()
-            .filter_map(|&i| {
-                let v = crate::anim::deform(&self.model, gpu[i].source, &bones, dented.get(&gpu[i].source))?;
+            .zip(&self.mesh_bones)
+            .filter_map(|(&i, used)| {
+                if posed.contains_key(&i) && used.iter().all(|&bone| bones.get(bone) == self.uploaded.get(bone)) {
+                    return None;
+                }
+                let v = crate::anim::deform(&self.model, gpu[i].source, bones, dented.get(&gpu[i].source))?;
                 if posed.get(&i).is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == bytemuck::cast_slice::<_, u8>(&v)) {
                     return None;
                 }
@@ -366,7 +386,8 @@ impl Animated {
                 Some((i, v))
             })
             .collect();
-        self.uploaded = bones;
+        self.uploaded.clear();
+        self.uploaded.extend_from_slice(bones);
         out
     }
 }
@@ -749,6 +770,8 @@ pub struct Renderer {
     calm_light: (Vec3, Vec3),
     cloud_paths: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     cloud_skies: (vclouds::Sky, vclouds::Sky),
+    cloud_profiles: (vclouds::CloudProfile, vclouds::CloudProfile),
+    random_cloud_cache: HashMap<vclouds::CloudProfile, CloudMap>,
     show_stars: bool,
     inclement: f32,
     /// Мокрость земли (№319, `Look::wet`).
@@ -1078,21 +1101,14 @@ fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &
 
 /// Карты облаков по пути текстуры неба: плотность теней от облаков (`cloudshadow.rs`) или, с объёмными облаками
 /// их карта (`vclouds.rs`) с цветом неба. Посчитанные берутся из кэша; `tex` — уже прочитанная текстура.
-fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, placement: Option<CloudPlacement>) -> Option<(wgpu::TextureView, vclouds::Sky)> {
-    let key = (path.to_path_buf(), placement);
+fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache, path: &Path, tex: Option<&dds::Texture>, pre: Option<&weathertex::Prepared>, volumetric: bool) -> Option<CloudMap> {
+    let key = (path.to_path_buf(), volumetric);
     if let Some(found) = cache.get(&key) {
         return Some(found.clone());
     }
-    let upload_clouds = |map: &dds::Texture, sky: vclouds::Sky| {
-        let view = match placement {
-            Some(CloudPlacement::Random) => upload_texture(device, queue, &vclouds::random_map(map, sky.seen)),
-            _ => upload_texture(device, queue, map),
-        };
-        (view, sky)
-    };
     // Разобрано заранее (№330, `weathertex.rs`).
     let ready = match pre {
-        Some(p) if placement.is_some() => p.clouds.as_ref().map(|(map, sky)| upload_clouds(map, *sky)),
+        Some(p) if volumetric => p.clouds.as_ref().map(|(map, sky)| (upload_texture(device, queue, map), *sky)),
         Some(p) => p.density.as_ref().map(|map| (upload_texture(device, queue, map), vclouds::Sky::NONE)),
         None => None,
     };
@@ -1108,9 +1124,9 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
             &loaded
         }
     };
-    let entry = if placement.is_some() {
+    let entry = if volumetric {
         let (map, sky) = vclouds::analyze(tex);
-        upload_clouds(&map, sky)
+        (upload_texture(device, queue, &map), sky)
     } else {
         (upload_texture(device, queue, &cloudshadow::density(tex)), vclouds::Sky::NONE)
     };
@@ -1119,7 +1135,8 @@ fn cloud_map(device: &wgpu::Device, queue: &wgpu::Queue, cache: &mut CloudCache,
 }
 
 /// Кэш карт облаков: путь текстуры неба и режим объёмных облаков.
-type CloudCache = HashMap<(PathBuf, Option<CloudPlacement>), (wgpu::TextureView, vclouds::Sky)>;
+type CloudMap = (wgpu::TextureView, vclouds::Sky);
+type CloudCache = HashMap<(PathBuf, bool), CloudMap>;
 
 fn sampler(device: &wgpu::Device, mode: wgpu::AddressMode, anisotropy: u16) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1755,7 +1772,7 @@ impl Renderer {
         let mut cloud_cache = CloudCache::new();
         // Объёмные облака (№226) включаются в первом кадре по опциям (`set_vol_clouds`): карта сперва — плотность теней.
         let cloud_map = match &clouds_tex {
-            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, None).map_or_else(|| white.clone(), |m| m.0),
+            Some((path, Ok(tex))) => cloud_map(&device, &queue, &mut cloud_cache, path, Some(tex), None, false).map_or_else(|| white.clone(), |m| m.0),
             _ => white.clone(),
         };
         let cloud_maps = (cloud_map.clone(), cloud_map);
@@ -2112,6 +2129,8 @@ impl Renderer {
             calm_light: (light.sky, light.diffuse),
             cloud_paths,
             cloud_skies: (vclouds::Sky::NONE, vclouds::Sky::NONE),
+            cloud_profiles: Default::default(),
+            random_cloud_cache: HashMap::new(),
             show_stars: false,
             inclement: 0.0,
             wet: 0.0,
@@ -2362,39 +2381,65 @@ impl Renderer {
 
     /// Облака (`ChangeCloudsTexture`) и высота купола погоды (`m_weatherSkyDomeFactor`). `fade` — плавная смена
     /// времени суток: прежние облака остаются и смешиваются с новыми по доле `Look::fade`.
-    pub fn set_clouds(&mut self, path: &std::path::Path, dome_height: f32, fade: bool) {
+    pub fn set_clouds(&mut self, path: Option<&Path>, profile: CloudProfile, dome_height: f32, fade: bool) {
+        let profiles = (profile, if fade { self.cloud_profiles.0 } else { profile });
+        let changed = profiles != self.cloud_profiles;
+        self.cloud_profiles = profiles;
+        let random = self.cloud_placement == Some(CloudPlacement::Random);
+        if random && changed {
+            self.set_random_cloud_maps();
+            self.vclouds.restart();
+            self.rebuild_globals_bind();
+        }
+        let Some(path) = path else { return };
         let (tex, pre) = match self.weather_texture(path) {
             Ok(found) => found,
             Err(e) => return eprintln!("небо {}: {e:#}", path.display()),
         };
         let view = upload_texture(&self.device, &self.queue, &tex);
         // Тени от облаков (и объёмные облака) — по тем же облакам и с той же плавной сменой; разбор — готовый заранее.
-        let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.cloud_placement) else { return };
-        let prev_map = if fade { std::mem::replace(&mut self.cloud_maps.0, map.clone()) } else { map.clone() };
-        self.cloud_maps = (map, prev_map);
-        self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
+        if !random {
+            let Some((map, sky)) = cloud_map(&self.device, &self.queue, &mut self.cloud_cache, path, Some(&tex), pre.as_deref(), self.cloud_placement.is_some()) else { return };
+            let prev_map = if fade { self.cloud_maps.0.clone() } else { map.clone() };
+            self.cloud_maps = (map, prev_map);
+            self.cloud_skies = (sky, if fade { self.cloud_skies.0 } else { sky });
+            self.vclouds.restart();
+            self.rebuild_globals_bind();
+        }
         self.cloud_paths = (Some(path.to_path_buf()), if fade { self.cloud_paths.0.clone() } else { Some(path.to_path_buf()) });
-        // Набираемая карта объёмных облаков — заново по новым картам покрытия (№309).
-        self.vclouds.restart();
-        self.globals.clouds[2] = dome_height;
-        self.rebuild_globals_bind();
         let prev = self.clouds_view.clone().filter(|_| fade).unwrap_or_else(|| view.clone());
-        let bind = sky_bind_group(&self.device, &self.sky_layout, &view, &prev, self.vclouds.view());
-        let (vertices, indices) = sky_dome_mesh(self.sky_width, dome_height);
-        self.sky = Some((bind, vertex_buffer(&self.device, &vertices), index_buffer(&self.device, &indices), indices.len() as u32));
         self.clouds_view = Some(view);
         self.clouds_prev_view = Some(prev);
+        self.make_sky_dome(dome_height);
+    }
+
+    fn sky_dome_bind(&self) -> wgpu::BindGroup {
+        let white = &self.textures.white;
+        let (view, prev) = if self.cloud_placement == Some(CloudPlacement::Random) {
+            (white, white)
+        } else {
+            let view = self.clouds_view.as_ref().unwrap_or(white);
+            (view, self.clouds_prev_view.as_ref().unwrap_or(view))
+        };
+        sky_bind_group(&self.device, &self.sky_layout, view, prev, self.vclouds.view())
+    }
+
+    fn make_sky_dome(&mut self, dome_height: f32) {
+        self.globals.clouds[2] = dome_height;
+        let bind = self.sky_dome_bind();
+        let (vertices, indices) = sky_dome_mesh(self.sky_width, dome_height);
+        self.sky = Some((bind, vertex_buffer(&self.device, &vertices), index_buffer(&self.device, &indices), indices.len() as u32));
     }
 
     /// Высота купола неба (№330): в смене погоды идёт долей — сетка купола заново, когда сдвиг заметен (0,2%).
     fn set_dome(&mut self, height: f32) {
         let now = self.globals.clouds[2];
-        if self.sky.is_none() || !(height > 0.0) || (height - now).abs() <= now.abs() * 0.002 {
+        if !(height > 0.0) || (height - now).abs() <= now.abs() * 0.002 {
             return;
         }
         self.globals.clouds[2] = height;
-        let (vertices, indices) = sky_dome_mesh(self.sky_width, height);
         if let Some(sky) = self.sky.as_mut() {
+            let (vertices, indices) = sky_dome_mesh(self.sky_width, height);
             (sky.1, sky.2, sky.3) = (vertex_buffer(&self.device, &vertices), index_buffer(&self.device, &indices), indices.len() as u32);
         }
     }
@@ -2425,8 +2470,11 @@ impl Renderer {
 
     /// Привязки купола и звёзд заново — сменился кадр объёмных облаков.
     fn rebind_sky(&mut self) {
-        if let (Some(view), Some(sky)) = (&self.clouds_view, self.sky.as_mut()) {
-            sky.0 = sky_bind_group(&self.device, &self.sky_layout, view, self.clouds_prev_view.as_ref().unwrap_or(view), self.vclouds.view());
+        if self.sky.is_some() {
+            let bind = self.sky_dome_bind();
+            if let Some(sky) = self.sky.as_mut() {
+                sky.0 = bind;
+            }
         }
         if let Some(view) = &self.stars_view {
             self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, view, view, self.vclouds.view()));
@@ -2435,19 +2483,44 @@ impl Renderer {
 
     /// Сменился режим объёмных облаков: обновить карты покрытия и теней (привязки 11–12 группы 0).
     fn set_vol_clouds(&mut self, placement: Option<CloudPlacement>) {
+        self.cloud_placement = placement;
+        if placement == Some(CloudPlacement::Random) {
+            self.set_random_cloud_maps();
+            if self.sky.is_none() {
+                self.make_sky_dome(self.globals.clouds[2]);
+            }
+        } else {
+            self.set_weather_cloud_maps(placement.is_some());
+            if self.clouds_view.is_none() {
+                self.sky = None;
+            }
+        }
+        self.vclouds.invalidate();
+        self.rebuild_globals_bind();
+        self.rebind_sky();
+    }
+
+    fn set_random_cloud_maps(&mut self) {
+        let mut map = |profile| self.random_cloud_cache.entry(profile).or_insert_with(|| {
+            let (texture, sky) = vclouds::random_map(profile);
+            (upload_texture(&self.device, &self.queue, &texture), sky)
+        }).clone();
+        let (cur, prev) = (map(self.cloud_profiles.0), map(self.cloud_profiles.1));
+        self.cloud_maps = (cur.0, prev.0);
+        self.cloud_skies = (cur.1, prev.1);
+    }
+
+    fn set_weather_cloud_maps(&mut self, volumetric: bool) {
         let (cur, prev) = self.cloud_paths.clone();
         let mut map = |p: Option<std::path::PathBuf>| {
             let path = p?;
             let pre = self.weather_tex.get(&path);
-            cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &path, pre.as_ref().map(|p| p.tex.as_ref()), pre.as_deref(), placement)
+            cloud_map(&self.device, &self.queue, &mut self.cloud_cache, &path, pre.as_ref().map(|p| p.tex.as_ref()), pre.as_deref(), volumetric)
         };
-        let (Some(cur), prev) = (map(cur), map(prev)) else { return };
-        let prev = prev.unwrap_or_else(|| cur.clone());
-        self.cloud_placement = placement;
+        let cur = map(cur).unwrap_or_else(|| (self.textures.white.clone(), vclouds::Sky::NONE));
+        let prev = map(prev).unwrap_or_else(|| cur.clone());
         self.cloud_maps = (cur.0, prev.0);
         self.cloud_skies = (cur.1, prev.1);
-        self.vclouds.invalidate();
-        self.rebuild_globals_bind();
     }
 
     /// Завести подвижную модель; возвращает её номер для `set_dynamic`.
@@ -4378,8 +4451,9 @@ impl Renderer {
         self.globals.fog_opts[2] = scatter;
         // Объёмные облака (№226): режим определяет карту покрытия; цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
-        let vol = self.graphics.vol_clouds && self.sky.is_some();
-        let placement = vol.then_some(self.graphics.cloud_placement);
+        let placement = self.graphics.vol_clouds.then_some(self.graphics.cloud_placement)
+            .filter(|&mode| mode == CloudPlacement::Random || self.clouds_view.is_some());
+        let vol = placement.is_some();
         // Снос облаков — купол, тени от облаков и карта объёмных облаков вместе.
         self.globals.weather[0] = self.clouds_offset * if vol { VOL_CLOUDS_DRIFT } else { 1.0 };
         if placement != self.cloud_placement {
