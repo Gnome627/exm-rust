@@ -32,9 +32,6 @@ const PUDDLE_NOISE: f32 = 0.2;
 // 0.0.14.16: 0,7 → 0,55 — ровность стала строже (`PUDDLE_SLOPE_*`), и вода расходится по ровному дну: в том квадрате с
 // грунтом 1,5% под водой против 1,8% прежде, но склоны круче 9° сухие.
 const PUDDLE_FULL: f32 = 0.55;
-// Ровное: косинус наклона, с которого лужи начинают держаться, и с которого — целиком.
-const PUDDLE_FLAT_FROM: f32 = 0.965;
-const PUDDLE_FLAT_TO: f32 = 0.995;
 // Ровность рельефа под лужей по наклону (тангенсу) в точке — сплайном из наклона узлов (`puddles::slopes`): до
 // `PUDDLE_SLOPE_FULL` (4,6°) вся, с `PUDDLE_SLOPE_NONE` (9°) нет. До 0.0.14.16 порог 0,965…0,995 по y нормали ставился в узлах,
 // сплайн растягивал ровность дна на скат, и у подножий холмов лужи ложились на склон (пользователь 20.11.2026).
@@ -242,6 +239,42 @@ fn puddle_ripples(xz: vec2<f32>, t: f32, v: vec3<f32>, px: f32) -> vec3<f32> {
     return vec3<f32>(slope * RIPPLE_TILT, crest);
 }
 
+// Вне луж (№392) виден короткий след удара капли по тонкой плёнке воды. Один слой клеток
+// с пропусками, меньший радиус и мягкий гребень сохраняют фактуру материала.
+fn rain_impact(world: vec3<f32>, up: f32, chance: f32, strength: f32) -> f32 {
+    let facing_up = smoothstep(0.55, 0.94, up);
+    if (g.puddles.y <= 0.0 || facing_up <= 0.0) {
+        return 0.0;
+    }
+    let view = g.camera.xyz - world;
+    let dist = length(view);
+    let px = dist * g.puddles.w / RIPPLE_CELL;
+    if (px >= 0.13) {
+        return 0.0;
+    }
+    let p = world.xz / RIPPLE_CELL;
+    let cell = floor(p);
+    let phase = g.puddles.z * RIPPLE_RATE + puddle_hash(cell);
+    let age = fract(phase) / 0.72;
+    if (age >= 1.0 || puddle_hash(cell + floor(phase) * vec2<f32>(3.7, 17.1) + 41.3) >= chance * g.puddles.y) {
+        return 0.0;
+    }
+    let center = 0.5 + 0.28 * (vec2<f32>(puddle_hash(cell + 11.2), puddle_hash(cell + 29.7)) - 0.5);
+    let delta = fract(p) - center;
+    let radius = length(delta);
+    let dir = delta / max(radius, 1e-4);
+    let v = view / max(dist, 1e-4);
+    let across = length(cross(v, vec3<f32>(dir.x, 0.0, dir.y)));
+    let footprint = px / max(across, 0.05);
+    let width = sqrt(0.04 * 0.04 + footprint * footprint);
+    let x = (radius - mix(0.025, 0.26, age)) / width;
+    let ring = 1.0 - smoothstep(0.0, 1.5, abs(x));
+    let fade = smoothstep(0.0, 0.12, age) * (1.0 - age) * (1.0 - age);
+    let resolved = 1.0 - smoothstep(0.055, 0.13, footprint);
+    let rim = 0.55 + 0.45 * x * dot(dir, v.xz);
+    return strength * facing_up * g.puddles.y * fade * resolved * ring * rim;
+}
+
 // Отражение в воде лужи: куб окружения у машины игрока (отражения «Динамические» и выше), иначе небо погоды.
 // Без SSR: луч из ровной лужи идёт по экрану вверх, и промахи (запасное «первое, за чем прошёл») ложились в лужах
 // полосами по клеткам пирамиды — как у воды до зеркальной камеры (`planar.rs`). Кубическая карта уровня — у
@@ -267,12 +300,12 @@ fn puddle_fresnel(n: vec3<f32>, v: vec3<f32>) -> f32 {
     return 0.02 + 0.98 * c2 * c2 * c;
 }
 
-// Цвет земли (освещённый, до тумана и источников света) с лужей: `area` — `puddle_area` точки, `normal` — нормаль
-// поверхности (лужи только на ровном), `sunlit` — доля прямого солнца в точке (тени), для блика солнца в воде.
-fn wet_ground(color: vec3<f32>, world: vec3<f32>, area: f32, normal: vec3<f32>, sunlit: f32) -> vec3<f32> {
-    let mask = area * smoothstep(PUDDLE_FLAT_FROM, PUDDLE_FLAT_TO, normal.y);
+// Цвет земли (освещённый, до тумана и источников света) с лужей: `mask` — доля лужи с учётом наклона,
+// `sunlit` — доля прямого солнца в точке (тени), для блика солнца в воде.
+fn wet_ground(color: vec3<f32>, world: vec3<f32>, mask: f32, sunlit: f32, impact: f32) -> vec3<f32> {
+    let ground = color * (1.0 + impact);
     if (mask <= 0.0) {
-        return color;
+        return ground;
     }
     let to_view = g.camera.xyz - world;
     let dist = length(to_view);
@@ -300,7 +333,7 @@ fn wet_ground(color: vec3<f32>, world: vec3<f32>, area: f32, normal: vec3<f32>, 
     if (g.weather.z > 0.5 && g.sun.y > 0.0) {
         water = water + pow(max(dot(r, g.sun.xyz), 0.0), 400.0) * 4.0 * f * sunlit * g.specular.rgb * g.diffuse.rgb;
     }
-    return mix(color, water, mask);
+    return mix(ground, water, mask);
 }
 
 // Мокрая трава (пользователь 20.11.2026: «лужи в траве выглядят странно, надо делать траву мокрой», затем «должна

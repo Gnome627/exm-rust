@@ -132,17 +132,21 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     }
     let vis = ground_visibility(in.world, in.world, light);
     let slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
-    var color = tile * ground_sky_light(in.world, light, light * shade(vis), slope);
+    let color = tile * ground_sky_light(in.world, light, light * shade(vis), slope);
     // Лужи (№319) — только когда земля мокрая (условие одно на кадр). Грунт — долей мокрости: у границы с травой
     // лужи мельчают, а не бледнеют.
-    if (g.puddles.x > 0.0) {
-        let area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world));
-        if (area > 0.0) {
-            // Ровность — уже в `area` (карта узлов сплайном): наклон по треугольникам сетки резал лужи прямыми.
-            color = wet_ground(color, in.world, area, vec3<f32>(0.0, 1.0, 0.0), vis);
-        }
+    var impact = 0.0;
+    if (g.puddles.y > 0.0) {
+        let face = cross(dpdx(in.world), dpdy(in.world));
+        let up = abs(face.y) / max(length(face), 1e-8);
+        impact = rain_impact(in.world, up, 0.18, 0.12);
     }
-    let lit = ground_with_lights(color, tile, in.world, in.world);
+    var area = 0.0;
+    if (g.puddles.x > 0.0) {
+        area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world));
+    }
+    let wet = wet_ground(color, in.world, area, vis, impact);
+    let lit = ground_with_lights(wet, tile, in.world, in.world);
     if (g.fog_opts.x < 0.5 || away > 0.0) {
         return lit;
     }
@@ -303,12 +307,15 @@ fn fs_road(in: RoadOut) -> @location(0) vec4<f32> {
     // без шва, а где земля рядом сухая (трава), сухо и под краем. Под дорогу вода уходит с плотностью полотна (× 1 − альфа):
     // на скатах у обочины её нет, лужицы самого полотна — только в ровной середине (`puddle_road_area`).
     let slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
-    var color = tile * ground_sky_light(in.world, lit, lit * shade(vis), slope);
-    if (g.puddles.x > 0.0) {
-        let area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world)) * (1.0 - alpha);
-        if (area > 0.0) {
-            color = wet_ground(color, under, area, vec3<f32>(0.0, 1.0, 0.0), vis);
-        }
+    let color = tile * ground_sky_light(in.world, lit, lit * shade(vis), slope);
+    var impact = 0.0;
+    if (g.puddles.y > 0.0) {
+        impact = rain_impact(under, terrain_normal(under.xz).y, 0.18, 0.12) * (1.0 - alpha);
     }
-    return vec4<f32>(ground_with_lights(color, tile, under, in.world), 1.0);
+    var area = 0.0;
+    if (g.puddles.x > 0.0) {
+        area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world)) * (1.0 - alpha);
+    }
+    let wet = wet_ground(color, under, area, vis, impact);
+    return vec4<f32>(ground_with_lights(wet, tile, under, in.world), 1.0);
 }
