@@ -168,10 +168,23 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
 }
 
-// Приближение тени от днища в мире: рассеянный свет перекрыт даже там,
-// где камера не видит геометрию кузова над точкой дороги.
-fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
+// Доля света равномерного неба, перекрытая прямоугольником. Для горизонтальной
+// дороги интеграл косинусной освещённости по направлениям даёт h²/(π·r⁴)
+// по площади прямоугольника. Берём первообразную в четырёх углах.
+fn sky_rectangle(offset: vec2<f32>, half_size: vec2<f32>, h: f32) -> f32 {
+    let lo = -half_size - offset;
+    let hi = half_size - offset;
+    let x = vec4<f32>(lo.x, hi.x, lo.x, hi.x);
+    let z = vec4<f32>(lo.y, lo.y, hi.y, hi.y);
+    let inv_x = inverseSqrt(x * x + h * h);
+    let inv_z = inverseSqrt(z * z + h * h);
+    let integral = x * inv_x * atan(z * inv_x) + z * inv_z * atan(x * inv_z);
+    return clamp(dot(integral, vec4<f32>(1.0, -1.0, -1.0, 1.0)) * 0.15915494, 0.0, 1.0);
+}
+
+fn vehicle_sky_visibility(world: vec3<f32>, screen: f32) -> f32 {
     var blocked = 0.0;
+    var weight = 0.0;
     for (var i = 0u; i < 8u; i = i + 1u) {
         let body = g.vehicle_sky[i][0];
         if (body.w <= 0.0) {
@@ -182,15 +195,25 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         if (any(abs(delta.xz) > vec2<f32>(shape.w)) || delta.y > 0.45 || delta.y < -3.0) {
             continue;
         }
-        let height = max(-delta.y, 0.0);
         let right = shape.xy;
         let forward = vec2<f32>(-right.y, right.x);
-        let edge = abs(vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward))) - vec2<f32>(body.w, shape.z);
-        let distance = length(max(edge, vec2<f32>(0.0))) + min(max(edge.x, edge.y), 0.0);
-        let fade = (1.0 - smoothstep(0.7, 3.0, height)) * (1.0 - smoothstep(0.0, 0.45, delta.y));
-        blocked = max(blocked, 0.16 * fade * (1.0 - smoothstep(-0.25, 0.8 + 0.5 * height, distance)));
+        let offset = vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward));
+        let half_size = vec2<f32>(body.w, shape.z);
+        let outside = length(max(abs(offset) - half_size, vec2<f32>(0.0)));
+        if (outside >= 2.5) {
+            continue;
+        }
+        let near_body = 1.0 - smoothstep(1.25, 2.5, outside);
+        let below = 1.0 - smoothstep(0.0, 0.45, delta.y);
+        // Корпус заменён одним прямоугольником. Минимальная высота сохраняет
+        // мягкую полутень при низком клиренсе и на неровной дороге.
+        let coverage = sky_rectangle(offset, half_size, max(0.55, -delta.y));
+        blocked = max(blocked, coverage * below * (1.0 - smoothstep(2.0, 3.0, -delta.y)));
+        weight = max(weight, near_body * below * (1.0 - smoothstep(2.0, 3.0, -delta.y)));
     }
-    return 1.0 - blocked;
+    // Вблизи машины угловая оценка заменяет её экранный силуэт. На удалении
+    // плавно возвращаемся к экранному затенению остальных объектов.
+    return mix(screen, 1.0 - 0.20 * blocked, weight);
 }
 
 fn ground_screen_visibility(world: vec3<f32>, slope: f32) -> f32 {
@@ -220,7 +243,7 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f
     if (depth > g.ao.z) {
         return lit;
     }
-    let raw_visibility = min(ground_screen_visibility(world, slope), vehicle_sky_visibility(world));
+    let raw_visibility = vehicle_sky_visibility(world, ground_screen_visibility(world, slope));
     // При типичных для дождя 35/128 видимость возводится примерно в квадрат.
     let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 8.0);
     // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
