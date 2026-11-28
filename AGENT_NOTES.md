@@ -4185,6 +4185,8 @@ UpdateWeather()' --look 255 2` — солнце низко над западом
 - **Прочность частей ИИ в сейве** (давняя недоделка, не только мода): раньше не писалась вовсе, урон по частям ИИ
   терялся при загрузке. Теперь `Durability`/`MaxDurability` гнезда, если отличны от прототипа (как `write_props`);
   составное орудие — суммой половинок, загрузка делит поровну.
+- **Наведение в меню** (#151): `Menu::hovered_widget` использует `widget_at`, как обработчик щелчка.
+  При окне сообщения нижние кнопки не получают подсветку. Поиск выполняется один раз на кадр перед отрисовкой.
 - **Главное меню**: `AddPlayerVehicle` (`CreateNewObject` + `g_Player:AddChild`) и сразу `GetCabin`, `SetNewPart`,
   `CanPartBeAttached`, `SetSteer`, `SetRandomSkin`. Части новой машины игрока заводятся в `Player::AddChild`
   (`World::ensure_default_parts`); `CanPartBeAttached` — `generator::can_attach_by` по таблицам реестра (`slot_trees`,
