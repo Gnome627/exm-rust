@@ -73,6 +73,9 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 }
 
 const LUM = vec3<f32>(0.3, 0.59, 0.11);
+// Угловой радиус яркого ядра диска из sky.wgsl.
+const SUN_CORE_RADIUS = 0.016;
+const MAX_PUPIL_BLUR = 0.36;
 
 // `post_downsample_ps20`: уменьшенная копия и яркость за порогом в альфе.
 @fragment
@@ -99,7 +102,7 @@ fn fs_halo_visibility() -> @location(0) vec4<f32> {
     let dx = vec2<f32>(background / aspect.x, 0.0);
     let dy = vec2<f32>(0.0, background);
     let sky = 0.25 * (scene_peak(uv + dx) + scene_peak(uv - dx) + scene_peak(uv + dy) + scene_peak(uv - dy));
-    let radius = 0.014 * angular_scale;
+    let radius = SUN_CORE_RADIUS * 0.875 * angular_scale;
     var visible = 0.0;
     // Девять выборок по диску вместо проверки одной точки: облако или край рельефа гасят блики постепенно.
     for (var i = 0; i < 9; i++) {
@@ -121,13 +124,12 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 // По координате на сенсоре восстанавливаем луч на диафрагме и отражающей поверхности.
-fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>) -> f32 {
-    let q = abs(pupil);
-    let hex = max(q.x, dot(q, vec2<f32>(0.5, 0.8660254)));
-    let aperture = mix(hex, length(q), 0.35);
-    let diaphragm = 1.0 - smoothstep(0.78, 1.08, aperture);
+fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>, blur: f32) -> f32 {
+    let radius = length(pupil);
+    let diaphragm = 1.0 - smoothstep(1.0 - blur, 1.0 + blur, radius);
     let glass = 1.0 - smoothstep(0.86, 1.05, length(reflection));
-    return diaphragm * glass;
+    // К краю круглой апертуры освещённость плавно падает.
+    return diaphragm * glass * (1.0 - 0.25 * min(radius * radius, 1.0));
 }
 
 fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
@@ -142,12 +144,14 @@ fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
         // За границами изображения диафрагмы выборки RGB дают ноль.
         let displacement = p - sun * ghost.projection.y;
         let dispersion = max(abs(ghost.projection.x - ghost.projection.y), abs(ghost.projection.z - ghost.projection.y));
-        let extent = vec2<f32>(1.25 * abs(ghost.projection.w)) + abs(sun) * dispersion;
+        let extent = vec2<f32>((1.0 + MAX_PUPIL_BLUR) * abs(ghost.projection.w)) + abs(sun) * dispersion;
         if (any(abs(displacement) > extent)) { continue; }
         for (var ch = 0; ch < 3; ch++) {
             let pupil = (p - sun * ghost.projection[ch]) / ghost.projection.w;
             let reflection = pupil * ghost.barrel.x + sun * ghost.barrel.y;
-            flux[ch] += ghost_pupil(pupil, reflection) * ghost.radiance[ch];
+            // Конечный размер солнца размывает границу его изображения в каждом отражении.
+            let blur = clamp(SUN_CORE_RADIUS * abs(ghost.projection[ch] / ghost.projection.w), 0.14, MAX_PUPIL_BLUR);
+            flux[ch] += ghost_pupil(pupil, reflection, blur) * ghost.radiance[ch];
         }
     }
     return flux * visible * params.sun_flare.z;
