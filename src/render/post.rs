@@ -98,10 +98,14 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 // Блики лежат на оси от солнца к оптическому центру. Размеры указаны в долях высоты кадра.
-fn flare_ring(p: vec2<f32>, radius: f32) -> f32 {
-    let r = length(p) / radius;
-    let rim = 1.0 - smoothstep(0.03, 0.24, abs(r - 0.77));
-    return (1.0 - smoothstep(0.14, 1.08, r)) * 0.42 + rim * 0.58;
+fn flare_spot(p: vec2<f32>, radius: f32) -> f32 {
+    return 1.0 - smoothstep(0.0, radius, length(p));
+}
+
+fn flare_aperture(p: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(p);
+    let hex = max(q.x, dot(q, vec2<f32>(0.5, 0.8660254)));
+    return 1.0 - smoothstep(radius * 0.35, radius, hex);
 }
 
 fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
@@ -109,12 +113,21 @@ fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
     let p = (uv - vec2<f32>(0.5)) * aspect;
     let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * aspect;
     let visible = textureLoad(halo_tex, vec2<i32>(0), 0).r;
-    let strength = params.sun_flare.z * visible * smoothstep(0.055, 0.21, length(sun));
-    let warm = flare_ring(p - sun * 0.66, 0.046) * vec3<f32>(0.48, 0.31, 0.13);
-    let green = flare_ring(p - sun * 0.43, 0.026) * vec3<f32>(0.20, 0.45, 0.30);
-    let blue = flare_ring(p - sun * 0.20, 0.067) * vec3<f32>(0.19, 0.35, 0.54);
-    let red = flare_ring(p + sun * 0.24, 0.033) * vec3<f32>(0.37, 0.15, 0.09);
-    return (warm + green + blue + red) * strength;
+    let spread = length(sun);
+    let strength = params.sun_flare.z * visible * smoothstep(0.055, 0.21, spread);
+    let axis = sun / max(spread, 0.001);
+
+    // У широкого блика край мягкий и ярче со стороны источника.
+    let ghost = p - sun * 0.24;
+    let radius = length(ghost) / 0.088;
+    let facing = dot(ghost, axis) / max(length(ghost), 0.001);
+    let rim = (1.0 - smoothstep(0.05, 0.32, abs(radius - 0.65))) * (0.52 + 0.30 * facing);
+    let haze = flare_spot(ghost, 0.12) * 0.42;
+    let broad = (rim + haze) * vec3<f32>(0.23, 0.30, 0.38);
+    let warm = flare_spot(p - sun * 0.70, 0.061) * vec3<f32>(0.42, 0.34, 0.21);
+    let small = flare_spot(p - sun * 0.48, 0.020) * vec3<f32>(0.21, 0.25, 0.19);
+    let aperture = flare_aperture(p + sun * 0.29, 0.043) * vec3<f32>(0.24, 0.18, 0.13);
+    return (broad + warm + small + aperture) * strength;
 }
 
 fn sat(c: vec3<f32>) -> vec3<f32> {
