@@ -82,7 +82,6 @@ struct Globals {
     puddles: vec4<f32>,
     // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
     puddle_tiles: array<vec4<u32>, 2>,
-    vehicle_sky: array<VehicleSkyProjection, 3>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -174,11 +173,13 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
 }
 
+@group(0) @binding(27) var<uniform> vehicle_sky: array<VehicleSkyProjection, 3>;
+
 fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> f32 {
     let index = u32(xy.y * 32 + xy.x);
-    let sample = g.vehicle_sky[vehicle].samples[index / 4u][index % 4u];
+    let sample = vehicle_sky[vehicle].samples[index / 4u][index % 4u];
     let distance = f32(sample >> 16u) * 0.001;
-    let clearance = g.vehicle_sky[vehicle].height.x + f32(sample & 65535u) * 0.001 - receiver_y;
+    let clearance = vehicle_sky[vehicle].height.x + f32(sample & 65535u) * 0.001 - receiver_y;
     if (clearance < -0.02) {
         return 0.0;
     }
@@ -188,8 +189,8 @@ fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> f32 {
 fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
     var blocked = 0.0;
     for (var i = 0u; i < 3u; i = i + 1u) {
-        let bounds = g.vehicle_sky[i].bounds;
-        if (bounds.z <= 0.0 || world.y < g.vehicle_sky[i].height.x - 4.0) {
+        let bounds = vehicle_sky[i].bounds;
+        if (bounds.z <= 0.0 || world.y < vehicle_sky[i].height.x - 4.0) {
             continue;
         }
         let texel = (world.xz - bounds.xy) / bounds.zw - 0.5;
@@ -201,7 +202,7 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         // Интерполяция не должна переносить тень в пустую ячейку.
         let nearest = vec2<i32>(round(texel));
         let index = u32(nearest.y * 32 + nearest.x);
-        if (g.vehicle_sky[i].samples[index / 4u][index % 4u] >> 16u == 0u) {
+        if (vehicle_sky[i].samples[index / 4u][index % 4u] >> 16u == 0u) {
             continue;
         }
         let a = mix(vehicle_sky_sample(i, p, world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), world.y), t.x);

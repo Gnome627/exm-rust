@@ -180,8 +180,6 @@ struct Globals {
     puddles: [f32; 4],
     /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
     puddle_tiles: [[u32; 4]; 2],
-    /// Вертикальные проекции мешей ближайших машин для тени от неба.
-    vehicle_sky: [vehicle_sky::Projection; vehicle_sky::COUNT],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -738,6 +736,7 @@ pub struct Renderer {
     globals: Globals,
     vehicle_sky_casters: Vec<(Vec3, Vec<usize>)>,
     globals_buffer: wgpu::Buffer,
+    vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     sun_dir: Vec3,
     shadow_pipeline: wgpu::RenderPipeline,
@@ -1059,6 +1058,7 @@ fn globals_bind_group(
     horizon: &wgpu::TextureView,
     ao: &wgpu::TextureView,
     basins: &wgpu::TextureView,
+    vehicle_sky: &wgpu::Buffer,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -1085,6 +1085,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(horizon) },
             wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(ao) },
             wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(basins) },
+            wgpu::BindGroupEntry { binding: 27, resource: vehicle_sky.as_entire_binding() },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
@@ -1637,12 +1638,17 @@ impl Renderer {
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
-            vehicle_sky: bytemuck::Zeroable::zeroed(),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
             contents: bytemuck::bytes_of(&globals),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let vehicle_sky_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vehicle sky projection"),
+            size: (std::mem::size_of::<vehicle_sky::Projection>() * vehicle_sky::COUNT) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let mut globals_entries = [
@@ -1671,6 +1677,7 @@ impl Renderer {
                 terrainshadow::layout_entry(),
                 ao::layout_entry(),
                 texture_entry(24, wgpu::TextureViewDimension::D2Array, float),
+                uniform_entry(27),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -2068,7 +2075,7 @@ impl Renderer {
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let froxel = froxel::Froxel::new(&device, &globals_layout);
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, ray.as_ref());
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, &vehicle_sky_buffer, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
         let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2113,6 +2120,7 @@ impl Renderer {
             globals,
             vehicle_sky_casters: Vec::new(),
             globals_buffer,
+            vehicle_sky_buffer,
             globals_bind,
             sun_dir: light.sun_dir,
             shadow_pipeline,
@@ -2359,7 +2367,7 @@ impl Renderer {
     /// с пустыми.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: bool) -> wgpu::BindGroup {
         let cubes = if env { [&self.env_cube.views[0], &self.env_cube.views[1]] } else { [&self.env_cube.dummy; 2] };
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, &self.puddle_basins, self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, &self.puddle_basins, &self.vehicle_sky_buffer, self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2753,6 +2761,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&self.ao.view) },
                     // Низины луж (№319): окно их не читает (погоды нет), место в группе обязано быть.
                     wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(&self.puddle_basins) },
+                    wgpu::BindGroupEntry { binding: 27, resource: self.vehicle_sky_buffer.as_entire_binding() },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -3350,7 +3359,6 @@ impl Renderer {
     }
 
     fn project_vehicle_sky(&mut self, camera: Vec3) {
-        self.globals.vehicle_sky = bytemuck::Zeroable::zeroed();
         if !self.vehicle_sky_enabled() {
             return;
         }
@@ -3359,6 +3367,7 @@ impl Renderer {
         if casters.len() > count {
             casters.select_nth_unstable_by(count, |a, b| a.0.distance_squared(camera).total_cmp(&b.0.distance_squared(camera)));
         }
+        let mut projections: [vehicle_sky::Projection; vehicle_sky::COUNT] = bytemuck::Zeroable::zeroed();
         let mut triangles = Vec::new();
         let mut points = Vec::new();
         for (slot, (center, handles)) in casters[..count].iter().enumerate() {
@@ -3389,9 +3398,10 @@ impl Renderer {
                 }
             }
             if let Some(projection) = vehicle_sky::project(&triangles, low, high) {
-                self.globals.vehicle_sky[slot] = projection;
+                projections[slot] = projection;
             }
         }
+        self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&projections));
     }
 
     /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
