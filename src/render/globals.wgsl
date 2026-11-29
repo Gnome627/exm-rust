@@ -176,15 +176,17 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
 
 @group(0) @binding(27) var<uniform> vehicle_sky: array<VehicleSkyProjection, 3>;
 
-fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> f32 {
+fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> vec2<f32> {
     let index = u32(xy.y * 32 + xy.x);
     let sample = vehicle_sky[vehicle].samples[index / 4u][index % 4u];
     let distance = f32(sample >> 16u) * 0.001;
     let clearance = vehicle_sky[vehicle].axis_height.z + f32(sample & 65535u) * 0.001 - receiver_y;
-    if (distance <= 0.0 || clearance < -0.02) {
-        return 0.0;
+    if (distance <= 0.0) {
+        return vec2<f32>(0.0);
     }
-    return smoothstep(0.0, 0.35, distance - max(clearance, 0.0));
+    let above_ground = smoothstep(-0.06, 0.0, clearance);
+    let shadow = smoothstep(0.0, 0.35, distance - max(clearance, 0.0)) * above_ground;
+    return vec2<f32>(shadow, 1.0);
 }
 
 fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
@@ -203,15 +205,12 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         }
         let p = vec2<i32>(floor(texel));
         let t = fract(texel);
-        // Интерполяция не должна переносить тень в пустую ячейку.
-        let nearest = vec2<i32>(round(texel));
-        let index = u32(nearest.y * 32 + nearest.x);
-        if (vehicle_sky[i].samples[index / 4u][index % 4u] >> 16u == 0u) {
-            continue;
-        }
         let a = mix(vehicle_sky_sample(i, p, delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), delta.y), t.x);
         let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), delta.y), t.x);
-        blocked = max(blocked, mix(a, b, t.y));
+        let sample = mix(a, b, t.y);
+        // Ближайшая ячейка весит не меньше 1/4. При пустой ближайшей
+        // ячейке покрытие не больше 3/4 и тень остаётся внутри проекции.
+        blocked = max(blocked, sample.x * smoothstep(0.75, 1.0, sample.y));
     }
     return 1.0 - 0.32 * blocked;
 }
