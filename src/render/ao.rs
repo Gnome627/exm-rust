@@ -4,12 +4,12 @@
 //! После прохода сцены вычислительный проход по её глубине считает в половину кадра долю неба, видную точке: по
 //! [`DIRS`] направлениям экрана ищется самый высокий горизонт в радиусе [`RADIUS`] (горизонты HBAO, синус угла над
 //! касательной плоскостью, нормаль — из глубины соседей). Карта ([`FORMAT`]: r — видимость, g — глубина вдоль взгляда)
-//! читается в следующем кадре (`globals.wgsl`, привязка 23) и гасит только общий свет. Канал b — видимость
-//! для грунта и дорог: горизонт в нём строится только по моделям, отмеченным снимком глубины до травы и земли.
+//! читается моделями в следующем кадре (`ambient_occlusion` в `globals.wgsl`, привязка 23) и гасит только общий свет,
+//! как `ambient · a` у retruxx: прямое солнце остаётся солнцу и теням.
 //!
 //! Условия пользователя (SSAO №159 убран за них): нет мерцания — направления постоянные, без шума и без накопления по
-//! кадрам, картинка от кадра к кадру зависит только от глубины; рельеф не затеняет сам себя. Карта в четверть
-//! кадра по стороне, дальше
+//! кадрам, картинка от кадра к кадру зависит только от глубины; нет тёмных рёбер рельефа — рельеф, дороги и трава
+//! карту не читают (рельеф только затеняет: днище и колёса у земли); почти бесплатно — половина кадра, дальше
 //! [`FAR`] м проход выходит сразу.
 //!
 //! Карта снята прошлой камерой. Модель берёт из двух мест: то же место экрана (машина под камерой следования едет
@@ -20,10 +20,8 @@
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Во сколько раз карта меньше кадра по стороне: затенение плавное, края держит выборка по глубине у модели.
 const SCALE: u32 = 4;
-/// Радиус, в котором ищется горизонт на моделях, м: щели и выступы машин.
+/// Радиус, в котором ищется горизонт, м: щели и выступы машин, контакт колёс и днища с землёй.
 const RADIUS: f32 = 1.0;
-/// Радиус затенения грунта и дорог, м: видимый край тени должен доставать от днища грузовика до земли за колёсами.
-const GROUND_RADIUS: f32 = 2.5;
 /// Направлений по экрану и шагов на каждом.
 const DIRS: u32 = 6;
 const STEPS: u32 = 3;
@@ -38,7 +36,6 @@ const BIAS: f32 = 0.25;
 const LINEAR_SHADER: &str = r#"
 @group(0) @binding(0) var depth: DEPTH_TYPE;
 @group(0) @binding(1) var lin: texture_storage_2d<r32float, write>;
-@group(0) @binding(3) var models: texture_2d<f32>;
 struct Params {
     inv_view_proj: mat4x4<f32>,
     camera: vec4<f32>,
@@ -66,22 +63,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let uv = (vec2<f32>(px) + 0.5) / p.size.xy;
     let w = p.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-    let z = dot(w.xyz / w.w - p.camera.xyz, p.forward.xyz);
-    // Обе глубины сняты с той же выборки MSAA. Если позже её закрыли, перед нами уже другая поверхность.
-    textureStore(lin, dst, vec4<f32>(select(z, -z, d == textureLoad(models, dst, 0).r)));
-}
-"#;
-
-const MODEL_DEPTH_SHADER: &str = r#"
-@group(0) @binding(0) var depth: DEPTH_TYPE;
-@group(0) @binding(1) var models: texture_storage_2d<r32float, write>;
-
-@compute @workgroup_size(8, 8)
-fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-    let px = vec2<i32>(id.xy);
-    if (all(px < vec2<i32>(textureDimensions(models)))) {
-        textureStore(models, px, vec4<f32>(textureLoad(depth, px * SCALE, 0)));
-    }
+    textureStore(lin, dst, vec4<f32>(dot(w.xyz / w.w - p.camera.xyz, p.forward.xyz)));
 }
 "#;
 
@@ -99,14 +81,14 @@ struct Params {
 };
 @group(0) @binding(2) var<uniform> p: Params;
 
-// Точка относительно камеры; w — глубина вдоль взгляда (у моделей отрицательная, небо — SKY).
+// Точка относительно камеры по точке карты; w — глубина вдоль взгляда (небо — SKY).
 fn view_at(px: vec2<i32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(lin));
     let c = clamp(px, vec2<i32>(0), size - 1);
     let d = textureLoad(lin, c, 0).r;
     // Точка карты снята с точки кадра SCALE·c: её середина — c + 0,5/SCALE точки карты.
     let uv = (vec2<f32>(c) + 0.5 / f32(SCALE)) / vec2<f32>(size);
-    return vec4<f32>((p.corner.xyz + p.across.xyz * uv.x + p.down.xyz * uv.y) * abs(d), d);
+    return vec4<f32>((p.corner.xyz + p.across.xyz * uv.x + p.down.xyz * uv.y) * d, d);
 }
 
 @compute @workgroup_size(8, 8)
@@ -116,9 +98,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let c = view_at(px);
-    let depth = abs(c.w);
-    if (depth > FAR) {
-        textureStore(out, px, vec4<f32>(1.0, depth, 1.0, 0.0));
+    if (c.w > FAR) {
+        textureStore(out, px, vec4<f32>(1.0, c.w, 0.0, 1.0));
         return;
     }
     // Нормаль — по соседям с меньшим перепадом глубины: на краю предмета дальний сосед дал бы нормаль вдоль взгляда.
@@ -133,19 +114,18 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         n = -n;
     }
     // Радиус в точках карты на глубине точки.
-    let radius = select(RADIUS, GROUND_RADIUS, c.w > 0.0);
-    let rpx = clamp(radius * p.size.w / depth, f32(STEPS), 128.0);
+    let rpx = clamp(RADIUS * p.size.w / c.w, f32(STEPS), 128.0);
     // Поворот направлений и сдвиг шагов — постоянный узор 4×4 по точке карты (матрица Байера), не по кадрам: второй
     // проход усредняет окно 4×4, и каждая точка собирает все 16 поворотов. При постоянных направлениях сдвиги,
     // округлённые до точек карты, ложились на гранях столбцами.
     let cell = vec2<u32>(px) & vec2<u32>(3u);
     let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
     let jitter = (bayer[cell.y * 4u + cell.x] + 0.5) / 16.0;
-    var occl = vec2<f32>(0.0);
+    var occl = 0.0;
     for (var k = 0u; k < DIRS; k = k + 1u) {
         let a = (f32(k) + jitter) * 6.2831853 / f32(DIRS);
         let dir = vec2<f32>(cos(a), sin(a));
-        var h = vec2<f32>(0.0);
+        var h = 0.0;
         for (var s = 1u; s <= STEPS; s = s + 1u) {
             let at = px + vec2<i32>(round(dir * rpx * (f32(s) - 0.5 + fract(jitter * 7.0)) / f32(STEPS)));
             // За краем кадра ничего не известно: прижатая к краю выборка давала ложный горизонт полосой у края.
@@ -161,15 +141,12 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
             if (l2 < 1.0e-6) {
                 continue;
             }
-            let t = clamp(1.0 - l2 / (radius * radius), 0.0, 1.0);
-            let falloff = select(t, t * t * (3.0 - 2.0 * t), c.w > 0.0);
-            let horizon = (dot(v, n) * inverseSqrt(l2) - BIAS) * falloff;
-            h = max(h, vec2<f32>(horizon, select(0.0, horizon, q.w < 0.0)));
+            let falloff = clamp(1.0 - l2 / (RADIUS * RADIUS), 0.0, 1.0);
+            h = max(h, (dot(v, n) * inverseSqrt(l2) - BIAS) * falloff);
         }
         occl = occl + h / (1.0 - BIAS);
     }
-    let visibility = 1.0 - occl / f32(DIRS);
-    textureStore(out, px, vec4<f32>(visibility.x, depth, visibility.y, select(1.0, 0.0, c.w < 0.0)));
+    textureStore(out, px, vec4<f32>(1.0 - occl / f32(DIRS), c.w, 0.0, 1.0));
 }
 "#;
 
@@ -193,33 +170,15 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     let tol = c.g * 0.05 + 0.05;
     var sum = 0.0;
     var weight = 0.0;
-    var ground = vec2<f32>(0.0);
     for (var y = -1; y <= 2; y = y + 1) {
         for (var x = -1; x <= 2; x = x + 1) {
             let s = textureLoad(raw, clamp(px + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0);
             let w = clamp(1.0 - abs(s.g - c.g) / tol, 0.0, 1.0);
             sum = sum + s.r * w;
             weight = weight + w;
-            let ground_weight = w * s.a;
-            ground = ground + vec2<f32>(s.b * ground_weight, ground_weight);
         }
     }
-    // У тени от протяжённого неба мягкая кромка. Дальние выборки только для
-    // земли, с тем же отсечением по глубине и без примеси видимости моделей.
-    if (c.a > 0.0) {
-        for (var y = -1; y <= 1; y = y + 1) {
-            for (var x = -1; x <= 1; x = x + 1) {
-                if (x == 0 && y == 0) {
-                    continue;
-                }
-                let at = clamp(px + vec2<i32>(x, y) * 3, vec2<i32>(0), size - 1);
-                let s = textureLoad(raw, at, 0);
-                let w = s.a * clamp(1.0 - abs(s.g - c.g) / tol, 0.0, 1.0);
-                ground = ground + vec2<f32>(s.b * w, w);
-            }
-        }
-    }
-    textureStore(out, px, vec4<f32>(sum / weight, c.g, ground.x / max(ground.y, 1e-6), c.a));
+    textureStore(out, px, vec4<f32>(sum / weight, c.g, 0.0, 1.0));
 }
 "#;
 
@@ -241,20 +200,17 @@ pub struct AoPass {
     /// Глубина вдоль взгляда (первый проход) и карта до усреднения (второй).
     lin: wgpu::TextureView,
     raw: wgpu::TextureView,
-    models: wgpu::TextureView,
     size: (u32, u32),
     /// Камера кадра, с которого снята карта: матрица, место, взгляд. `None` — карты нет.
     pub camera: Option<(glam::Mat4, glam::Vec3, glam::Vec3)>,
     linear: wgpu::ComputePipeline,
     linear_layout: wgpu::BindGroupLayout,
-    capture: wgpu::ComputePipeline,
-    capture_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     /// Группы проходов и глубина сцены, по которой собраны: меняются со сменой размера или MSAA.
-    bind: Option<(wgpu::TextureView, [wgpu::BindGroup; 4])>,
+    bind: Option<(wgpu::TextureView, [wgpu::BindGroup; 3])>,
 }
 
 fn texture(device: &wgpu::Device, (width, height): (u32, u32), format: wgpu::TextureFormat) -> wgpu::TextureView {
@@ -297,35 +253,27 @@ impl AoPass {
     pub fn new(device: &wgpu::Device, samples: u32) -> Self {
         let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
         let storage = |format| wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: wgpu::TextureViewDimension::D2 };
-        let scene_depth = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 };
-        let float_texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
-        let capture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ao model depth"),
-            entries: &[entry(0, scene_depth), entry(1, storage(wgpu::TextureFormat::R32Float))],
-        });
         let linear_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ao depth"),
             entries: &[
-                entry(0, scene_depth),
+                entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 }),
                 entry(1, storage(wgpu::TextureFormat::R32Float)),
                 entry(2, uniform),
-                entry(3, float_texture),
             ],
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ao"),
             entries: &[
-                entry(0, float_texture),
+                entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 entry(1, storage(FORMAT)),
                 entry(2, uniform),
             ],
         });
         let consts = format!(
-            "const SCALE: i32 = {SCALE};\nconst SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst GROUND_RADIUS: f32 = {GROUND_RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
+            "const SCALE: i32 = {SCALE};\nconst SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
             super::ssr::SKY_DEPTH
         );
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let capture = pipeline(device, "ao model depth", format!("{consts}{MODEL_DEPTH_SHADER}").replace("DEPTH_TYPE", depth_type), &capture_layout);
         let linear = pipeline(device, "ao depth", format!("{consts}{LINEAR_SHADER}").replace("DEPTH_TYPE", depth_type), &linear_layout);
         let blur = pipeline(device, "ao blur", format!("{consts}{BLUR_SHADER}"), &layout);
         let pipeline = pipeline(device, "ao", format!("{consts}{SHADER}"), &layout);
@@ -338,8 +286,7 @@ impl AoPass {
         let view = texture(device, (1, 1), FORMAT);
         let lin = texture(device, (1, 1), wgpu::TextureFormat::R32Float);
         let raw = texture(device, (1, 1), FORMAT);
-        let models = texture(device, (1, 1), wgpu::TextureFormat::R32Float);
-        AoPass { view, lin, raw, models, size: (1, 1), camera: None, linear, linear_layout, capture, capture_layout, pipeline, blur, layout, params, bind: None }
+        AoPass { view, lin, raw, size: (1, 1), camera: None, linear, linear_layout, pipeline, blur, layout, params, bind: None }
     }
 
     /// Карта для кадра размером `frame` (в половину его) или 1×1 (`None` — без затенения). `true` — текстура новая:
@@ -355,48 +302,19 @@ impl AoPass {
         self.size = size;
         self.view = texture(device, size, FORMAT);
         self.lin = texture(device, size, wgpu::TextureFormat::R32Float);
-        self.models = texture(device, size, wgpu::TextureFormat::R32Float);
         self.raw = texture(device, size, FORMAT);
         self.bind = None;
         self.camera = None;
         true
     }
 
-    /// Сохраняет выборки глубины после моделей, пока их ещё можно отличить от грунта и травы.
-    pub fn capture_models(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) {
+    /// Глубина сцены `depth` (с выборками, как у `new`) кадра размером `frame` с камерой `view_proj`, `camera`, `forward`
+    /// — в карту.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView, view_proj: glam::Mat4, camera: glam::Vec3, forward: glam::Vec3, frame: (u32, u32)) {
         if self.size == (1, 1) {
             return;
         }
-        if self.bind.as_ref().is_none_or(|(d, _)| d != depth) {
-            let group = |layout: &wgpu::BindGroupLayout, input: &wgpu::TextureView, output: &wgpu::TextureView, count: usize| {
-                let entries = [
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output) },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.models) },
-                ];
-                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ao"), layout, entries: &entries[..count] })
-            };
-            let groups = [
-                group(&self.capture_layout, depth, &self.models, 2),
-                group(&self.linear_layout, depth, &self.lin, 4),
-                group(&self.layout, &self.lin, &self.raw, 3),
-                group(&self.layout, &self.raw, &self.view, 3),
-            ];
-            self.bind = Some((depth.clone(), groups));
-        }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ao model depth"), timestamp_writes: None });
-        pass.set_pipeline(&self.capture);
-        pass.set_bind_group(0, &self.bind.as_ref().unwrap().1[0], &[]);
-        pass.dispatch_workgroups(self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
-    }
-
-    /// Строит карту по итоговой глубине сцены и выборкам из `capture_models`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, view_proj: glam::Mat4, camera: glam::Vec3, forward: glam::Vec3, frame: (u32, u32)) {
-        let Some((_, [_, first, second, third])) = &self.bind else {
-            return;
-        };
         let inv = view_proj.inverse();
         // Луч через точку экрана, растянутый до глубины 1 вдоль взгляда.
         let ray = |x: f32, y: f32| {
@@ -417,6 +335,22 @@ impl AoPass {
             size: [frame.0 as f32, frame.1 as f32, self.size.0 as f32, per_meter],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        if self.bind.as_ref().is_none_or(|(d, _)| d != depth) {
+            let group = |layout: &wgpu::BindGroupLayout, input: &wgpu::TextureView, output: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ao"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output) },
+                        wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                    ],
+                })
+            };
+            let groups = [group(&self.linear_layout, depth, &self.lin), group(&self.layout, &self.lin, &self.raw), group(&self.layout, &self.raw, &self.view)];
+            self.bind = Some((depth.clone(), groups));
+        }
+        let [first, second, third] = &self.bind.as_ref().unwrap().1;
         let groups = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ao"), timestamp_writes: None });
         pass.set_pipeline(&self.linear);

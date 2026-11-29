@@ -1,3 +1,9 @@
+struct VehicleSkyProjection {
+    bounds: vec4<f32>,
+    height: vec4<f32>,
+    samples: array<vec4<u32>, 256>,
+};
+
 // Общие данные кадра. Вся арифметика цвета — в гамма-пространстве, как у оригинала:
 // текстуры и лайтмапы рисовались под прямой вывод на экран.
 struct Globals {
@@ -76,7 +82,7 @@ struct Globals {
     puddles: vec4<f32>,
     // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
     puddle_tiles: array<vec4<u32>, 2>,
-    vehicle_sky: array<array<vec4<f32>, 2>, 8>,
+    vehicle_sky: array<VehicleSkyProjection, 3>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
@@ -125,7 +131,7 @@ const LIGHT_TILES: i32 = 7;
 
 // Карта затенения в точке экрана `uv`, где ожидается глубина `want`: четыре соседних точки карты, каждая с весом
 // близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.
-fn ao_taps(uv: vec2<f32>, want: f32, slope: f32, ground: bool) -> vec2<f32> {
+fn ao_taps(uv: vec2<f32>, want: f32, slope: f32) -> vec2<f32> {
     let size = vec2<i32>(textureDimensions(ao_map));
     // Точка карты i снята с точки кадра 4i (`ao.rs`, `SCALE`): её середина на экране — i + 0,125 точки карты.
     let f = uv * vec2<f32>(size) - 0.125;
@@ -140,8 +146,8 @@ fn ao_taps(uv: vec2<f32>, want: f32, slope: f32, ground: bool) -> vec2<f32> {
         let px = clamp(base + o, vec2<i32>(0), size - 1);
         let s = textureLoad(ao_map, px, 0);
         let bilinear = mix(1.0 - t.x, t.x, f32(o.x)) * mix(1.0 - t.y, t.y, f32(o.y));
-        let w = bilinear * clamp(1.0 - abs(s.g - want) / tol, 0.0, 1.0) * select(1.0, s.a, ground);
-        acc = acc + vec2<f32>(select(s.r, s.b, ground) * w, w);
+        let w = bilinear * clamp(1.0 - abs(s.g - want) / tol, 0.0, 1.0);
+        acc = acc + vec2<f32>(s.r * w, w);
     }
     return acc;
 }
@@ -154,11 +160,11 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
         return 1.0;
     }
     let c = g.view_proj * vec4<f32>(p, 1.0);
-    let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope, false);
+    let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope);
     let q = g.ao_view_proj * vec4<f32>(p, 1.0);
     var there = vec2<f32>(0.0);
     if (q.w > 0.0) {
-        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope, false);
+        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope);
     }
     let best = select(here, there, there.y > here.y);
     if (best.y < 0.05 || c.w <= 0.0) {
@@ -168,78 +174,45 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     return pow(clamp(best.x / best.y, 0.0, 1.0), g.ao.x);
 }
 
-// Доля света равномерного неба, перекрытая прямоугольником. Для горизонтальной
-// дороги интеграл косинусной освещённости по направлениям даёт h²/(π·r⁴)
-// по площади прямоугольника. Берём первообразную в четырёх углах.
-fn sky_rectangle(offset: vec2<f32>, half_size: vec2<f32>, h: f32) -> f32 {
-    let lo = -half_size - offset;
-    let hi = half_size - offset;
-    let x = vec4<f32>(lo.x, hi.x, lo.x, hi.x);
-    let z = vec4<f32>(lo.y, lo.y, hi.y, hi.y);
-    let inv_x = inverseSqrt(x * x + h * h);
-    let inv_z = inverseSqrt(z * z + h * h);
-    let integral = x * inv_x * atan(z * inv_x) + z * inv_z * atan(x * inv_z);
-    return clamp(dot(integral, vec4<f32>(1.0, -1.0, -1.0, 1.0)) * 0.15915494, 0.0, 1.0);
+fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> f32 {
+    let index = u32(xy.y * 32 + xy.x);
+    let sample = g.vehicle_sky[vehicle].samples[index / 4u][index % 4u];
+    let distance = f32(sample >> 16u) * 0.001;
+    let clearance = g.vehicle_sky[vehicle].height.x + f32(sample & 65535u) * 0.001 - receiver_y;
+    if (clearance < -0.02) {
+        return 0.0;
+    }
+    return smoothstep(0.0, 0.18, distance - max(clearance, 0.0));
 }
 
-fn vehicle_sky_visibility(world: vec3<f32>, screen: f32) -> f32 {
+fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
     var blocked = 0.0;
-    var weight = 0.0;
-    for (var i = 0u; i < 8u; i = i + 1u) {
-        let body = g.vehicle_sky[i][0];
-        if (body.w <= 0.0) {
-            break;
-        }
-        let shape = g.vehicle_sky[i][1];
-        let delta = world - body.xyz;
-        if (any(abs(delta.xz) > vec2<f32>(shape.w)) || delta.y > 0.45 || delta.y < -3.0) {
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let bounds = g.vehicle_sky[i].bounds;
+        if (bounds.z <= 0.0 || world.y < g.vehicle_sky[i].height.x - 4.0) {
             continue;
         }
-        let right = shape.xy;
-        let forward = vec2<f32>(-right.y, right.x);
-        let offset = vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward));
-        let half_size = vec2<f32>(body.w, shape.z);
-        let edge = abs(offset) - half_size;
-        let outside = length(max(edge, vec2<f32>(0.0)));
-        if (outside >= 2.5) {
+        let texel = (world.xz - bounds.xy) / bounds.zw - 0.5;
+        if (any(texel < vec2<f32>(0.0)) || any(texel >= vec2<f32>(31.0))) {
             continue;
         }
-        let screen_replacement = 1.0 - smoothstep(1.25, 2.5, outside);
-        // Полутень целиком внутри проекции кузова, с отступом 10 см от кромки.
-        let penumbra = smoothstep(0.1, 0.5, -max(edge.x, edge.y));
-        let below = 1.0 - smoothstep(0.0, 0.45, delta.y);
-        // Корпус заменён одним прямоугольником. Минимальная высота сохраняет
-        // мягкую полутень при низком клиренсе и на неровной дороге.
-        let coverage = sky_rectangle(offset, half_size, max(0.55, -delta.y));
-        let height_weight = below * (1.0 - smoothstep(2.0, 3.0, -delta.y));
-        blocked = max(blocked, coverage * penumbra * height_weight);
-        weight = max(weight, screen_replacement * height_weight);
+        let p = vec2<i32>(floor(texel));
+        let t = fract(texel);
+        // Интерполяция не должна переносить тень в пустую ячейку.
+        let nearest = vec2<i32>(round(texel));
+        let index = u32(nearest.y * 32 + nearest.x);
+        if (g.vehicle_sky[i].samples[index / 4u][index % 4u] >> 16u == 0u) {
+            continue;
+        }
+        let a = mix(vehicle_sky_sample(i, p, world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), world.y), t.x);
+        let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), world.y), t.x);
+        blocked = max(blocked, mix(a, b, t.y));
     }
-    // Вблизи машины угловая оценка заменяет её экранный силуэт. На удалении
-    // плавно возвращаемся к экранному затенению остальных объектов.
-    return mix(screen, 1.0 - 0.20 * blocked, weight);
-}
-
-fn ground_screen_visibility(world: vec3<f32>, slope: f32) -> f32 {
-    // Грунт неподвижен, поэтому выбираем только по проекции в камеру карты AO.
-    let depth = dot(world - g.ao_camera.xyz, g.ao_forward.xyz);
-    if (depth <= 0.0 || depth > g.ao.z) {
-        return 1.0;
-    }
-    let q = g.ao_view_proj * vec4<f32>(world, 1.0);
-    if (q.w <= 0.0 || any(abs(q.xy) >= q.ww)) {
-        return 1.0;
-    }
-    let uv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5;
-    let taps = ao_taps(uv, depth, slope, true);
-    if (taps.y < 0.05) {
-        return 1.0;
-    }
-    return clamp(taps.x / taps.y, 0.0, 1.0);
+    return 1.0 - 0.22 * blocked;
 }
 
 // Тень от неба по лайтмапу. Её сила по погоде не зависит от видимости солнечных каскадов.
-fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f32) -> vec3<f32> {
+fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>) -> vec3<f32> {
     if (g.ao.x <= 0.0 || g.sky.a <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
         return lit;
     }
@@ -247,7 +220,7 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>, slope: f
     if (depth > g.ao.z) {
         return lit;
     }
-    let raw_visibility = vehicle_sky_visibility(world, ground_screen_visibility(world, slope));
+    let raw_visibility = vehicle_sky_visibility(world);
     // При типичных для дождя 35/128 видимость возводится примерно в квадрат.
     let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 8.0);
     // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:

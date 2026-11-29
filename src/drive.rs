@@ -1756,21 +1756,6 @@ impl Unit {
         }
         lap(0);
         let chassis = physics.car_transform(&self.car);
-        if !self.hidden && !self.gone && renderer.vehicle_sky_enabled() {
-            let mut low = Vec3::splat(f32::INFINITY);
-            let mut high = Vec3::splat(f32::NEG_INFINITY);
-            for (_, part, center, half) in physics.car_boxes(&self.car) {
-                if self.parts.get(part).is_some_and(|p| p.attached() && p.handle.is_some()) {
-                    low = low.min(center - half);
-                    high = high.max(center + half);
-                }
-            }
-            if low.is_finite() && high.is_finite() {
-                let half = (high - low) * 0.5;
-                let bottom = ((high + low) * 0.5).with_y(low.y);
-                renderer.add_vehicle_sky(chassis.transform_point3(bottom), chassis.x_axis.truncate(), half);
-            }
-        }
         for i in 0..self.parts.len() {
             let Some(handle) = self.parts[i].handle else { continue };
             let at = match self.parts[i].fate {
@@ -1869,6 +1854,10 @@ impl Unit {
                 Fate::Gone => hidden,
             };
             renderer.set_dynamic(handle, at);
+        }
+        if !self.hidden && !self.gone && renderer.vehicle_sky_enabled() {
+            let handles = self.parts.iter().chain(&self.wheels).filter(|p| p.attached()).filter_map(|p| p.handle);
+            renderer.add_vehicle_sky(chassis.w_axis.truncate(), handles);
         }
         if std::mem::take(&mut self.look_dirty) {
             self.look = std::sync::Arc::new(self.make_look(game));

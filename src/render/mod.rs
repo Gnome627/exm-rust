@@ -29,6 +29,7 @@ mod raytrace;
 mod refraction;
 mod ssr;
 mod ao;
+mod vehicle_sky;
 mod cloudshadow;
 mod weathertex;
 mod vclouds;
@@ -179,8 +180,8 @@ struct Globals {
     puddles: [f32; 4],
     /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
     puddle_tiles: [[u32; 4]; 2],
-    /// Днища ближайших машин для тени от неба: центр и полуширина, ось поперёк и полудлина.
-    vehicle_sky: [[[f32; 4]; 2]; 8],
+    /// Вертикальные проекции мешей ближайших машин для тени от неба.
+    vehicle_sky: [vehicle_sky::Projection; vehicle_sky::COUNT],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -735,7 +736,7 @@ pub struct Renderer {
     size: (u32, u32),
     background: wgpu::Color,
     globals: Globals,
-    vehicle_sky_casters: Vec<[[f32; 4]; 2]>,
+    vehicle_sky_casters: Vec<(Vec3, Vec<usize>)>,
     globals_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     sun_dir: Vec3,
@@ -1636,7 +1637,7 @@ impl Renderer {
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
-            vehicle_sky: [[[0.0; 4]; 2]; 8],
+            vehicle_sky: bytemuck::Zeroable::zeroed(),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -3344,12 +3345,53 @@ impl Renderer {
         self.vehicle_sky_casters.clear();
     }
 
-    pub fn add_vehicle_sky(&mut self, bottom: Vec3, right: Vec3, half: Vec3) {
-        let right = glam::Vec2::new(right.x, right.z).normalize_or_zero();
-        if right == glam::Vec2::ZERO || half.x <= 0.0 || half.z <= 0.0 {
+    pub fn add_vehicle_sky(&mut self, center: Vec3, handles: impl Iterator<Item = usize>) {
+        self.vehicle_sky_casters.push((center, handles.collect()));
+    }
+
+    fn project_vehicle_sky(&mut self, camera: Vec3) {
+        self.globals.vehicle_sky = bytemuck::Zeroable::zeroed();
+        if !self.vehicle_sky_enabled() {
             return;
         }
-        self.vehicle_sky_casters.push([bottom.extend(half.x).into(), [right.x, right.y, half.z, half.x + half.z + 2.5]]);
+        let casters = &mut self.vehicle_sky_casters;
+        let count = casters.len().min(vehicle_sky::COUNT);
+        if casters.len() > count {
+            casters.select_nth_unstable_by(count, |a, b| a.0.distance_squared(camera).total_cmp(&b.0.distance_squared(camera)));
+        }
+        let mut triangles = Vec::new();
+        let mut points = Vec::new();
+        for (slot, (center, handles)) in casters[..count].iter().enumerate() {
+            if center.distance_squared(camera) > ao::FAR * ao::FAR {
+                continue;
+            }
+            triangles.clear();
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            for &handle in handles {
+                let Some(gpu) = self.dynamic.get(handle).filter(|m| m.instance_count > 0) else { continue };
+                let cached = self.dynamic_keys.get(handle).and_then(|(key, _)| self.dynamic_cache.get(key));
+                let Some(model) = cached.map(|entry| &entry.3).or_else(|| gpu.anim.as_ref().map(|a| &a.model)) else { continue };
+                let world = self.dynamic_world[handle];
+                for (index, mesh) in gpu.meshes.iter().enumerate() {
+                    let source = &model.meshes[mesh.source];
+                    let vertices = gpu.anim.as_ref().and_then(|a| a.posed.get(&index)).unwrap_or(&source.vertices);
+                    points.clear();
+                    points.extend(vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))));
+                    for indices in source.indices.chunks_exact(3) {
+                        let triangle = [points[indices[0] as usize], points[indices[1] as usize], points[indices[2] as usize]];
+                        for point in triangle {
+                            low = low.min(point);
+                            high = high.max(point);
+                        }
+                        triangles.push(triangle);
+                    }
+                }
+            }
+            if let Some(projection) = vehicle_sky::project(&triangles, low, high) {
+                self.globals.vehicle_sky[slot] = projection;
+            }
+        }
     }
 
     /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
@@ -4353,18 +4395,7 @@ impl Renderer {
         self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
-        let vehicle_sky = &mut self.globals.vehicle_sky;
-        let casters = &mut self.vehicle_sky_casters;
-        let count = vehicle_sky.len().min(casters.len());
-        if casters.len() > count {
-            let distance = |entry: &[[f32; 4]; 2]| {
-                let [x, y, z, _] = entry[0];
-                Vec3::new(x, y, z).distance_squared(camera.pos)
-            };
-            casters.select_nth_unstable_by(count, |a, b| distance(a).total_cmp(&distance(b)));
-        }
-        vehicle_sky[..count].copy_from_slice(&casters[..count]);
-        vehicle_sky[count..].fill([[0.0; 4]; 2]);
+        self.project_vehicle_sky(camera.pos);
         self.globals.forward = camera.forward().extend(0.0).into();
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
@@ -4735,29 +4766,6 @@ impl Renderer {
                 self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
-                if gi == 2 && ao_power > 0.0 {
-                    // До травы и земли в глубине только непрозрачные модели. Снимок нужен для AO грунта.
-                    drop(pass);
-                    self.ao.capture_models(&self.device, &mut encoder, &self.depth);
-                    if let Some(t) = self.gpu_timer.as_mut() {
-                        t.mark(&mut encoder, "глубина моделей для AO");
-                    }
-                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("scene after model depth"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: self.color.as_ref().unwrap_or(out),
-                            resolve_target: self.color.as_ref().map(|_| out),
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &self.depth,
-                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                            stencil_ops: None,
-                        }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                }
                 let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
@@ -4936,7 +4944,7 @@ impl Renderer {
         // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
         if ao_power > 0.0 {
             let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.device, &self.queue, &mut encoder, &self.depth, vp, camera.pos, camera.forward(), self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }
