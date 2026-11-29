@@ -199,14 +199,14 @@ fn vehicle_sky_visibility(world: vec3<f32>, screen: f32) -> f32 {
         let forward = vec2<f32>(-right.y, right.x);
         let offset = vec2<f32>(dot(delta.xz, right), dot(delta.xz, forward));
         let half_size = vec2<f32>(body.w, shape.z);
-        let outside = length(max(abs(offset) - half_size, vec2<f32>(0.0)));
+        let edge = abs(offset) - half_size;
+        let outside = length(max(edge, vec2<f32>(0.0)));
         if (outside >= 2.5) {
             continue;
         }
         let screen_replacement = 1.0 - smoothstep(1.25, 2.5, outside);
-        // Открытая дорога у колёс получает почти весь свет неба. Оставляем
-        // короткую полутень у края кузова, даже если экранный силуэт шире.
-        let penumbra = 1.0 - smoothstep(0.0, 0.4, outside);
+        // Полутень целиком внутри проекции кузова, с отступом 10 см от кромки.
+        let penumbra = smoothstep(0.1, 0.5, -max(edge.x, edge.y));
         let below = 1.0 - smoothstep(0.0, 0.45, delta.y);
         // Корпус заменён одним прямоугольником. Минимальная высота сохраняет
         // мягкую полутень при низком клиренсе и на неровной дороге.
