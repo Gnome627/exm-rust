@@ -1,6 +1,7 @@
 struct VehicleSkyProjection {
     bounds: vec4<f32>,
-    height: vec4<f32>,
+    origin: vec4<f32>,
+    axis_height: vec4<f32>,
     samples: array<vec4<u32>, 256>,
 };
 
@@ -179,22 +180,25 @@ fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> f32 {
     let index = u32(xy.y * 32 + xy.x);
     let sample = vehicle_sky[vehicle].samples[index / 4u][index % 4u];
     let distance = f32(sample >> 16u) * 0.001;
-    let clearance = vehicle_sky[vehicle].height.x + f32(sample & 65535u) * 0.001 - receiver_y;
-    if (clearance < -0.02) {
+    let clearance = vehicle_sky[vehicle].axis_height.z + f32(sample & 65535u) * 0.001 - receiver_y;
+    if (distance <= 0.0 || clearance < -0.02) {
         return 0.0;
     }
-    return smoothstep(0.0, 0.18, distance - max(clearance, 0.0));
+    return smoothstep(0.0, 0.35, distance - max(clearance, 0.0));
 }
 
 fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
     var blocked = 0.0;
     for (var i = 0u; i < 3u; i = i + 1u) {
         let bounds = vehicle_sky[i].bounds;
-        if (bounds.z <= 0.0 || world.y < vehicle_sky[i].height.x - 4.0) {
+        let delta = world - vehicle_sky[i].origin.xyz;
+        let axis = vehicle_sky[i].axis_height;
+        if (bounds.z <= 0.0 || delta.y < axis.z - 4.0) {
             continue;
         }
-        let texel = (world.xz - bounds.xy) / bounds.zw - 0.5;
-        if (any(texel < vec2<f32>(0.0)) || any(texel >= vec2<f32>(31.0))) {
+        let local = vec2<f32>(dot(delta.xz, axis.xy), dot(delta.xz, vec2<f32>(-axis.y, axis.x)));
+        let texel = (local - bounds.xy) / bounds.zw - 0.5;
+        if (!all((texel >= vec2<f32>(0.0)) & (texel < vec2<f32>(31.0)))) {
             continue;
         }
         let p = vec2<i32>(floor(texel));
@@ -205,8 +209,8 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         if (vehicle_sky[i].samples[index / 4u][index % 4u] >> 16u == 0u) {
             continue;
         }
-        let a = mix(vehicle_sky_sample(i, p, world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), world.y), t.x);
-        let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), world.y), t.x);
+        let a = mix(vehicle_sky_sample(i, p, delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), delta.y), t.x);
+        let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), delta.y), t.x);
         blocked = max(blocked, mix(a, b, t.y));
     }
     return 1.0 - 0.32 * blocked;

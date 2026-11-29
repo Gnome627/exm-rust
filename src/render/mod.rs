@@ -734,7 +734,7 @@ pub struct Renderer {
     size: (u32, u32),
     background: wgpu::Color,
     globals: Globals,
-    vehicle_sky_casters: Vec<(Vec3, Vec<usize>)>,
+    vehicle_sky_casters: Vec<(Mat4, Vec<usize>)>,
     globals_buffer: wgpu::Buffer,
     vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
@@ -3354,8 +3354,8 @@ impl Renderer {
         self.vehicle_sky_casters.clear();
     }
 
-    pub fn add_vehicle_sky(&mut self, center: Vec3, handles: impl Iterator<Item = usize>) {
-        self.vehicle_sky_casters.push((center, handles.collect()));
+    pub fn add_vehicle_sky(&mut self, chassis: Mat4, handles: impl Iterator<Item = usize>) {
+        self.vehicle_sky_casters.push((chassis, handles.collect()));
     }
 
     fn project_vehicle_sky(&mut self, camera: Vec3) {
@@ -3365,15 +3365,26 @@ impl Renderer {
         let casters = &mut self.vehicle_sky_casters;
         let count = casters.len().min(vehicle_sky::COUNT);
         if casters.len() > count {
-            casters.select_nth_unstable_by(count, |a, b| a.0.distance_squared(camera).total_cmp(&b.0.distance_squared(camera)));
+            casters.select_nth_unstable_by(count, |a, b| a.0.w_axis.truncate().distance_squared(camera).total_cmp(&b.0.w_axis.truncate().distance_squared(camera)));
         }
         let mut projections: [vehicle_sky::Projection; vehicle_sky::COUNT] = bytemuck::Zeroable::zeroed();
         let mut triangles = Vec::new();
         let mut points = Vec::new();
-        for (slot, (center, handles)) in casters[..count].iter().enumerate() {
+        for (slot, (chassis, handles)) in casters[..count].iter().enumerate() {
+            let center = chassis.w_axis.truncate();
             if center.distance_squared(camera) > ao::FAR * ao::FAR {
                 continue;
             }
+            let right = glam::Vec2::new(chassis.x_axis.x, chassis.x_axis.z).normalize_or_zero();
+            if right == glam::Vec2::ZERO {
+                continue;
+            }
+            let world_to_grid = Mat4::from_cols(
+                glam::Vec4::new(right.x, 0.0, -right.y, 0.0),
+                glam::Vec4::Y,
+                glam::Vec4::new(right.y, 0.0, right.x, 0.0),
+                glam::Vec4::W,
+            );
             triangles.clear();
             let mut low = Vec3::splat(f32::INFINITY);
             let mut high = Vec3::splat(f32::NEG_INFINITY);
@@ -3381,7 +3392,9 @@ impl Renderer {
                 let Some(gpu) = self.dynamic.get(handle).filter(|m| m.instance_count > 0) else { continue };
                 let cached = self.dynamic_keys.get(handle).and_then(|(key, _)| self.dynamic_cache.get(key));
                 let Some(model) = cached.map(|entry| &entry.3).or_else(|| gpu.anim.as_ref().map(|a| &a.model)) else { continue };
-                let world = self.dynamic_world[handle];
+                let mut world = self.dynamic_world[handle];
+                world.w_axis -= center.extend(0.0);
+                let world = world_to_grid * world;
                 for (index, mesh) in gpu.meshes.iter().enumerate() {
                     let source = &model.meshes[mesh.source];
                     let vertices = gpu.anim.as_ref().and_then(|a| a.posed.get(&index)).unwrap_or(&source.vertices);
@@ -3398,7 +3411,7 @@ impl Renderer {
                 }
             }
             if let Some(projection) = vehicle_sky::project(&triangles, low, high) {
-                projections[slot] = projection;
+                projections[slot] = projection.placed(center, right);
             }
         }
         self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&projections));
@@ -4776,6 +4789,30 @@ impl Renderer {
                 self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
+                if gi == 2 && ao_power > 0.0 {
+                    // Сохраняем границу проходов MSAA перед травой. Без этого перехода глубины с AO
+                    // на проверенной камере Rustic 0.0.18.25 терялся почти весь цвет сцены.
+                    drop(pass);
+                    self.ao.capture_models(&self.device, &mut encoder, &self.depth);
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, "глубина моделей для AO");
+                    }
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene after model depth"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: self.color.as_ref().unwrap_or(out),
+                            resolve_target: self.color.as_ref().map(|_| out),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
                 let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
@@ -4954,7 +4991,7 @@ impl Renderer {
         // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
         if ao_power > 0.0 {
             let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.device, &self.queue, &mut encoder, &self.depth, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }

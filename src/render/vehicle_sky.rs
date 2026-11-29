@@ -11,9 +11,19 @@ const CELLS: usize = SIDE * SIDE;
 pub(super) struct Projection {
     // Минимальный xz и размер ячейки вдоль каждой оси.
     bounds: [f32; 4],
-    height: [f32; 4],
+    origin: [f32; 4],
+    axis_height: [f32; 4],
     // Высота низа меша над опорной отметкой и расстояние до края, оба в мм.
     samples: [[u32; 4]; CELLS / 4],
+}
+
+impl Projection {
+    pub(super) fn placed(mut self, center: Vec3, right: Vec2) -> Self {
+        self.origin = center.extend(0.0).into();
+        self.axis_height[0] = right.x;
+        self.axis_height[1] = right.y;
+        self
+    }
 }
 
 pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3) -> Option<Projection> {
@@ -76,7 +86,7 @@ pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3) -> Option<
         let mm = ((distance[index] * angular_correction - 0.5 * diagonal).max(0.0) * 1000.0).min(65535.0) as u32;
         (mm << 16) | ((floor[index] - low.y).max(0.0) * 1000.0).min(65535.0) as u32
     }));
-    Some(Projection { bounds: [origin.x, origin.y, cell.x, cell.y], height: [low.y, 0.0, 0.0, 0.0], samples })
+    Some(Projection { bounds: [origin.x, origin.y, cell.x, cell.y], origin: [0.0; 4], axis_height: [1.0, 0.0, low.y, 0.0], samples })
 }
 
 #[cfg(test)]

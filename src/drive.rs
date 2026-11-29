@@ -1857,7 +1857,7 @@ impl Unit {
         }
         if !self.hidden && !self.gone && renderer.vehicle_sky_enabled() {
             let handles = self.parts.iter().chain(&self.wheels).filter(|p| p.attached()).filter_map(|p| p.handle);
-            renderer.add_vehicle_sky(chassis.w_axis.truncate(), handles);
+            renderer.add_vehicle_sky(chassis, handles);
         }
         if std::mem::take(&mut self.look_dirty) {
             self.look = std::sync::Arc::new(self.make_look(game));
