@@ -208,7 +208,7 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), world.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), world.y), t.x);
         blocked = max(blocked, mix(a, b, t.y));
     }
-    return 1.0 - 0.22 * blocked;
+    return 1.0 - 0.32 * blocked;
 }
 
 // Тень от неба по лайтмапу. Её сила по погоде не зависит от видимости солнечных каскадов.
