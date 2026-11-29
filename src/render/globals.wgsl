@@ -203,13 +203,17 @@ fn vehicle_sky_visibility(world: vec3<f32>, screen: f32) -> f32 {
         if (outside >= 2.5) {
             continue;
         }
-        let near_body = 1.0 - smoothstep(1.25, 2.5, outside);
+        let screen_replacement = 1.0 - smoothstep(1.25, 2.5, outside);
+        // Открытая дорога у колёс получает почти весь свет неба. Оставляем
+        // короткую полутень у края кузова, даже если экранный силуэт шире.
+        let penumbra = 1.0 - smoothstep(0.0, 0.4, outside);
         let below = 1.0 - smoothstep(0.0, 0.45, delta.y);
         // Корпус заменён одним прямоугольником. Минимальная высота сохраняет
         // мягкую полутень при низком клиренсе и на неровной дороге.
         let coverage = sky_rectangle(offset, half_size, max(0.55, -delta.y));
-        blocked = max(blocked, coverage * below * (1.0 - smoothstep(2.0, 3.0, -delta.y)));
-        weight = max(weight, near_body * below * (1.0 - smoothstep(2.0, 3.0, -delta.y)));
+        let height_weight = below * (1.0 - smoothstep(2.0, 3.0, -delta.y));
+        blocked = max(blocked, coverage * penumbra * height_weight);
+        weight = max(weight, screen_replacement * height_weight);
     }
     // Вблизи машины угловая оценка заменяет её экранный силуэт. На удалении
     // плавно возвращаемся к экранному затенению остальных объектов.
