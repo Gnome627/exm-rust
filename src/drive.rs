@@ -10779,10 +10779,6 @@ impl Drive {
             let (bone, geom, size) = ragdoll::geom_offset(&gam, i);
             let solid = !(as_rope && !ragdoll::has_parent(&gam, bone));
             let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, coeff, solid, true);
-            // Тонкое звено натянутого провода за шаг может пройти через грунт.
-            if as_rope && solid {
-                self.physics.enable_ccd(body);
-            }
             members.push((body, true));
         }
         let extras: Vec<(usize, physics::RigidBodyHandle)> = ragdoll::roots(&gam)
