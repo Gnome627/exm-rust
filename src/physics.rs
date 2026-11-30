@@ -340,7 +340,7 @@ pub struct Physics {
     broken_now: Vec<(usize, bool)>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
     /// Сорванные на шарнире у основания (№251): тело → ось шарнира в мире и радиус «стопы» вокруг неё (`Hooks::pivots`).
-    breakable_pivots: HashMap<RigidBodyHandle, BreakablePivot>,
+    breakable_pivots: HashMap<RigidBodyHandle, (Point3<f32>, f32)>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
     solid_colliders: HashMap<ColliderHandle, usize>,
     /// Коллайдеры моделей городов -> `NumCollisionLayersBelowVehicle` прототипа (`ground_for_vehicle`).
@@ -397,12 +397,6 @@ fn geom_shapes(model: &gam::Model, scale: Vec3) -> Vec<(SharedShape, Isometry3<f
         .collect()
 }
 
-struct BreakablePivot {
-    anchor: Point3<f32>,
-    foot: f32,
-    wire_attached: bool,
-}
-
 /// Фильтр пар столкновений для боссов: тело босса и машина его группировки друг друга не задевают; прочее — как
 /// у rapier без фильтра (два неподвижных или кинематических тела не сталкиваются).
 struct Hooks<'a> {
@@ -423,7 +417,7 @@ struct Hooks<'a> {
     pass_body: Option<RigidBodyHandle>,
     player: &'a [ColliderHandle],
     /// Сорванные ломаемые на шарнире: ось и радиус «стопы» (`Physics::breakable_pivots`).
-    pivots: &'a HashMap<RigidBodyHandle, BreakablePivot>,
+    pivots: &'a HashMap<RigidBodyHandle, (Point3<f32>, f32)>,
 }
 
 impl Hooks<'_> {
@@ -486,9 +480,9 @@ impl PhysicsHooks for Hooks<'_> {
         // возвращала дерево стоймя. Поэтому касания с неподвижным миром у самой оси (ближе нижних углов форм —
         // «стопы») гасятся: их у оригинала поглощает шарнир; крона и ствол дальше от оси ложатся на землю как прежде.
         for (body, other) in [(c.rigid_body1, c.rigid_body2), (c.rigid_body2, c.rigid_body1)] {
-            let Some(pivot) = body.and_then(|b| self.pivots.get(&b)) else { continue };
+            let Some(&(pivot, foot)) = body.and_then(|b| self.pivots.get(&b)) else { continue };
             if other.map_or(true, |o| !c.bodies[o].is_dynamic()) {
-                c.solver_contacts.retain(|sc| (sc.point - pivot.anchor).norm() > pivot.foot);
+                c.solver_contacts.retain(|sc| (sc.point - pivot).norm() > foot);
             }
         }
         // Рельеф выталкивает только вверх, как рельеф ODE оригинала (нормаль — нормаль поверхности, глубина — под
@@ -2275,9 +2269,6 @@ impl Physics {
     /// самом мире.
     pub fn ball_joint(&mut self, parent: Option<RigidBodyHandle>, child: RigidBodyHandle, at: Vec3) -> ImpulseJointHandle {
         let parent = parent.unwrap_or(self.world_body);
-        if let Some(pivot) = self.breakable_pivots.get_mut(&parent) {
-            pivot.wire_attached = true;
-        }
         let p = Point3::new(at.x, at.y, at.z);
         let joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES)
             .local_anchor1(self.bodies[parent].position().inverse_transform_point(&p))
@@ -3414,7 +3405,7 @@ impl Physics {
                 }
                 self.colliders[c].set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
             }
-            self.breakable_pivots.insert(body, BreakablePivot { anchor: Point3::from(base), foot, wire_attached: false });
+            self.breakable_pivots.insert(body, (Point3::from(base), foot));
             // На шарнире весь удар уходит во вращение: верхушка бьёт в землю быстро и без этого прошивает рельеф.
             self.bodies[body].enable_ccd(true);
         }
@@ -3474,11 +3465,7 @@ impl Physics {
                 continue;
             }
             self.breakables[i].joint = None;
-            // Провод продолжает будить столб. У прежней оси его стопа всё ещё в земле: если вернуть эти
-            // контакты, следующий шаг выталкивает основание и дёргает всю цепочку проводов.
-            if !self.breakable_pivots.get(&body).is_some_and(|p| p.wire_attached) {
-                self.breakable_pivots.remove(&body);
-            }
+            self.breakable_pivots.remove(&body);
             // Без побудки: тело тут же засыпает до касания (`DisablePhysicsWithAutoEnable`). Снятый с побудкой шарнир
             // будил его на следующем шаге, и низ ствола, ушедший в землю у оси, выталкивало — дерево подскакивало
             // на 1,5–2,8 м (№251).
@@ -4553,22 +4540,20 @@ mod tests {
     }
 
     #[test]
-    fn downed_pole_keeps_foot_contact_filter_when_wired() {
+    fn reattaching_wire_keeps_its_world_anchor() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
         let mut physics = Physics::new(&level.terrain);
-        physics.add_statics(&game, &level);
-        let placement = level.placements.iter().position(|p| p.object == "stolb22932").unwrap();
-        physics.break_placement(placement);
-        let body = physics.breakable_body(placement).unwrap();
-        let anchor = physics.breakable_place(placement).unwrap().w_axis.truncate() + Vec3::Y * 5.0;
-        let wire = physics.spawn_ragdoll_member(Mat4::from_translation(anchor), Vec3::splat(0.1), 1.0, 1.5, true, true);
-        physics.ball_joint(Some(body), wire, anchor);
-        let index = physics.breakables.iter().position(|b| b.placement == placement).unwrap();
-        physics.breakables[index].loose_steps = 29;
-        physics.settle_breakables();
-        assert!(physics.breakables[index].joint.is_none());
-        assert!(physics.breakable_pivots.contains_key(&body));
+        let pole = physics.spawn_member(Mat4::from_translation(Vec3::new(60.0, 10.0, 40.0)), Vec3::ONE, 20.0);
+        let wire = physics.spawn_member(Mat4::from_translation(Vec3::new(61.0, 15.0, 40.0)), Vec3::ONE, 1.0);
+        let anchor = Vec3::new(60.0, 15.0, 40.0);
+        let fixed = physics.ball_joint(None, wire, anchor);
+        let transferred = physics.reattach_ball_joint(fixed, pole).unwrap();
+        assert!(physics.impulse_joints.get(fixed).is_none());
+        let joint = physics.impulse_joints.get(transferred).unwrap();
+        assert_eq!((joint.body1, joint.body2), (pole, wire));
+        let position = physics.bodies[pole].position() * joint.data.local_anchor1();
+        assert_eq!(position, Point3::new(anchor.x, anchor.y, anchor.z));
     }
 
     /// №251: сорванное дерево на шарнире у основания падает, а не бьётся о землю. Шарнир — на половине толщины ствола, и
