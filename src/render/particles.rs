@@ -94,7 +94,12 @@ mod tests {
             dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
             .create_view(&Default::default());
         let compare = device.create_sampler(&wgpu::SamplerDescriptor { compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
-        let storage = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: super::super::lights::LIGHT_FRAME_SIZE as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let texture = |dimension, format, layers| device.create_texture(&wgpu::TextureDescriptor { label: None,
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
             dimension, format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })

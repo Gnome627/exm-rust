@@ -138,7 +138,7 @@ struct Globals {
     prev_camera: [f32; 4],
     prev_forward: [f32; 4],
     /// Источники света (`lights.rs`): x — сколько их в буфере, y — опция (1 оригинальные, 2 улучшенные), z — конец
-    /// затухания от камеры.
+    /// затухания от камеры, w — сетка источников «Ультра».
     lights: [f32; 4],
     /// Сторона текселя каскадов солнечных теней, м, по порядку каскадов (`[0]` — 0–3, `[1].x` — 4).
     sun_texel: [[f32; 4]; 2],
@@ -3279,6 +3279,7 @@ impl Renderer {
             // У части может быть модель фар без отдельного эффекта прожектора.
             let (key, radius) = projector.unwrap_or((h as u64, lights::HEADLIGHT_REACH));
             let Some(gam) = self.dynamic_gam(h) else { continue };
+            let first = out.len();
             for (i, bone) in gam.bones.iter().enumerate() {
                 if !lights::is_headlight_lp(&bone.name) || e.suppressed.as_ref().is_some_and(|s| s.contains(&bone.name.to_ascii_uppercase())) {
                     continue;
@@ -3286,6 +3287,7 @@ impl Renderer {
                 let at = self.dynamic_world[h] * self.dented_lp(h, Some(gam.bone_matrix(i)));
                 out.push(lights::Source { key, at, desc: lights::Desc::Headlight { radius, model: h, lens: bone.parent }, group: None, dim: 1.0 });
             }
+            lights::combine_headlights(&mut out, first);
         }
         out
     }
@@ -4612,8 +4614,8 @@ impl Renderer {
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
-        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved);
-        self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, 0.0];
+        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra);
+        self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
         // туда же и при середине: из этой текстуры кадр берёт история.
