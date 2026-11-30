@@ -1715,7 +1715,7 @@ impl Unit {
         // тормозит на ходу, `STAND1` — стоит; сменилось — эффекты и анимация заново.
         if !self.dead {
             let v = physics.car_velocity(&self.car);
-            let a = if self.car.brake <= self.car.self_braking() + 0.000_1 {
+            let a = if !self.car.is_braking() {
                 crate::anim::MOVE1
             } else if v.length_squared() >= 0.1 {
                 crate::anim::MOVE2
@@ -4896,7 +4896,7 @@ impl Drive {
         let cars: Vec<(physics::RigidBodyHandle, bool, Vec<physics::WheelTouch>)> = std::iter::once(&self.player)
             .chain(self.others.iter())
             .filter(|u| !u.dead && !u.hidden)
-            .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
+            .map(|u| (u.car.body(), u.car.is_braking(), self.physics.wheel_touches(&u.car)))
             .collect();
         let wet = self.water_splashes(level);
         // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо

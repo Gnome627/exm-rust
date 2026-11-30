@@ -642,6 +642,10 @@ impl Car {
         self.engine.self_braking
     }
 
+    pub fn is_braking(&self) -> bool {
+        self.brake > self.self_braking() + 0.000_1
+    }
+
     /// Высота над землёй для `SetGamePositionOnGround`: у первого колеса на месте — его радиус ниже точки крепления
     /// плюс 0,1; без колёс — `None` (половина высоты машины).
     pub fn hover_height(&self) -> Option<f32> {
