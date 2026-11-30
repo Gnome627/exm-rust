@@ -32,7 +32,7 @@ pub mod text;
 
 use crate::formats::xml;
 use crate::game::Game;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Стили окна (`ui.h`).
@@ -451,6 +451,8 @@ pub struct Ui {
     /// Идущие анимации окон и их места без анимации (`m_baseOrigin`).
     running: HashMap<usize, Running>,
     base: HashMap<usize, (f32, f32)>,
+    /// Потомок закончил скрытие, но ещё прикреплён к уезжающему окну.
+    hidden_by_animation: HashSet<usize>,
     /// Окна, уезжающие анимацией скрытия и ждущие отцепления (`m_bSuspendedUnlink`).
     suspended: std::collections::HashSet<usize>,
     /// Анимации показа и скрытия «сразу» (`SetOnShowAnimationImmediate`, `SetOnHideAnimationImmediate`).
@@ -497,7 +499,7 @@ impl Ui {
             model: None,
         };
         model::register(game);
-        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, tip_areas: Vec::new(), cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&crate::level::map_file(&game.root.join("data/maps").join(level), "object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
+        let mut ui = Ui { pointer: None, pressed_button: None, modal: None, tooltip: None, tip_areas: Vec::new(), cursor: load_cursor(game), wnds: vec![root], icons: load_icons(game, level), panes: HashMap::new(), backgrounds: Vec::new(), frames: Vec::new(), fonts: text::load_fonts(game), strings: load_strings(game, level), object_names: load_names(&crate::level::map_file(&game.root.join("data/maps").join(level), "object_names.xml"), "Object", "Name", "FullName"), model_names: load_names(&game.root.join("data/if/diz/model_names.xml"), "Item", "id", "value"), model_forms: load_forms(&game.root.join("data/if/diz/model_names.xml")), impulse_keys: impulse_keys(game), texture_sizes: Default::default(), root: 0, width, height, colors, running: HashMap::new(), base: HashMap::new(), hidden_by_animation: Default::default(), suspended: Default::default(), immediate_show: Default::default(), immediate_hide: Default::default(), sounds: Vec::new(), next_sound: 1 };
         ui.load_frames(game);
         ui
     }
@@ -698,6 +700,7 @@ impl Ui {
 
     /// Анимация окна кончается: оно встаёт на своё место (и после уже доехавшего скрытия).
     fn stop_anim(&mut self, id: usize) {
+        self.hidden_by_animation.remove(&id);
         if let Some(r) = self.running.remove(&id) {
             if let Some(k) = r.move_sound {
                 self.stop_sound(k);
@@ -801,9 +804,14 @@ impl Ui {
     /// Уезжавшее окно возвращается: анимация показа от того места, где оно сейчас, — у него и у уезжавших потомков.
     fn unhide_tree(&mut self, id: usize) {
         for c in self.wnds[id].children.clone() {
-            if self.running.get(&c).is_some_and(|r| r.hide) {
+            if !self.suspended.contains(&c) {
                 self.unhide_tree(c);
             }
+        }
+        let hiding = self.running.get(&id).is_some_and(|r| r.hide);
+        let hidden = self.hidden_by_animation.remove(&id);
+        if !hiding && !hidden {
+            return;
         }
         let can = self.wnds[id].show_anim.as_ref().is_some_and(|a| a.can_animate());
         if can {
@@ -849,6 +857,9 @@ impl Ui {
         let mut res = true;
         for c in self.wnds[id].children.clone() {
             res &= self.before_remove(c);
+        }
+        if self.hidden_by_animation.contains(&id) {
+            return res;
         }
         let animating = self.running.contains_key(&id);
         if self.suspended.contains(&id) {
@@ -961,6 +972,9 @@ impl Ui {
         let mut removed = Vec::new();
         for id in ended {
             if let Some(r) = self.running.remove(&id) {
+                if r.hide {
+                    self.hidden_by_animation.insert(id);
+                }
                 // `OnEndAnimation`: звук движения стихает, звучит остановка (без петли).
                 if let Some(k) = r.move_sound {
                     self.stop_sound(k);
