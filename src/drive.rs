@@ -10779,6 +10779,10 @@ impl Drive {
             let (bone, geom, size) = ragdoll::geom_offset(&gam, i);
             let solid = !(as_rope && !ragdoll::has_parent(&gam, bone));
             let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, coeff, solid, true);
+            // Тонкое звено натянутого провода за шаг может пройти через грунт.
+            if as_rope && solid {
+                self.physics.enable_ccd(body);
+            }
             members.push((body, true));
         }
         let extras: Vec<(usize, physics::RigidBodyHandle)> = ragdoll::roots(&gam)
@@ -10954,24 +10958,23 @@ impl Drive {
     /// (и у опор статики); на убранном объекте конец свободен. Уже оборванные провода, висевшие на этом объекте как на
     /// мире, переходят на его тело (`ReattachExternalJoint`).
     fn break_ropes(&mut self, game: &Game, level: &Level, renderer: &mut Renderer, placement: usize, keep_end: bool) {
-        let name = level.placements[placement].object.clone();
+        let p = &level.placements[placement];
+        let name = &p.object;
         if name.is_empty() {
             return;
         }
         let body = if keep_end { self.physics.breakable_body(placement) } else { None };
         for rope in self.rope_links.remove(&name.to_ascii_lowercase()).unwrap_or_default() {
             let Some(r) = self.ragdolls.iter().position(|x| x.id == rope) else { continue };
-            // Шарнир на мире: последний такой после первого, иначе первый (у оригинала флаг первого не проверяется).
-            let rg = &self.ragdolls[r];
-            let Some(&(joint, at, _, _)) = rg.externals.iter().skip(1).rev().find(|e| e.3).or(rg.externals.first()) else { continue };
-            let k = rg.externals.iter().position(|e| e.0 == joint).unwrap_or(0);
-            let lp = rg.externals[k].2.clone();
-            let Some(member) = rg.model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(&lp)).and_then(|b| rg.model.hier_geoms.iter().position(|(_, x)| *x as usize == b)).map(|i| rg.members[i].0) else { continue };
-            self.physics.remove_joint(joint);
-            let new = self.physics.ball_joint(body, member, at);
-            self.ragdolls[r].externals[k].0 = new;
+            // В сейве оба конца могут стать креплениями к миру. Переносим ближний к этому столбу конец.
+            let Some(end) = self.ragdolls[r].externals.iter_mut().filter(|e| e.3)
+                .min_by(|a, b| a.1.distance_squared(p.pos).total_cmp(&b.1.distance_squared(p.pos))) else { continue };
+            if let Some(new) = body.and_then(|body| self.physics.reattach_ball_joint(end.0, body)) {
+                end.0 = new;
+                end.3 = false;
+            }
         }
-        let wires: Vec<usize> = (0..level.wires.len()).filter(|w| !self.broken_wires.contains(w) && level.wires[*w].posts.iter().any(|p| p.0.eq_ignore_ascii_case(&name))).collect();
+        let wires: Vec<usize> = (0..level.wires.len()).filter(|w| !self.broken_wires.contains(w) && level.wires[*w].posts.iter().any(|p| p.0.eq_ignore_ascii_case(name))).collect();
         for w in wires {
             let wire = &level.wires[w];
             let Some(model) = wire.broken_model.clone() else { continue };
@@ -10982,7 +10985,7 @@ impl Drive {
             let Some(r) = self.spawn_ragdoll(game, renderer, "brokenRope", &model, None, Mat4::from_rotation_translation(p.rot, p.pos), 1.0, p.scale.z, true, None) else { continue };
             let id = self.ragdolls[r].id;
             for (j, (post, at)) in wire.posts.iter().enumerate() {
-                let this = post.eq_ignore_ascii_case(&name);
+                let this = post.eq_ignore_ascii_case(name);
                 if this && !keep_end {
                     continue;
                 }

@@ -2277,6 +2277,19 @@ impl Physics {
         self.impulse_joints.insert(parent, child, joint, true)
     }
 
+    /// Перенести существующее крепление провода на тело столба, сохранив точку шарнира в мире.
+    pub fn reattach_ball_joint(&mut self, joint: ImpulseJointHandle, parent: RigidBodyHandle) -> Option<ImpulseJointHandle> {
+        let old = self.impulse_joints.get(joint)?;
+        let anchor = self.bodies[old.body1].position() * old.data.local_anchor1();
+        let child = old.body2;
+        self.remove_joint(joint);
+        Some(self.ball_joint(Some(parent), child, Vec3::new(anchor.x, anchor.y, anchor.z)))
+    }
+
+    pub fn enable_ccd(&mut self, body: RigidBodyHandle) {
+        self.bodies[body].enable_ccd(true);
+    }
+
     /// Тело пешехода (`PhysicUnit`: `SimplePhysicObj` без физики) — коробка габарита модели на кинематическом теле:
     /// ни с чем не сталкивается (сквозь него проезжают, задевший его гибнет — это решает бой), а пули и волны его
     /// находят (запросы групп не проверяют).
