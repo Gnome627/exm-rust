@@ -552,7 +552,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
         var impact = 0.0;
         if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
-            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true);
+            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true, road);
         }
         if (road && g.puddles.x > 0.0) {
             color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);

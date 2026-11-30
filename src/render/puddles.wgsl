@@ -239,9 +239,9 @@ fn puddle_ripples(xz: vec2<f32>, t: f32, v: vec3<f32>, px: f32) -> vec3<f32> {
     return vec3<f32>(slope * RIPPLE_TILT, crest);
 }
 
-// Вне луж (№392) виден короткий след удара капли. У грунта один слой, у полотна и
-// объектов два со сдвигом, в луже остаются три слоя более крупных колец.
-fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool) -> f32 {
+// Вне луж (№392) виден короткий след удара капли. У грунта и полотна по одному слою,
+// у объектов два со сдвигом, в луже три слоя более крупных колец.
+fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool, road: bool) -> f32 {
     let facing_up = smoothstep(0.55, 0.94, up);
     if (g.puddles.y <= 0.0 || facing_up <= 0.0) {
         return 0.0;
@@ -253,26 +253,36 @@ fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool) -> f32 {
     }
     let v = view / max(dist, 1e-4);
     let p = xz / RIPPLE_CELL;
-    let chance = 0.80 * g.puddles.y;
-    var ring = rain_impact_ring(p, v, px, chance);
-    if (solid) {
-        ring += rain_impact_ring(p + vec2<f32>(0.39, 0.67), v, px, chance);
+    let chance = select(0.80, 0.64, road) * g.puddles.y;
+    var ring = rain_impact_ring(p, v, px, chance, road);
+    if (solid && !road) {
+        ring += rain_impact_ring(p + vec2<f32>(0.39, 0.67), v, px, chance, false);
     }
     let strength = select(0.22, 0.40, solid);
     return strength * facing_up * sqrt(g.puddles.y) * ring;
 }
 
-fn rain_impact_ring(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32) -> f32 {
+fn rain_impact_ring(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32, road: bool) -> f32 {
     let cell = floor(p);
-    let phase = g.puddles.z * RIPPLE_RATE + puddle_hash(cell);
-    let age = fract(phase);
+    let period = select(1.0, 1.4, road);
+    let phase = g.puddles.z * RIPPLE_RATE / period + puddle_hash(cell);
     let event = cell + floor(phase) * vec2<f32>(3.7, 17.1);
     if (puddle_hash(event + 41.3) >= chance) {
         return 0.0;
     }
+    var age = fract(phase) * period;
+    if (road) {
+        // Пауза и точка попадания меняются для каждой капли. В период целиком
+        // помещается кольцо даже с максимальной задержкой.
+        age -= (period - 1.0) * puddle_hash(event + vec2<f32>(61.9, 5.7));
+        if (age < 0.0 || age >= 1.0) {
+            return 0.0;
+        }
+    }
     // Размер выбирается при ударе и сохраняется, пока кольцо расходится.
     let size = mix(0.52, 1.20, puddle_hash(event + vec2<f32>(13.7, 53.1)));
-    let center = 0.5 + 0.28 * (vec2<f32>(puddle_hash(cell + 11.2), puddle_hash(cell + 29.7)) - 0.5);
+    let origin = select(cell, event, road);
+    let center = 0.5 + 0.28 * (vec2<f32>(puddle_hash(origin + 11.2), puddle_hash(origin + 29.7)) - 0.5);
     let delta = fract(p) - center;
     let radius = length(delta);
     let dir = delta / max(radius, 1e-4);
