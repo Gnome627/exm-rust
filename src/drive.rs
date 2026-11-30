@@ -2219,7 +2219,7 @@ struct Composite {
 struct CompositeMember {
     body: physics::RigidBodyHandle,
     bone: usize,
-    geom: Mat4,
+    bone_from_body: Mat4,
     mass: f32,
     off: bool,
     lost: bool,
@@ -11166,7 +11166,6 @@ impl Drive {
             return None;
         };
         let (_, rot, pos) = world.to_scale_rotation_translation();
-        let world = Mat4::from_rotation_translation(rot, pos);
         let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
         let mut members = Vec::new();
         for (g, bone) in &gam.hier_geoms {
@@ -11178,12 +11177,14 @@ impl Drive {
             let geom = Mat4::from_rotation_translation(r, Vec3::from(g.translation));
             let size = Vec3::from(g.sizes);
             let share = size.x * size.y * size.z / total * mass;
+            let bone_world = world * bone_pose;
+            let (scale, rotation, position) = (bone_world * geom).to_scale_rotation_translation();
+            let body_world = Mat4::from_rotation_translation(rotation, position);
             if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
-                let at = (world * bone_pose * geom).w_axis;
-                println!("  обломок кости {bone} ({}): {:.1} {:.1} {:.1}", gam.bones.get(bone).map_or("", |b| b.name.as_str()), at.x, at.y, at.z);
+                println!("  обломок кости {bone} ({}): {:.1} {:.1} {:.1}, масштаб {:.2?}", gam.bones.get(bone).map_or("", |b| b.name.as_str()), position.x, position.y, position.z, scale);
             }
-            let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, share);
-            members.push(CompositeMember { body, bone, geom, mass: share, off: false, lost: false });
+            let body = self.physics.spawn_member(body_world, size * scale.abs() * 0.5, share);
+            members.push(CompositeMember { body, bone, bone_from_body: body_world.inverse() * bone_world, mass: share, off: false, lost: false });
         }
         let id = match id {
             Some(id) => id,
@@ -11253,7 +11254,7 @@ impl Drive {
                     self.physics.set_body_enabled(m.body, false);
                 }
                 if let Some(w) = world.get_mut(m.bone) {
-                    *w = Some(at * m.geom.inverse());
+                    *w = Some(at * m.bone_from_body);
                 }
 
                 if !m.lost {
@@ -11320,7 +11321,10 @@ impl Drive {
         if let Some(t) = left {
             rt.set("DeadTimer", format!("{t:.3}")).set("TestVisibility", c.test_visibility as i32);
         }
-        let (_, rot, pos) = c.origin.to_scale_rotation_translation();
+        let (scale, rot, pos) = c.origin.to_scale_rotation_translation();
+        if !scale.abs_diff_eq(Vec3::ONE, 1e-5) {
+            rt.set("InitialNodeScale", v(scale));
+        }
         rt.set("Enabled", 1)
             .set("ModelName", &c.model_name)
             .set("Mass", format!("{:.3}", c.mass))
@@ -11343,7 +11347,7 @@ impl Drive {
         let vec = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
         let quat = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 4).map(|v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
         let Some(model) = rt.attr("ModelName").map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else { return false };
-        let origin = Mat4::from_rotation_translation(quat("InitialNodeRot").unwrap_or(Quat::IDENTITY), vec("InitialNodePos").unwrap_or_default());
+        let origin = Mat4::from_scale_rotation_translation(vec("InitialNodeScale").unwrap_or(Vec3::ONE), quat("InitialNodeRot").unwrap_or(Quat::IDENTITY), vec("InitialNodePos").unwrap_or_default());
         let Some(c) = self.spawn_composite(game, renderer, &model, None, origin, rt.attr_f32("Mass").unwrap_or(1.0), Some(id)) else { return false };
         let bodies: Vec<physics::RigidBodyHandle> = self.composites[c].members.iter().map(|m| m.body).collect();
         for (i, body) in bodies.into_iter().enumerate() {
@@ -11413,7 +11417,8 @@ impl Drive {
         }
         if b.destroyable {
             renderer.set_placement(ev.placement, hidden);
-            let c = model(if ev.removed { "DestroyedModel" } else { "BrokenModel" }).and_then(|m| self.spawn_composite(game, renderer, &m, None, place, b.mass, None));
+            let scaled_place = place * Mat4::from_scale(p.scale);
+            let c = model(if ev.removed { "DestroyedModel" } else { "BrokenModel" }).and_then(|m| self.spawn_composite(game, renderer, &m, None, scaled_place, b.mass, None));
             if let (Some(c), Some((at, force))) = (c, ev.cause) {
                 self.composite_impulse(c, at, force);
             }
@@ -11457,7 +11462,7 @@ impl Drive {
     /// скрипта нельзя: таких в данных нет.
     fn break_scripted(&mut self, game: &Game, renderer: &mut Renderer, id: i32, destroyed: bool) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
-        let Some((proto, pos, rot)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.pos, e.rot)) else { return };
+        let Some((proto, pos, rot, scale)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.pos, e.rot, e.scale)) else { return };
         let destroyable = game.prototype_f32(&proto, "Destroyable").unwrap_or(0.0) > 0.0;
         if !destroyed && !destroyable {
             return;
@@ -11476,7 +11481,7 @@ impl Drive {
         if !destroyable {
             return;
         }
-        let place = Mat4::from_rotation_translation(rot, pos);
+        let place = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos);
         let model = game.prototype_attr(&proto, if destroyed { "DestroyedModel" } else { "BrokenModel" }).map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
         if let Some(m) = model {
             self.spawn_composite(game, renderer, &m, None, place, game.prototype_f32(&proto, "Mass").unwrap_or(1.0), None);
