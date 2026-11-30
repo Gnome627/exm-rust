@@ -1596,7 +1596,7 @@ impl Renderer {
         std::fs::write(file, text)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, width: u32, height: u32, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, (width, height): (u32, u32), game: &Game, level: &Level, fog: (f32, f32), graphics: crate::graphics::Graphics) -> Result<Self> {
         let light = level.light;
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1776,8 +1776,7 @@ impl Renderer {
                 white.clone()
             }
         };
-        // Сглаживание по умолчанию; выбранное игроком рендер ставит в первом кадре (`set_samples`), когда окно отдаст опции.
-        let samples = crate::graphics::Graphics::default().samples();
+        let samples = graphics.samples();
         let ssr = ssr::SsrPass::new(&device, samples);
         let ao = ao::AoPass::new(&device, samples);
         let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&game.root.join("data/maps").join(&level.name)), &cascade_layout);
@@ -1831,6 +1830,7 @@ impl Renderer {
         let puddle_basins = puddle_basin_texture(&device, &queue, game, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
+        let rt_reflections = graphics.ray_traced() && ray.is_some();
         crate::loading::put(100, "LoadingDots");
         let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
@@ -1838,7 +1838,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tile_index) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tile_array) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(&device, wgpu::AddressMode::Repeat, crate::graphics::Graphics::default().filtering)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(&device, wgpu::AddressMode::Repeat, graphics.filtering)) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
@@ -1913,9 +1913,9 @@ impl Renderer {
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
-            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, false);
+            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
-        let filtering = crate::graphics::Graphics::default().filtering;
+        let filtering = graphics.filtering;
         let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
         let clamp_sampler = world_sampler(&device, wgpu::AddressMode::ClampToEdge, filtering);
         let flat = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![128, 128, 255, 255]));
@@ -2078,7 +2078,7 @@ impl Renderer {
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
         let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, &vehicle_sky_buffer, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
-        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
+        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, (samples, rt_reflections), game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -2217,7 +2217,7 @@ impl Renderer {
             ray,
             env_probe: None,
             rays_player: None,
-            rt_reflections: false,
+            rt_reflections,
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2239,7 +2239,7 @@ impl Renderer {
             post_frame: Default::default(),
             post_pass: post::PostPass::new(&device, format, width, height),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
-            graphics: Default::default(),
+            graphics,
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
             ao,
@@ -3993,9 +3993,8 @@ impl Renderer {
     }
 
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
-        let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)?;
+        let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size, game, level, fog, self.graphics)?;
         r.collect_effects = self.collect_effects;
-        r.graphics = self.graphics;
         Ok(r)
     }
 
@@ -4490,16 +4489,14 @@ impl Renderer {
         } else {
             1.0 - 0.65 * self.inclement
         };
-        if self.graphics.samples() != self.samples {
-            self.set_samples(self.graphics.samples());
+        let samples = self.graphics.samples();
+        let rays = self.graphics.ray_traced() && self.ray.is_some();
+        if samples != self.samples || rays != self.rt_reflections {
+            self.rt_reflections = rays;
+            self.set_samples(samples);
         }
         if self.graphics.filtering != self.filtering {
             self.set_filtering(self.graphics.filtering);
-        }
-        let rays = self.graphics.ray_traced() && self.ray.is_some();
-        if rays != self.rt_reflections {
-            self.rt_reflections = rays;
-            self.set_samples(self.samples);
         }
         // При трассировке и модели, и вода получают отражение из сцены лучей.
         let ssr_on = self.ssr_wanted();
