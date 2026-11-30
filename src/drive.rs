@@ -7929,19 +7929,7 @@ impl Drive {
         let (Some(w), Some(script)) = (self.weather.as_mut(), self.script.as_ref()) else { return };
         let mut sh = script.shared.borrow_mut();
         let sh = &mut *sh;
-        // Сеть: погода хоста (итог сюжета) у гостя — как у хоста.
-        if let Some(i) = sh.net_weather.take().filter(|&i| i != w.current) {
-            // Посреди плавной смены (смена погоды хоста, №279) — без сброса перехода.
-            if w.fade() < 1.0 {
-                w.switch(i);
-            } else {
-                w.set_active(i);
-                w.update_day_time(sh.world.time.list());
-                self.post_asks.extend(w.post_asks());
-            }
-            self.smooth_posted = None;
-            println!("погода хоста: {}", w.kind().name);
-        }
+        let host_weather = sh.net_weather.take();
         for ask in std::mem::take(&mut sh.weather) {
             if let Some(i) = ask {
                 w.set_active(i);
@@ -8004,7 +7992,19 @@ impl Drive {
             self.smooth_posted = None;
             println!("t={:.1} с: опции времени суток: динамическая {}, постоянная {} — {}", self.clock, mode.0, mode.1, ["восход", "день", "закат", "ночь"][w.day_time]);
         }
-        if dynamic && w.fade_day_time(sh.world.time.list()) {
+        let day_changed = dynamic && w.fade_day_time(sh.world.time.list());
+        // Часы и новая погода могут прийти одним сетевым сообщением. Переход уже хранит прежние время и погоду.
+        if let Some(i) = host_weather.filter(|&i| i != w.current) {
+            if w.fade_from().is_some() || w.smooth().is_some() {
+                w.switch(i);
+            } else {
+                w.set_active(i);
+                self.post_asks.extend(w.post_asks());
+            }
+            self.smooth_posted = None;
+            println!("погода хоста: {}", w.kind().name);
+        }
+        if day_changed {
             // Смена погоды в плавной смене: переход уже начат от того, что видно, — к новой погоде.
             if roll && w.smooth().is_none() && w.roll(&mut sh.rand) {
                 println!("t={:.1} с: смена погоды: {}", self.clock, w.kind().name);
@@ -8100,7 +8100,10 @@ impl Drive {
             // Плавная смена времени суток (сеть): прежние лайтмап и облака остаются для смешивания.
             let fading = w.fade() < 1.0;
             if let Some(path) = w.lightmap(&level.dir) {
-                if fading {
+                if let Some((kind, day)) = w.fade_from().filter(|_| fading) {
+                    if let Some(from) = w.lightmap_at(&level.dir, kind, day) {
+                        renderer.set_lightmap(&from);
+                    }
                     renderer.fade_lightmap(&path);
                 } else {
                     renderer.set_lightmap(&path);

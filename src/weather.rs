@@ -367,6 +367,7 @@ struct Fade {
     stars: f32,
     /// Погода в начале смены: если на ней сменилась погода (№279), дождь прежней стихает, новой — разгорается.
     kind: usize,
+    day_time: usize,
     t: f32,
 }
 
@@ -602,7 +603,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, sky_shadow: self.sky_shadow_transparency(), presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), kind: self.current, t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, sky_shadow: self.sky_shadow_transparency(), presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), kind: self.current, day_time: self.day_time, t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -616,6 +617,11 @@ impl Weather {
             return s.slots().2;
         }
         self.fade.as_ref().map_or(1.0, |f| f.share(self.current))
+    }
+
+    /// Исходная пара погоды и времени. У гостя цель перехода может смениться с приходом погоды хоста.
+    pub fn fade_from(&self) -> Option<(usize, usize)> {
+        self.fade.as_ref().map(|f| (f.kind, f.day_time))
     }
 
     /// Смена на весь цикл, если она идёт: соседние опоры и доля (рендер ставит по ним лайтмапы и облака).
