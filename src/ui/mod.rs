@@ -1736,3 +1736,37 @@ fn impulse_keys(game: &Game) -> HashMap<String, Vec<Vec<String>>> {
     }
     out
 }
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+
+    #[test]
+    fn reopening_restores_nested_child_that_already_finished_hiding() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut ui = Ui::new(&game, "r1m1", 1024.0, 768.0);
+        let root = ui.root;
+        let panel = ui.clone_under(root, "Wnd", root);
+        let frame = ui.clone_under(root, "Wnd", panel);
+        let money = ui.clone_under(root, "Wnd", frame);
+        let other = ui.clone_under(root, "Wnd", panel);
+        let animation = |kind, delay| Anim {
+            enabled: true, kind, start: (0.0, 0.0), end: (0.0, 0.0), speed: 3000.0,
+            accel: 0.0, delay, sound_move: None, sound_stop: None,
+        };
+        ui.wnds[money].show_anim = Some(animation(7, 0.0));
+        ui.wnds[money].hide_anim = Some(animation(6, 0.0));
+        ui.wnds[other].hide_anim = Some(animation(6, 1500.0));
+        let y = ui.wnds[money].bounds.y;
+        assert!(!ui.hide_animated(panel));
+        assert!(ui.animate(400.0).is_empty());
+        assert_ne!(ui.wnds[money].bounds.y, y);
+        assert!(!ui.is_animating(money));
+        assert!(ui.is_animating(other));
+
+        ui.show_animated(root, panel, true);
+        assert!(ui.animate(400.0).is_empty());
+        assert_eq!(ui.wnds[money].bounds.y, y);
+        assert!(ui.in_tree(money));
+    }
+}

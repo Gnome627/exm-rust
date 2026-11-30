@@ -3273,9 +3273,9 @@ mod tests {
         assert_eq!(b.players().count(), 3);
 
         // Анна шлёт позу (с чужим id в пакете — хост поправит), её видят хост и Борис, но не она сама.
-        a.send_pose(&pose("HOST", 7));
+        a.send_pose(&Pose { braking: true, ..pose("HOST", 7) });
         let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
-        let want = Pose { id: id("ANNA"), ..pose("ANNA", 7) };
+        let want = Pose { id: id("ANNA"), braking: true, ..pose("ANNA", 7) };
         assert!(ev[0].contains(&Event::Pose(want.clone())), "{:?}", ev[0]);
         assert!(ev[2].contains(&Event::Pose(want.clone())), "{:?}", ev[2]);
         assert!(!ev[1].iter().any(|e| matches!(e, Event::Pose(_))));
