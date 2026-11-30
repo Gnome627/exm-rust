@@ -4440,7 +4440,8 @@ mod tests {
         let halo = m.page_child(0, "checkHalo").unwrap();
         let aberration = m.page_child(0, "checkChromaticAberration").unwrap();
         assert_eq!(y(&m, "lblChromaticAberration"), y(&m, "lblHalo") + step);
-        m.on_check(halo, true);
+        assert!(m.settings.graphics.halo && m.settings.graphics.chromatic_aberration);
+        m.on_check(aberration, false);
         assert!(m.settings.graphics.halo && !m.settings.graphics.chromatic_aberration);
         m.on_check(aberration, true);
         m.on_check(halo, false);

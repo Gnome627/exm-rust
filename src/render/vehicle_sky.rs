@@ -6,6 +6,12 @@ pub(super) const COUNT: usize = 3;
 const SIDE: usize = 32;
 const CELLS: usize = SIDE * SIDE;
 
+#[derive(Clone, Copy)]
+pub(super) struct Grid {
+    origin: Vec2,
+    cell: Vec2,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct Projection {
@@ -26,13 +32,23 @@ impl Projection {
     }
 }
 
-pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3) -> Option<Projection> {
-    let size = Vec2::new(high.x - low.x, high.z - low.z);
+pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3, previous: Option<Grid>) -> Option<(Projection, Grid)> {
+    let lo = Vec2::new(low.x, low.z);
+    let hi = Vec2::new(high.x, high.z);
+    let size = hi - lo;
     if !size.is_finite() || size.min_element() <= 0.0 {
         return None;
     }
-    let cell = size / (SIDE - 2) as f32;
-    let origin = Vec2::new(low.x, low.z) - cell;
+    // Перекос подвески и поворот башни меняют габариты. Пока меш помещается,
+    // держим центры ячеек на прежних местах относительно шасси.
+    let grid = previous.filter(|g| {
+        lo.cmpge(g.origin + g.cell).all()
+            && hi.cmple(g.origin + g.cell * (SIDE - 1) as f32).all()
+    }).unwrap_or_else(|| {
+        let cell = size / (SIDE - 6) as f32;
+        Grid { origin: lo - 3.0 * cell, cell }
+    });
+    let Grid { origin, cell } = grid;
     let mut floor = [f32::INFINITY; CELLS];
     for triangle in triangles {
         let [a, b, c] = triangle.map(|v| (Vec2::new(v.x, v.z) - origin) / cell - Vec2::splat(0.5));
@@ -52,7 +68,8 @@ pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3) -> Option<
                 let d = Vec2::new(x as f32, y as f32) - a;
                 let u = d.perp_dot(ac) / area;
                 let v = ab.perp_dot(d) / area;
-                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                // Общая кромка двух треугольников не должна оставлять пустую ячейку из-за округления.
+                if u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5 {
                     let height = triangle[0].y + u * (triangle[1].y - triangle[0].y) + v * (triangle[2].y - triangle[0].y);
                     let index = y * SIDE + x;
                     floor[index] = floor[index].min(height);
@@ -86,7 +103,8 @@ pub(super) fn project(triangles: &[[Vec3; 3]], low: Vec3, high: Vec3) -> Option<
         let mm = ((distance[index] * angular_correction - 0.5 * diagonal).max(0.0) * 1000.0).min(65535.0) as u32;
         (mm << 16) | ((floor[index] - low.y).max(0.0) * 1000.0).min(65535.0) as u32
     }));
-    Some(Projection { bounds: [origin.x, origin.y, cell.x, cell.y], origin: [0.0; 4], axis_height: [1.0, 0.0, low.y, 0.0], samples })
+    let projection = Projection { bounds: [origin.x, origin.y, cell.x, cell.y], origin: [0.0; 4], axis_height: [1.0, 0.0, low.y, 0.0], samples };
+    Some((projection, grid))
 }
 
 #[cfg(test)]
@@ -97,7 +115,8 @@ mod tests {
     fn projection_keeps_holes_and_uses_lowest_mesh() {
         let lower = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 4.0)];
         let upper = lower.map(|v| v + Vec3::Y);
-        let result = project(&[upper, lower], Vec3::ZERO, Vec3::new(4.0, 1.0, 4.0)).unwrap();
+        let high = Vec3::new(4.0, 1.0, 4.0);
+        let (result, grid) = project(&[upper, lower], Vec3::ZERO, high, None).unwrap();
         let sample = |x, y| {
             let index: usize = y * SIDE + x;
             result.samples[index / 4][index % 4]
@@ -106,5 +125,8 @@ mod tests {
         assert_eq!(sample(0, 6), 0);
         assert_eq!(sample(6, 6) & 65535, 0);
         assert!(sample(6, 6) >> 16 > 400);
+        let (next, _) = project(&[upper, lower], Vec3::ZERO, high + Vec3::X * 0.1, Some(grid)).unwrap();
+        assert_eq!(next.bounds, result.bounds);
+        assert_eq!(next.samples, result.samples);
     }
 }

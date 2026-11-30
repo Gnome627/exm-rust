@@ -734,7 +734,8 @@ pub struct Renderer {
     size: (u32, u32),
     background: wgpu::Color,
     globals: Globals,
-    vehicle_sky_casters: Vec<(Mat4, Vec<usize>)>,
+    vehicle_sky_casters: Vec<((u32, u32), Mat4, Vec<usize>)>,
+    vehicle_sky_grids: [Option<((u32, u32), vehicle_sky::Grid)>; vehicle_sky::COUNT],
     globals_buffer: wgpu::Buffer,
     vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
@@ -2119,6 +2120,7 @@ impl Renderer {
             background: wgpu::Color { r: light.fog.x as f64, g: light.fog.y as f64, b: light.fog.z as f64, a: 1.0 },
             globals,
             vehicle_sky_casters: Vec::new(),
+            vehicle_sky_grids: [None; vehicle_sky::COUNT],
             globals_buffer,
             vehicle_sky_buffer,
             globals_bind,
@@ -3354,8 +3356,8 @@ impl Renderer {
         self.vehicle_sky_casters.clear();
     }
 
-    pub fn add_vehicle_sky(&mut self, chassis: Mat4, handles: impl Iterator<Item = usize>) {
-        self.vehicle_sky_casters.push((chassis, handles.collect()));
+    pub fn add_vehicle_sky(&mut self, body: (u32, u32), chassis: Mat4, handles: impl Iterator<Item = usize>) {
+        self.vehicle_sky_casters.push((body, chassis, handles.collect()));
     }
 
     fn project_vehicle_sky(&mut self, camera: Vec3) {
@@ -3365,12 +3367,23 @@ impl Renderer {
         let casters = &mut self.vehicle_sky_casters;
         let count = casters.len().min(vehicle_sky::COUNT);
         if casters.len() > count {
-            casters.select_nth_unstable_by(count, |a, b| a.0.w_axis.truncate().distance_squared(camera).total_cmp(&b.0.w_axis.truncate().distance_squared(camera)));
+            let player = self.env_probe.map(|(_, body)| body);
+            let score = |body, chassis: Mat4| {
+                let distance = chassis.w_axis.truncate().distance_squared(camera);
+                // Камера вокруг игрока не должна вытеснять его тень соседней машиной.
+                (!player.is_some_and(|id| id == body && distance < ao::FAR * ao::FAR), distance)
+            };
+            casters.select_nth_unstable_by(count, |a, b| {
+                let (other_a, distance_a) = score(a.0.0, a.1);
+                let (other_b, distance_b) = score(b.0.0, b.1);
+                other_a.cmp(&other_b).then_with(|| distance_a.total_cmp(&distance_b))
+            });
         }
         let mut projections: [vehicle_sky::Projection; vehicle_sky::COUNT] = bytemuck::Zeroable::zeroed();
+        let mut grids = [None; vehicle_sky::COUNT];
         let mut triangles = Vec::new();
         let mut points = Vec::new();
-        for (slot, (chassis, handles)) in casters[..count].iter().enumerate() {
+        for (slot, (body, chassis, handles)) in casters[..count].iter().enumerate() {
             let center = chassis.w_axis.truncate();
             if center.distance_squared(camera) > ao::FAR * ao::FAR {
                 continue;
@@ -3410,10 +3423,14 @@ impl Renderer {
                     }
                 }
             }
-            if let Some(projection) = vehicle_sky::project(&triangles, low, high) {
+            let previous = self.vehicle_sky_grids.iter().flatten()
+                .find_map(|(id, grid)| (id == body).then_some(*grid));
+            if let Some((projection, grid)) = vehicle_sky::project(&triangles, low, high, previous) {
                 projections[slot] = projection.placed(center, right);
+                grids[slot] = Some((*body, grid));
             }
         }
+        self.vehicle_sky_grids = grids;
         self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&projections));
     }
 

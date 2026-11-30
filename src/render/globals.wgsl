@@ -184,8 +184,10 @@ fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> vec2<f32>
     if (distance <= 0.0) {
         return vec2<f32>(0.0);
     }
-    let above_ground = smoothstep(-0.06, 0.0, clearance);
-    let shadow = smoothstep(0.0, 0.35, distance - max(clearance, 0.0)) * above_ground;
+    // Шина слегка пересекается с дорогой при ходе подвески.
+    let above_ground = smoothstep(-0.20, 0.0, clearance);
+    // Широкий переход внутрь пятна сохраняет мягкость без выхода за контур.
+    let shadow = smoothstep(0.0, 0.75, distance - max(clearance, 0.0)) * above_ground;
     return vec2<f32>(shadow, 1.0);
 }
 
@@ -225,8 +227,8 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>) -> vec3<
         return lit;
     }
     let raw_visibility = vehicle_sky_visibility(world);
-    // При типичных для дождя 35/128 видимость возводится примерно в квадрат.
-    let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 8.0);
+    // При типичных для дождя 35/128 степень близка к единице.
+    let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 4.0);
     // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
     // тёмный цвет грозовых облаков сам по себе не означает, что рассеянного света нет.
     let sky_tint = g.sky.rgb / max(max(g.sky.r, g.sky.g), max(g.sky.b, 1.0e-3));
