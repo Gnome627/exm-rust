@@ -8255,6 +8255,10 @@ impl Drive {
                 // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
                 if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    let state = shared.borrow().world.walkers.get(&id).filter(|w| w.dead.is_none()).map(|w| w.state);
+                    if let Some(state) = state.filter(|&s| s != crate::walkers::WalkState::Stand) {
+                        renderer.set_dynamic_action(game, handle, state.action(), true);
+                    }
                     if game.prototype_attr(&proto, "Class") == Some("Submarine") {
                         renderer.set_dynamic_next(handle, 0, None);
                         renderer.set_dynamic_next(handle, 1, None);

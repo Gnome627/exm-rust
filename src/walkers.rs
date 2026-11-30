@@ -29,6 +29,15 @@ pub enum WalkState {
     Walk,
 }
 
+impl WalkState {
+    pub fn action(self) -> usize {
+        match self {
+            Self::Stand => crate::anim::STAND1,
+            Self::Turn | Self::Walk => crate::anim::MOVE1,
+        }
+    }
+}
+
 /// Пешеход: пути по именам, нынешний путь и точка, состояние.
 #[derive(Clone, Debug)]
 pub struct Walker {
@@ -94,10 +103,8 @@ impl Walker {
         self.state = s;
         if s == WalkState::Stand {
             self.stand_ttl = rand01() * self.props.max_stand;
-            out.action = Some(crate::anim::STAND1);
-        } else {
-            out.action = Some(crate::anim::MOVE1);
         }
+        out.action = Some(s.action());
     }
 
     /// `OnCollideWithStandingVehicle`: упёрся в стоящую машину — стоит.
