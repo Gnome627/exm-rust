@@ -40,6 +40,33 @@ pub(super) struct Raster {
     cells: Vec<Vec2>,
 }
 
+pub(super) type Grids = [Option<((u32, u32), Grid)>; COUNT];
+pub(super) type Placements = [Option<((u32, u32), Vec3, Vec2)>; COUNT];
+
+pub(super) struct Frame {
+    pub rasters: [Raster; COUNT],
+    pub grids: Grids,
+    pub projections: [Projection; COUNT],
+    pub ms: f64,
+}
+
+impl Frame {
+    pub(super) fn project(mut rasters: [Raster; COUNT], placements: Placements, previous: Grids) -> Self {
+        let started = std::time::Instant::now();
+        let mut projections: [Projection; COUNT] = bytemuck::Zeroable::zeroed();
+        let mut grids = [None; COUNT];
+        for (slot, place) in placements.into_iter().enumerate() {
+            let Some((body, center, right)) = place else { continue };
+            let grid = previous.iter().flatten().find_map(|(id, grid)| (*id == body).then_some(*grid));
+            if let Some((projection, grid)) = rasters[slot].project(grid) {
+                projections[slot] = projection.placed(center, right);
+                grids[slot] = Some((body, grid));
+            }
+        }
+        Self { rasters, grids, projections, ms: started.elapsed().as_secs_f64() * 1000.0 }
+    }
+}
+
 impl Raster {
     pub(super) fn clear(&mut self) {
         self.points.clear();

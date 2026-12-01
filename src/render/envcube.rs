@@ -111,7 +111,7 @@ impl EnvCube {
             })
             .collect();
         let make = |label, source: &str, groups: &[&wgpu::BindGroupLayout], buffers: &[wgpu::VertexBufferLayout], blend, coverage| {
-            pipeline(device, format, 1, PipelineSpec { label, source, layouts: groups, buffers, cull: false, blend, bias: false, underlay: false, coverage })
+            pipeline(device, format, 1, PipelineSpec { label, source, layouts: groups, buffers, cull: false, blend, bias: false, underlay: false, coverage, opaque_model: false })
         };
         let model_source = format!("{}\n{}", crate::render::wgsl::GRASSPRESS, crate::render::wgsl::MODEL);
         let stars_source = crate::render::wgsl::SKY
