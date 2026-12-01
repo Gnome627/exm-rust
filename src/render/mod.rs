@@ -4642,7 +4642,8 @@ impl Renderer {
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
-        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra);
+        let air = self.graphics.fog == crate::graphics::Fog::Froxel;
+        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR

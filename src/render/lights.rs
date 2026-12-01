@@ -27,9 +27,12 @@ pub const MAX_LIGHTS: usize = 128;
 // Сетка XZ вокруг камеры, по 20 м на клетку. Четыре слова маски соответствуют 128 источникам.
 const GRID_SIDE: usize = 32;
 const GRID_CELL: f32 = 20.0;
+const AIR_GRID_SIDE: usize = 8;
+const AIR_GRID_FACES: usize = 6;
 type LightMask = [u32; MAX_LIGHTS / 32];
 const LIGHT_ARRAY_SIZE: usize = MAX_LIGHTS * std::mem::size_of::<GpuLight>();
-pub(super) const LIGHT_FRAME_SIZE: usize = LIGHT_ARRAY_SIZE + GRID_SIDE * GRID_SIDE * std::mem::size_of::<LightMask>();
+const AIR_GRID_OFFSET: usize = LIGHT_ARRAY_SIZE + GRID_SIDE * GRID_SIDE * std::mem::size_of::<LightMask>();
+pub(super) const LIGHT_FRAME_SIZE: usize = AIR_GRID_OFFSET + AIR_GRID_FACES * AIR_GRID_SIDE * AIR_GRID_SIDE * std::mem::size_of::<LightMask>();
 /// Сторона карты теней источника.
 const SHADOW_SIZE: u32 = 512;
 /// Фонарей с тенями (по шесть слоёв) и фар с тенями (по слою).
@@ -175,6 +178,58 @@ fn light_grid(lights: &[GpuLight], eye: Vec3) -> Vec<LightMask> {
         for z in cell(lo.z).max(0)..=cell(hi.z).min(GRID_SIDE as i32 - 1) {
             for x in cell(lo.x).max(0)..=cell(hi.x).min(GRID_SIDE as i32 - 1) {
                 grid[z as usize * GRID_SIDE + x as usize][i / 32] |= 1 << (i % 32);
+            }
+        }
+    }
+    grid
+}
+
+/// Угловые клетки куба вокруг камеры. Для лучей тумана важны источники вдоль всего луча,
+/// поэтому ограничиваем их направлением, а глубину по-прежнему проверяет шейдер.
+fn air_light_grid(lights: &[GpuLight], eye: Vec3) -> Vec<LightMask> {
+    let mut grid = vec![[0; MAX_LIGHTS / 32]; AIR_GRID_FACES * AIR_GRID_SIDE * AIR_GRID_SIDE];
+    for (i, light) in lights.iter().enumerate() {
+        let pos = Vec4::from_array(light.pos).truncate() - eye;
+        let radius = light.pos[3];
+        // Шар фонаря или объёмлющая пирамида прожектора. Дальняя грань стоит на расстоянии
+        // радиуса вдоль оси, поэтому даже углы пятна с учётом крена попадают в пирамиду.
+        let beam = (light.color[3] > 0.5).then(|| {
+            let vp = Mat4::from_cols_array_2d(&light.vp).transpose();
+            let axis = vp.w_axis.truncate();
+            let right = vp.x_axis.truncate() * (radius / vp.x_axis.truncate().length_squared());
+            let up = vp.y_axis.truncate() * (radius / vp.y_axis.truncate().length_squared());
+            let far = pos + axis * radius;
+            [pos, far + right + up, far + right - up, far - right + up, far - right - up]
+        });
+        let support = |normal: Vec3| {
+            let farthest = match &beam {
+                Some(points) => points.iter().map(|p| p.dot(normal)).fold(f32::NEG_INFINITY, f32::max),
+                None => pos.dot(normal) + radius * normal.length(),
+            };
+            // Вычисление направления на GPU и координаты пирамиды округляются независимо.
+            farthest >= -0.02
+        };
+        for axis in 0..3 {
+            let depth = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+            let u = [Vec3::Y, Vec3::Z, Vec3::X][axis];
+            let v = [Vec3::Z, Vec3::X, Vec3::Y][axis];
+            for (sign, forward) in [depth, -depth].into_iter().enumerate() {
+                if !support(forward) {
+                    continue;
+                }
+                let strip_range = |side: Vec3| {
+                    let edge = |j| 2.0 * j as f32 / AIR_GRID_SIDE as f32 - 1.0;
+                    let start = (0..AIR_GRID_SIDE).find(|&j| support(forward * edge(j + 1) - side))?;
+                    let end = (start..AIR_GRID_SIDE).rev().find(|&j| support(side - forward * edge(j)))?;
+                    Some(start..=end)
+                };
+                let (Some(xs), Some(ys)) = (strip_range(u), strip_range(v)) else { continue };
+                let face = (axis * 2 + sign) * AIR_GRID_SIDE * AIR_GRID_SIDE;
+                for y in ys {
+                    for x in xs.clone() {
+                        grid[face + y * AIR_GRID_SIDE + x][i / 32] |= 1 << (i % 32);
+                    }
+                }
             }
         }
     }
@@ -555,7 +610,7 @@ impl LightPass {
     /// Источники кадра — шейдерам: ближайшие к камере в её пирамиде и не дальше конца затухания. С тенями
     /// (`shadows`) — места в картах теней: фонарь держит своё, пока остаётся среди ближайших. `strength` — сила
     /// прожектора (`1,3 − CI_SPECULAR/255`). Возвращает число источников и карты теней, которые надо нарисовать.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool) -> (u32, Vec<View>) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool, air: bool) -> (u32, Vec<View>) {
         let mut near: Vec<(f32, Source)> = sources
             .iter()
             .filter_map(|s| {
@@ -676,6 +731,10 @@ impl LightPass {
             if ultra {
                 let grid = light_grid(&gpu, eye);
                 queue.write_buffer(&self.lights, LIGHT_ARRAY_SIZE as u64, bytemuck::cast_slice(&grid));
+            }
+            if air {
+                let grid = air_light_grid(&gpu, eye);
+                queue.write_buffer(&self.lights, AIR_GRID_OFFSET as u64, bytemuck::cast_slice(&grid));
             }
         }
         if views.is_empty() {
@@ -946,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn headlight_grid_covers_rolled_beam_without_adding_cells_behind_it() {
+    fn light_grids_cover_rolled_beam_without_adding_cells_behind_it() {
         let eye = Vec3::new(4000.0, 300.0, 6000.0);
         let pos = eye + Vec3::new(15.0, -1.0, 10.0);
         let dir = Vec3::new(1.0, -0.1, 1.0).normalize();
@@ -961,10 +1020,23 @@ mod tests {
             vp: vp.to_cols_array_2d(),
         };
         let grid = light_grid(&[light; MAX_LIGHTS], eye);
+        let air_grid = air_light_grid(&[light; MAX_LIGHTS], eye);
         let mask_at = |p: Vec3| {
             let x = ((p.x - eye.x + FADE_END) / GRID_CELL) as usize;
             let z = ((p.z - eye.z + FADE_END) / GRID_CELL) as usize;
             grid[z * GRID_SIDE + x]
+        };
+        let air_mask_at = |p: Vec3| {
+            let ray = p - eye;
+            let a = ray.abs();
+            let axis = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
+            let depth = ray[axis];
+            let cell = |i| {
+                let uv = ray[i] / depth.abs() * 0.5 + 0.5;
+                ((uv * AIR_GRID_SIDE as f32) as usize).min(AIR_GRID_SIDE - 1)
+            };
+            let face = axis * 2 + usize::from(depth < 0.0);
+            air_grid[(face * AIR_GRID_SIDE + cell((axis + 2) % 3)) * AIR_GRID_SIDE + cell((axis + 1) % 3)]
         };
         let inv = vp.inverse();
         for x in [-0.9, 0.0, 0.9] {
@@ -973,11 +1045,13 @@ mod tests {
                     let p = inv.project_point3(Vec3::new(x, y, z));
                     if pos.distance(p) < HEADLIGHT_REACH {
                         assert_eq!(mask_at(p), [u32::MAX; 4]);
+                        assert_eq!(air_mask_at(p), [u32::MAX; 4]);
                     }
                 }
             }
         }
         assert_eq!(mask_at(pos - dir * 40.0), [0; 4]);
+        assert_eq!(air_mask_at(eye - dir), [0; 4]);
     }
 
     /// Описания `commonservers.xml`: фонарь столба `LS_LIGHT_TEST2` (`LightObject2`) и прожектор фар `PS_PROJECTOR`.
