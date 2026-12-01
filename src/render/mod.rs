@@ -467,6 +467,7 @@ pub struct ViewItem {
     pub model: String,
     pub skin: usize,
     pub cfg: usize,
+    pub belong: Option<i32>,
     pub matrix: Mat4,
     pub bones: Option<std::sync::Arc<Vec<Mat4>>>,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
@@ -493,13 +494,20 @@ struct Preview {
     globals: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
     /// Модели окна: ключ, буфер экземпляра, свои меши анимированной модели.
-    items: Vec<(ModelKey, wgpu::Buffer, Option<Vec<MeshGpu>>)>,
+    items: Vec<PreviewItem>,
     /// Свои буферы вершин анимированных и мятых моделей окна (по номеру элемента и ключу; с какими вмятинами) —
     /// живут, пока окно рисуется.
     own: HashMap<(usize, ModelKey), (Vec<MeshGpu>, Option<std::sync::Arc<crate::deform::Dents>>)>,
     /// Декали окна: буфер вершин (с ёмкостью) и куски — текстура прохода частиц, первая вершина, число.
     decal_vertices: Option<(wgpu::Buffer, u64)>,
     decal_draws: Vec<(usize, u32, u32)>,
+}
+
+struct PreviewItem {
+    key: ModelKey,
+    instances: wgpu::Buffer,
+    own: Option<Vec<MeshGpu>>,
+    logo: Option<usize>,
 }
 
 struct ModelGpu {
@@ -836,6 +844,7 @@ pub struct Renderer {
     /// Логотипы: модель, группировка → номер логотипа, логотип подвижной по её номеру.
     logos: Option<std::sync::Arc<gam::Model>>,
     belong_logos: HashMap<i32, usize>,
+    logo_materials: HashMap<usize, MaterialGpu>,
     dynamic_logo: HashMap<usize, usize>,
     /// Вмятины подвижных (`deform.rs`, опция «Деформация машин»): у мятой — свои буферы вершин всех мешей.
     dynamic_dents: HashMap<usize, crate::deform::Dents>,
@@ -2186,6 +2195,7 @@ impl Renderer {
             dynamic_parts: HashMap::new(),
             logos,
             belong_logos,
+            logo_materials: HashMap::new(),
             dynamic_logo: HashMap::new(),
             dynamic_dents: HashMap::new(),
             dynamic_free: HashMap::new(),
@@ -2687,7 +2697,11 @@ impl Renderer {
                     keep_own.insert((n, key.clone()), (mine.clone(), it.dents.clone()));
                     mine
                 });
-                items.push((key, buffer, meshes));
+                let logo = it.belong
+                    .filter(|_| self.dynamic_cache[&key].0.iter().any(|m| self.dynamic_cache[&key].3.meshes[m.source].logo))
+                    .map(|belong| self.belong_logos.get(&belong).copied().unwrap_or(0))
+                    .filter(|&logo| self.logo_material(game, logo).is_some());
+                items.push(PreviewItem { key, instances: buffer, own: meshes, logo });
                 // Декали части — за её матрицей в окне (`DecalsList::Render` узла-ребёнка части).
                 for (texture, tris) in it.decals.iter().flat_map(|d| d.iter()) {
                     if tris.is_empty() {
@@ -2801,12 +2815,17 @@ impl Renderer {
             pass.set_bind_group(0, bind, &[]);
             for two_sided in [false, true] {
                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                for (key, instances, own) in &p.items {
-                    let Some((shared, materials, _, _)) = self.dynamic_cache.get(key) else { continue };
-                    let meshes = own.as_ref().unwrap_or(shared);
-                    pass.set_vertex_buffer(1, instances.slice(..));
+                for item in &p.items {
+                    let Some((shared, materials, _, model)) = self.dynamic_cache.get(&item.key) else { continue };
+                    let meshes = item.own.as_ref().unwrap_or(shared);
+                    let logo = item.logo.and_then(|index| self.logo_materials.get(&index));
+                    pass.set_vertex_buffer(1, item.instances.slice(..));
                     for mesh in meshes {
-                        let material = &materials[mesh.material];
+                        let material = if model.meshes[mesh.source].logo {
+                            logo.unwrap_or(&materials[mesh.material])
+                        } else {
+                            &materials[mesh.material]
+                        };
                         if material.two_sided != two_sided {
                             continue;
                         }
@@ -3522,24 +3541,33 @@ impl Renderer {
     fn apply_logo(&mut self, game: &Game, handle: usize) {
         let Some(&logo) = self.dynamic_logo.get(&handle) else { return };
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
-        let Some(model) = self.dynamic_cache.get(key).map(|c| c.3.clone()) else { return };
-        let Some(logos) = self.logos.clone().filter(|_| model.meshes.iter().any(|m| m.logo)) else { return };
-        let Some(mat) = logos.skins.first().and_then(|s| s.get(logo).or(s.first())) else { return };
-        let mut factory = MaterialFactory {
-            grass: &self.grass_press,
-            device: &self.device,
-            queue: &self.queue,
-            game,
-            layout: &self.material_layout,
-            repeat: &self.repeat_sampler,
-            clamp: &self.clamp_sampler,
-            textures: &mut self.textures,
-            logos: None,
-        };
-        let material = factory.material(&logos, mat, Shading::Lit, &mut self.stats);
+        if !self.dynamic_cache.get(key).is_some_and(|c| c.3.meshes.iter().any(|m| m.logo)) {
+            return;
+        }
+        let Some(material) = self.logo_material(game, logo).cloned() else { return };
         if let Some(last) = self.dynamic[handle].materials.last_mut() {
             *last = material;
         }
+    }
+
+    fn logo_material(&mut self, game: &Game, logo: usize) -> Option<&MaterialGpu> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.logo_materials.entry(logo) {
+            let logos = self.logos.as_deref()?;
+            let mat = logos.skins.first().and_then(|s| s.get(logo).or(s.first()))?;
+            let mut factory = MaterialFactory {
+                grass: &self.grass_press,
+                device: &self.device,
+                queue: &self.queue,
+                game,
+                layout: &self.material_layout,
+                repeat: &self.repeat_sampler,
+                clamp: &self.clamp_sampler,
+                textures: &mut self.textures,
+                logos: None,
+            };
+            entry.insert(factory.material(logos, mat, Shading::Lit, &mut self.stats));
+        }
+        self.logo_materials.get(&logo)
     }
 
     /// Конфигурация мешей подвижной (`PROP_DM_CFG`: разбитые варианты групп): меши и материалы той же модели и скина
@@ -4085,7 +4113,7 @@ impl Renderer {
         let models = self.models.iter_mut().chain(self.dynamic.iter_mut()).chain(self.grass.iter_mut()).flat_map(|m| m.materials.iter_mut());
         let cached = self.dynamic_cache.values_mut().flat_map(|c| c.1.iter_mut());
         let parts = self.dynamic_parts.values_mut().flat_map(|p| p.skins.values_mut()).flat_map(|s| s.0.iter_mut());
-        for m in models.chain(cached).chain(parts) {
+        for m in models.chain(cached).chain(parts).chain(self.logo_materials.values_mut()) {
             m.bind_group.rebuild(device, layout, repeat, clamp);
         }
         for b in self.roads.iter_mut().chain(self.cliffs.iter_mut()) {

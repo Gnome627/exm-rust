@@ -134,6 +134,7 @@ struct Node {
     model: String,
     skin: usize,
     cfg: usize,
+    belong: Option<i32>,
     at: Mat4,
     dents: Option<Arc<crate::deform::Dents>>,
     decals: Option<Arc<crate::decals::Local>>,
@@ -141,7 +142,7 @@ struct Node {
 
 impl Node {
     fn plain(model: String, skin: usize, cfg: usize, at: Mat4) -> Node {
-        Node { model, skin, cfg, at, dents: None, decals: None }
+        Node { model, skin, cfg, belong: None, at, dents: None, decals: None }
     }
 }
 
@@ -385,7 +386,7 @@ impl ModelWnd {
     /// `ComplexModelWnd::SetupForVehicle`: части и колёса машины относительно середины их габаритов; орудия —
     /// без своего поворота (`AddOneNode(..., false, ...)`), колёса — в повороте крепления. `look` — вид самой машины
     /// (оригинал берёт её узлы): разбитые варианты групп, вмятины, сдвиг на мятой точке крепления; без него — прототип.
-    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)], skin: i32, look: Option<&crate::drive::VehicleLook>) -> bool {
+    pub fn set_vehicle(&mut self, game: &Game, prototype: &str, refit: &[(String, String)], skin: i32, belong: i32, look: Option<&crate::drive::VehicleLook>) -> bool {
         let Ok(spec) = crate::vehicle::build_with(game, prototype, refit) else {
             self.nodes.clear();
             return false;
@@ -429,11 +430,11 @@ impl ModelWnd {
             }
             // Декали — у обычных частей: орудие окно берёт без детей (`AddOneNode(gun->m_Node, …, false, false)`).
             let decals = seen.filter(|_| !gun).and_then(|l| l.decals.clone());
-            nodes.push(Node { model: p.model.clone(), skin: skin_of(&p.model), cfg: seen.map_or(0, |l| l.cfg), at, dents: seen.and_then(|l| l.dents.clone()), decals });
+            nodes.push(Node { model: p.model.clone(), skin: skin_of(&p.model), cfg: seen.map_or(0, |l| l.cfg), belong: Some(belong), at, dents: seen.and_then(|l| l.dents.clone()), decals });
         }
         for w in &spec.wheels {
             embrace(&w.model, w.mount);
-            nodes.push(Node::plain(w.model.clone(), skin_of(&w.model), 0, w.mount));
+            nodes.push(Node { belong: Some(belong), ..Node::plain(w.model.clone(), skin_of(&w.model), 0, w.mount) });
         }
         if nodes.is_empty() || lo.x > hi.x {
             self.nodes.clear();
@@ -508,7 +509,7 @@ impl ModelWnd {
         let model = game.prototype_model(prototype);
         let ok = match class {
             "Cabin" | "Basket" => model.is_some_and(|m| self.set_model(m, if skin == crate::skins::WRECK { crate::render::SKIN_WRECK } else { skin.max(0) as usize })),
-            "Vehicle" => self.set_vehicle(game, prototype, &[], skin, None),
+            "Vehicle" => self.set_vehicle(game, prototype, &[], skin, -1, None),
             "CompoundGun" => self.set_gun(game, prototype),
             c if is_gun_class(c) => self.set_gun(game, prototype),
             "Gadget" => {
@@ -576,7 +577,7 @@ impl ModelWnd {
         let items = self
             .nodes
             .iter()
-            .map(|n| crate::render::ViewItem { model: n.model.clone(), skin: n.skin, cfg: n.cfg, matrix: wnd * n.at, bones: bones.clone(), dents: n.dents.clone(), decals: n.decals.clone() })
+            .map(|n| crate::render::ViewItem { model: n.model.clone(), skin: n.skin, cfg: n.cfg, belong: n.belong, matrix: wnd * n.at, bones: bones.clone(), dents: n.dents.clone(), decals: n.decals.clone() })
             .collect();
         ui.wnds[self.wnd].model = Some(WndModel { key: self.key.clone(), items, full: self.full, color: self.color });
     }
