@@ -20,10 +20,12 @@ struct Worker {
 pub const DRAW: usize = 0;
 /// Поток записи теней солнца.
 pub const SHADOWS: usize = 1;
-const NAMES: [&str; 2] = ["отрисовка", "тени"];
+/// Поток расчёта проекций контактных теней машин.
+pub const VEHICLE_SKY: usize = 2;
+const NAMES: [&str; 3] = ["отрисовка", "тени", "контактные тени"];
 
 fn worker(slot: usize) -> MutexGuard<'static, Worker> {
-    static WORKERS: [OnceLock<Mutex<Worker>>; 2] = [OnceLock::new(), OnceLock::new()];
+    static WORKERS: [OnceLock<Mutex<Worker>>; NAMES.len()] = [const { OnceLock::new() }; NAMES.len()];
     let w = WORKERS[slot].get_or_init(|| {
         let (jobs, inbox) = channel::<Job>();
         let (finished, done) = channel::<()>();

@@ -65,7 +65,7 @@ const VOL_CLOUDS_DRIFT: f32 = 0.5;
 const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
-pub const RENDER_PARTS: usize = 17;
+pub const RENDER_PARTS: usize = 19;
 pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
     "загрузка экземпляров и построение частиц",
     "следы, декали и буферы частиц",
@@ -84,6 +84,8 @@ pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
     "постэффекты и интерфейс",
     "ожидание потока солнечных теней",
     "отправка команд",
+    "ожидание контактных теней и загрузка",
+    "контактные тени на рабочем потоке",
 ];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
@@ -647,12 +649,16 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// считается по глубине вдоль взгляда, а не по расстоянию).
 /// Группа моделей прохода сцены: сначала односторонние материалы, потом двусторонние (`pipelines` — в том же порядке);
 /// `visible` — видимые экземпляры каждой модели группы.
-fn group_commands<'a>(pipelines: [&'a wgpu::RenderPipeline; 2], group: &'a [ModelGpu], visible: &'a [Vec<std::ops::Range<u32>>],
+fn group_commands<'a>(
+    pipelines: [&'a wgpu::RenderPipeline; 2],
+    opaque: Option<&'a [wgpu::RenderPipeline; 2]>,
+    group: &'a [ModelGpu],
+    visible: &'a [Vec<std::ops::Range<u32>>],
 ) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
     [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
         group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
             model.meshes.iter().filter(move |mesh| model.materials[mesh.material].two_sided == two_sided).map(move |mesh| bundle::Cmd {
-                pipeline,
+                pipeline: opaque.filter(|_| !model.materials[mesh.material].cutout).map_or(pipeline, |p| &p[usize::from(two_sided)]),
                 material: &model.materials[mesh.material].bind_group.group,
                 vertices: &mesh.vertices,
                 indices: &mesh.indices,
@@ -760,7 +766,8 @@ pub struct Renderer {
     background: wgpu::Color,
     globals: Globals,
     vehicle_sky_casters: Vec<((u32, u32), Mat4, Vec<usize>)>,
-    vehicle_sky_grids: [Option<((u32, u32), vehicle_sky::Grid)>; vehicle_sky::COUNT],
+    vehicle_sky_grids: vehicle_sky::Grids,
+    vehicle_sky_rasters: [vehicle_sky::Raster; vehicle_sky::COUNT],
     globals_buffer: wgpu::Buffer,
     vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
@@ -830,6 +837,7 @@ pub struct Renderer {
     terrain_chunks: Vec<Chunk>,
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
+    opaque_models: Option<[wgpu::RenderPipeline; 2]>,
     models: Vec<ModelGpu>,
     /// Модель, скин и конфигурация каждой статики.
     static_keys: Vec<ModelKey>,
@@ -1261,11 +1269,15 @@ struct PipelineSpec<'a> {
     underlay: bool,
     /// Шейдер моделей (`override A2C` в `model.wgsl`): `Some(true)` — альфа-тест покрытием выборок, если кадр с MSAA.
     coverage: Option<bool>,
+    opaque_model: bool,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
     let a2c = spec.coverage == Some(true) && samples > 1;
-    let constants: HashMap<String, f64> = spec.coverage.map(|_| ("A2C".to_string(), a2c as u8 as f64)).into_iter().collect();
+    let mut constants: HashMap<String, f64> = spec.coverage.map(|_| ("A2C".to_string(), a2c as u8 as f64)).into_iter().collect();
+    if spec.opaque_model {
+        constants.insert("OPAQUE_MODEL".into(), 1.0);
+    }
     let color = [Some(wgpu::ColorTargetState {
         format,
         blend: spec.blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
@@ -1309,7 +1321,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
         }),
-        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: a2c, ..Default::default() },
+        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: a2c && !spec.opaque_model, ..Default::default() },
         multiview: None,
         cache: None,
     })
@@ -1343,6 +1355,7 @@ struct ScenePipelines {
     terrain: wgpu::RenderPipeline,
     model: wgpu::RenderPipeline,
     model_two_sided: wgpu::RenderPipeline,
+    opaque_models: Option<[wgpu::RenderPipeline; 2]>,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
     tracer: wgpu::RenderPipeline,
@@ -1358,7 +1371,7 @@ struct SceneLayouts<'a> {
 
 fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, reflections: bool) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
-        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None }
+        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None, opaque_model: false }
     }
     let stars_source = crate::render::wgsl::SKY.replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
     let model_layouts = [l.globals, l.material];
@@ -1374,6 +1387,13 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
         terrain: pipeline(device, format, samples, spec("terrain", terrain_source, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
         model: pipeline(device, format, samples, model_spec(true, false)),
         model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
+        opaque_models: std::env::var_os("EXM_LEGACY_OPAQUE").is_none().then(|| {
+            [true, false].map(|cull| pipeline(device, format, samples, PipelineSpec {
+                label: "opaque model",
+                opaque_model: true,
+                ..model_spec(cull, false)
+            }))
+        }),
         road: pipeline(device, format, samples, model_spec(true, true)),
         road_underlay: pipeline(device, format, samples, PipelineSpec {
             bias: true,
@@ -1938,7 +1958,7 @@ impl Renderer {
             });
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_models, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
         let filtering = graphics.filtering;
@@ -2147,6 +2167,7 @@ impl Renderer {
             globals,
             vehicle_sky_casters: Vec::new(),
             vehicle_sky_grids: [None; vehicle_sky::COUNT],
+            vehicle_sky_rasters: Default::default(),
             globals_buffer,
             vehicle_sky_buffer,
             globals_bind,
@@ -2195,6 +2216,7 @@ impl Renderer {
             terrain_chunks,
             model_pipeline,
             model_pipeline_two_sided,
+            opaque_models,
             models,
             placement_slots,
             static_keys,
@@ -3398,9 +3420,11 @@ impl Renderer {
         self.vehicle_sky_casters.push((body, chassis, handles.collect()));
     }
 
-    fn project_vehicle_sky(&mut self, camera: Vec3) {
-        if !self.vehicle_sky_enabled() {
-            return;
+    fn prepare_vehicle_sky(&mut self, camera: Vec3) -> Option<(vehicle_sky::Placements, [vehicle_sky::Raster; vehicle_sky::COUNT])> {
+        if !self.vehicle_sky_enabled()
+            || (self.vehicle_sky_casters.is_empty() && self.vehicle_sky_grids.iter().all(Option::is_none))
+        {
+            return None;
         }
         let casters = &mut self.vehicle_sky_casters;
         let count = casters.len().min(vehicle_sky::COUNT);
@@ -3417,10 +3441,8 @@ impl Renderer {
                 other_a.cmp(&other_b).then_with(|| distance_a.total_cmp(&distance_b))
             });
         }
-        let mut projections: [vehicle_sky::Projection; vehicle_sky::COUNT] = bytemuck::Zeroable::zeroed();
-        let mut grids = [None; vehicle_sky::COUNT];
-        let mut triangles = Vec::new();
-        let mut points = Vec::new();
+        let mut placements = [None; vehicle_sky::COUNT];
+        let mut rasters = std::mem::take(&mut self.vehicle_sky_rasters);
         for (slot, (body, chassis, handles)) in casters[..count].iter().enumerate() {
             let center = chassis.w_axis.truncate();
             if center.distance_squared(camera) > ao::FAR * ao::FAR {
@@ -3436,9 +3458,9 @@ impl Renderer {
                 glam::Vec4::new(right.y, 0.0, right.x, 0.0),
                 glam::Vec4::W,
             );
-            triangles.clear();
-            let mut low = Vec3::splat(f32::INFINITY);
-            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            placements[slot] = Some((*body, center, right));
+            let raster = &mut rasters[slot];
+            raster.clear();
             for &handle in handles {
                 let Some(gpu) = self.dynamic.get(handle).filter(|m| m.instance_count > 0) else { continue };
                 let cached = self.dynamic_keys.get(handle).and_then(|(key, _)| self.dynamic_cache.get(key));
@@ -3449,27 +3471,14 @@ impl Renderer {
                 for (index, mesh) in gpu.meshes.iter().enumerate() {
                     let source = &model.meshes[mesh.source];
                     let vertices = gpu.anim.as_ref().and_then(|a| a.posed.get(&index)).unwrap_or(&source.vertices);
-                    points.clear();
-                    points.extend(vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))));
-                    for indices in source.indices.chunks_exact(3) {
-                        let triangle = [points[indices[0] as usize], points[indices[1] as usize], points[indices[2] as usize]];
-                        for point in triangle {
-                            low = low.min(point);
-                            high = high.max(point);
-                        }
-                        triangles.push(triangle);
-                    }
+                    raster.add_mesh(
+                        vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))),
+                        &source.indices,
+                    );
                 }
             }
-            let previous = self.vehicle_sky_grids.iter().flatten()
-                .find_map(|(id, grid)| (id == body).then_some(*grid));
-            if let Some((projection, grid)) = vehicle_sky::project(&triangles, low, high, previous) {
-                projections[slot] = projection.placed(center, right);
-                grids[slot] = Some((*body, grid));
-            }
         }
-        self.vehicle_sky_grids = grids;
-        self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&projections));
+        Some((placements, rasters))
     }
 
     /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
@@ -4171,6 +4180,7 @@ impl Renderer {
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
+        self.opaque_models = p.opaque_models;
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
         self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_reflections);
@@ -4487,7 +4497,12 @@ impl Renderer {
         lap(2, &mut self.prof);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
-        self.project_vehicle_sky(camera.pos);
+        let contact_shadows = self.prepare_vehicle_sky(camera.pos).map(|(placements, rasters)| {
+            let grids = self.vehicle_sky_grids;
+            // SAFETY: работа владеет входными данными. Перед отправкой команд
+            // join возвращает сетки и буферы, прочие команды записываются параллельно.
+            unsafe { crate::worker::start(crate::worker::VEHICLE_SKY, move || vehicle_sky::Frame::project(rasters, placements, grids)) }
+        });
         self.globals.forward = camera.forward().extend(0.0).into();
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
@@ -4891,7 +4906,7 @@ impl Renderer {
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
-                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, group, &visible[first..]))
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, self.opaque_models.as_ref().filter(|_| gi != 2), group, &visible[first..]))
                 };
                 if let Some(o) = self.overdraw.as_mut() {
                     o.begin(&mut pass, gi);
@@ -5149,6 +5164,14 @@ impl Renderer {
                 *sum += ms;
             }
         }
+        if let Some(pending) = contact_shadows {
+            let frame = pending.join();
+            self.vehicle_sky_rasters = frame.rasters;
+            self.vehicle_sky_grids = frame.grids;
+            self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&frame.projections));
+            self.prof[18] += frame.ms;
+        }
+        lap(17, &mut self.prof);
         let submission = self.queue.submit(shadow_buffer.into_iter().chain(std::iter::once(encoder.finish())));
         if let Some(t) = self.gpu_timer.as_mut() { t.submitted(); }
         lap(16, &mut self.prof);
@@ -5484,7 +5507,7 @@ fn water_mesh(device: &wgpu::Device, level: &Level) -> Option<WaterMesh> {
     Some((vertex_buffer(device, &vertices), index_buffer(device, &indices), indices.len() as u32))
 }
 
-/// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, `R8Uint` индекса тайлов). Тип
+/// Лужи (№319): на каких видах тайлов палитры карты стоит вода — бит на номер (до 256, первый канал текстуры индексов тайлов). Тип
 /// грунта — как у физики (`Physics::load_soil`): `TilesProps.xml`, свой `type` тайла, неизвестный — трава. Вода стоит
 /// на земле и камне (`GROUND_GENERAL`, `ROCK_GENERAL`: грунт, бетон, асфальт), траву и песок она пропитывает.
 fn puddle_tiles(game: &Game, level: &Level) -> [[u32; 4]; 2] {
@@ -5496,7 +5519,22 @@ fn puddle_tiles(game: &Game, level: &Level) -> [[u32; 4]; 2] {
 }
 
 fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
-    let side = level.tiles.side as u32;
+    let n = level.tiles.side;
+    let side = n as u32;
+    // Рельеф смешивает палитру четырёх соседей. Один тексель содержит
+    // весь квадрат 2×2, а его первый канал остаётся индексом для лучей.
+    let cells = &level.tiles.cells;
+    let mut quads = Vec::with_capacity(cells.len());
+    for y in 0..n {
+        let next_y = (y + 1).min(n - 1);
+        for x in 0..n {
+            let next_x = (x + 1).min(n - 1);
+            quads.push([
+                cells[y * n + x], cells[y * n + next_x],
+                cells[next_y * n + x], cells[next_y * n + next_x],
+            ]);
+        }
+    }
     device
         .create_texture_with_data(
             queue,
@@ -5506,12 +5544,12 @@ fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level)
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
+                format: wgpu::TextureFormat::Rgba8Uint,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &level.tiles.cells,
+            bytemuck::cast_slice(&quads),
         )
         .create_view(&Default::default())
 }

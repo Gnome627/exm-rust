@@ -4,6 +4,8 @@
 // Alpha-to-coverage (опция «Сглаживание» с MSAA): альфа-тест отдаёт не «есть/нет», а долю выборок точки — край
 // листвы и сеток сглаживается, как край треугольника. Ставит конвейер (`PipelineSpec::coverage`).
 override A2C: bool = false;
+// Конвейер непрозрачных моделей: ранняя глубина без discard и alpha-to-coverage.
+override OPAQUE_MODEL: bool = false;
 
 struct Material {
     diffuse: vec4<f32>,
@@ -280,7 +282,7 @@ fn ggx_highlight(n: vec3<f32>, v: vec3<f32>, roughness: f32, strength: f32) -> f
 }
 
 fn model_color(in: VsOut, front: bool) -> vec4<f32> {
-    if (material.flags.z > 1.5) {
+    if (!OPAQUE_MODEL && material.flags.z > 1.5) {
         return grass_color(in, front);
     }
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
@@ -398,24 +400,25 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             cube = textureSample(cube_map, albedo_sampler, r);
         }
     }
-    // Порог альфа-теста оригинала: AlphaRef = 100 из 255.
-    let threshold = 0.39;
-    // Покрытие: альфа за порогом, растянутая на ширину своего перепада в одну точку экрана, — половина на пороге, так
-    // что без MSAA (отсечение по половине) силуэт тот же, что у теста оригинала. С MSAA доля идёт в маску выборок.
-    let cover = clamp((tex.a - threshold) / max(fwidth(tex.a), 1e-4) + 0.5, 0.0, 1.0);
-    if (material.flags.x > 0.5) {
-        if (A2C && g.weather.w < 0.5) {
-            if (cover <= 0.0) {
+    // С MSAA у непрозрачной модели альфа целиком покрывает выборки.
+    var out_a = select(tex.a, 1.0, A2C);
+    if (!OPAQUE_MODEL) {
+        // Порог оригинала: 100 из 255. При MSAA растягиваем альфу за порогом
+        // на ширину её перепада в один пиксель для маски покрытия.
+        let threshold = 0.39;
+        let cover = clamp((tex.a - threshold) / max(fwidth(tex.a), 1e-4) + 0.5, 0.0, 1.0);
+        if (material.flags.x > 0.5) {
+            if (A2C && g.weather.w < 0.5) {
+                if (cover <= 0.0) {
+                    discard;
+                }
+            } else if (tex.a < threshold) {
                 discard;
             }
-        } else if (tex.a < threshold) {
-            discard;
         }
-    }
-    // Альфа выхода у непрозрачного конвейера — только покрытие: у материала без альфа-теста точка закрыта целиком.
-    var out_a = tex.a;
-    if (A2C) {
-        out_a = select(1.0, cover, material.flags.x > 0.5 && g.weather.w < 0.5);
+        if (A2C) {
+            out_a = select(1.0, cover, material.flags.x > 0.5 && g.weather.w < 0.5);
+        }
     }
     // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя: на полтекселя каскада, к
     // скользящему солнцу — до двух (№142: прежние постоянные 0,12 м вместе со сдвигом глубины съедали тень свеса крыши
