@@ -15,6 +15,7 @@
 
 | № | ! | Задача | Статус | Владелец | Итог / что нужно |
 |---|---|---|---|---|---|
+| 405 |  | `--vehicle` сохраняет части стартовой машины в реестре | в работе | Codex | `agent/codex/405-probe-vehicle` |
 | 404 |  | [#163](https://github.com/Gnome627/exm-rust/issues/163): логотип машины в окне мастерской и конфигурации | в работе | Codex | `agent/codex/404-preview-logo` |
 | 403 | ! | [#162](https://github.com/Gnome627/exm-rust/issues/162): тоннель Либриум → Роща Друидов в Improved Storyline | в работе | Codex | `agent/codex/403-isl-tunnel` |
 | 402 |  | [#158](https://github.com/Gnome627/exm-rust/issues/158): прицеп повторно открывает окно переезда | в работе | Codex | `agent/codex/402-trailer-passage` |
