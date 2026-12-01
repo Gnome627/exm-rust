@@ -1120,7 +1120,7 @@ pub fn vehicle_start(obj: &xml::Element, proto: &str, p: &[f32]) -> PlayerStart 
 }
 
 /// Числа ломаемого объекта, если прототип — `BreakableObject`.
-fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
+pub(crate) fn breakable_of(game: &Game, proto: &str) -> Option<Breakable> {
     game.prototype_attr(proto, "Class").is_some_and(|c| c == "BreakableObject").then(|| {
         let size = game
             .prototype_attr(proto, "Size")

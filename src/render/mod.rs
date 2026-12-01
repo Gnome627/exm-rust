@@ -29,12 +29,14 @@ mod raytrace;
 mod refraction;
 mod ssr;
 mod ao;
+mod vehicle_sky;
 mod cloudshadow;
 mod weathertex;
 mod vclouds;
 pub(crate) use vclouds::CloudProfile;
 mod particles;
 mod post;
+mod lens;
 pub mod ui;
 use crate::camera::Camera;
 use crate::formats::{dds, gam};
@@ -136,7 +138,7 @@ struct Globals {
     prev_camera: [f32; 4],
     prev_forward: [f32; 4],
     /// Источники света (`lights.rs`): x — сколько их в буфере, y — опция (1 оригинальные, 2 улучшенные), z — конец
-    /// затухания от камеры.
+    /// затухания от камеры, w — сетка источников «Ультра».
     lights: [f32; 4],
     /// Сторона текселя каскадов солнечных теней, м, по порядку каскадов (`[0]` — 0–3, `[1].x` — 4).
     sun_texel: [[f32; 4]; 2],
@@ -204,6 +206,7 @@ pub struct Look {
     pub shadows: bool,
     /// `ShadowTransparency` погоды (0…128 и больше).
     pub shadow_transparency: f32,
+    pub sky_shadow_transparency: f32,
     /// Во сколько раз погода сокращает туман (`reduceDistFactor`).
     pub fog_reduce: f32,
     pub clouds_offset: f32,
@@ -464,6 +467,7 @@ pub struct ViewItem {
     pub model: String,
     pub skin: usize,
     pub cfg: usize,
+    pub belong: Option<i32>,
     pub matrix: Mat4,
     pub bones: Option<std::sync::Arc<Vec<Mat4>>>,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
@@ -490,13 +494,20 @@ struct Preview {
     globals: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
     /// Модели окна: ключ, буфер экземпляра, свои меши анимированной модели.
-    items: Vec<(ModelKey, wgpu::Buffer, Option<Vec<MeshGpu>>)>,
+    items: Vec<PreviewItem>,
     /// Свои буферы вершин анимированных и мятых моделей окна (по номеру элемента и ключу; с какими вмятинами) —
     /// живут, пока окно рисуется.
     own: HashMap<(usize, ModelKey), (Vec<MeshGpu>, Option<std::sync::Arc<crate::deform::Dents>>)>,
     /// Декали окна: буфер вершин (с ёмкостью) и куски — текстура прохода частиц, первая вершина, число.
     decal_vertices: Option<(wgpu::Buffer, u64)>,
     decal_draws: Vec<(usize, u32, u32)>,
+}
+
+struct PreviewItem {
+    key: ModelKey,
+    instances: wgpu::Buffer,
+    own: Option<Vec<MeshGpu>>,
+    logo: Option<usize>,
 }
 
 struct ModelGpu {
@@ -731,7 +742,10 @@ pub struct Renderer {
     size: (u32, u32),
     background: wgpu::Color,
     globals: Globals,
+    vehicle_sky_casters: Vec<((u32, u32), Mat4, Vec<usize>)>,
+    vehicle_sky_grids: [Option<((u32, u32), vehicle_sky::Grid)>; vehicle_sky::COUNT],
     globals_buffer: wgpu::Buffer,
+    vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     sun_dir: Vec3,
     shadow_pipeline: wgpu::RenderPipeline,
@@ -830,6 +844,7 @@ pub struct Renderer {
     /// Логотипы: модель, группировка → номер логотипа, логотип подвижной по её номеру.
     logos: Option<std::sync::Arc<gam::Model>>,
     belong_logos: HashMap<i32, usize>,
+    logo_materials: HashMap<usize, MaterialGpu>,
     dynamic_logo: HashMap<usize, usize>,
     /// Вмятины подвижных (`deform.rs`, опция «Деформация машин»): у мятой — свои буферы вершин всех мешей.
     dynamic_dents: HashMap<usize, crate::deform::Dents>,
@@ -1053,6 +1068,7 @@ fn globals_bind_group(
     horizon: &wgpu::TextureView,
     ao: &wgpu::TextureView,
     basins: &wgpu::TextureView,
+    vehicle_sky: &wgpu::Buffer,
     ray: Option<&raytrace::RayTrace>,
 ) -> wgpu::BindGroup {
     let [l6, l7, l8, l9] = lights.entries();
@@ -1079,6 +1095,7 @@ fn globals_bind_group(
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(horizon) },
             wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(ao) },
             wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(basins) },
+            wgpu::BindGroupEntry { binding: 27, resource: vehicle_sky.as_entire_binding() },
     ];
     entries.extend(ray.into_iter().flat_map(|r| r.entries()));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
@@ -1588,7 +1605,7 @@ impl Renderer {
         std::fs::write(file, text)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, width: u32, height: u32, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, (width, height): (u32, u32), game: &Game, level: &Level, fog: (f32, f32), graphics: crate::graphics::Graphics) -> Result<Self> {
         let light = level.light;
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1598,7 +1615,7 @@ impl Renderer {
             ambient: light.ambient.extend(1.0).into(),
             diffuse: light.diffuse.extend(1.0).into(),
             fog: light.fog.extend(fog.1).into(),
-            sky: light.sky.extend(1.0).into(),
+            sky: light.sky.extend(23.0 / 128.0).into(),
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
             splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], SHADOW_SIZE as f32]],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
@@ -1637,6 +1654,12 @@ impl Renderer {
             contents: bytemuck::bytes_of(&globals),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let vehicle_sky_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vehicle sky projection"),
+            size: (std::mem::size_of::<vehicle_sky::Projection>() * vehicle_sky::COUNT) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let mut globals_entries = [
                 uniform_entry(0),
@@ -1664,6 +1687,7 @@ impl Renderer {
                 terrainshadow::layout_entry(),
                 ao::layout_entry(),
                 texture_entry(24, wgpu::TextureViewDimension::D2Array, float),
+                uniform_entry(27),
         ]
         .to_vec();
         // Сцена для лучей (№209) — у устройства, которое их умеет, всегда: шейдер без лучей её просто не читает.
@@ -1761,8 +1785,7 @@ impl Renderer {
                 white.clone()
             }
         };
-        // Сглаживание по умолчанию; выбранное игроком рендер ставит в первом кадре (`set_samples`), когда окно отдаст опции.
-        let samples = crate::graphics::Graphics::default().samples();
+        let samples = graphics.samples();
         let ssr = ssr::SsrPass::new(&device, samples);
         let ao = ao::AoPass::new(&device, samples);
         let mut light_pass = lights::LightPass::new(&device, &queue, game, Some(&game.root.join("data/maps").join(&level.name)), &cascade_layout);
@@ -1816,6 +1839,7 @@ impl Renderer {
         let puddle_basins = puddle_basin_texture(&device, &queue, game, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
+        let rt_reflections = graphics.ray_traced() && ray.is_some();
         crate::loading::put(100, "LoadingDots");
         let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
@@ -1823,7 +1847,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tile_index) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tile_array) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(&device, wgpu::AddressMode::Repeat, crate::graphics::Graphics::default().filtering)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&world_sampler(&device, wgpu::AddressMode::Repeat, graphics.filtering)) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&heights) },
             ],
         });
@@ -1898,9 +1922,9 @@ impl Renderer {
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
-            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, false);
+            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
-        let filtering = crate::graphics::Graphics::default().filtering;
+        let filtering = graphics.filtering;
         let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
         let clamp_sampler = world_sampler(&device, wgpu::AddressMode::ClampToEdge, filtering);
         let flat = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![128, 128, 255, 255]));
@@ -2061,9 +2085,9 @@ impl Renderer {
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let froxel = froxel::Froxel::new(&device, &globals_layout);
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
-        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, ray.as_ref());
+        let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, &vehicle_sky_buffer, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
-        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, samples, game, level, &water_reflection.view, &refraction);
+        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, (samples, rt_reflections), game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -2104,7 +2128,10 @@ impl Renderer {
             // Фон залит цветом тумана: в него уходит и горизонт, и край купола неба.
             background: wgpu::Color { r: light.fog.x as f64, g: light.fog.y as f64, b: light.fog.z as f64, a: 1.0 },
             globals,
+            vehicle_sky_casters: Vec::new(),
+            vehicle_sky_grids: [None; vehicle_sky::COUNT],
             globals_buffer,
+            vehicle_sky_buffer,
             globals_bind,
             sun_dir: light.sun_dir,
             shadow_pipeline,
@@ -2168,6 +2195,7 @@ impl Renderer {
             dynamic_parts: HashMap::new(),
             logos,
             belong_logos,
+            logo_materials: HashMap::new(),
             dynamic_logo: HashMap::new(),
             dynamic_dents: HashMap::new(),
             dynamic_free: HashMap::new(),
@@ -2199,7 +2227,7 @@ impl Renderer {
             ray,
             env_probe: None,
             rays_player: None,
-            rt_reflections: false,
+            rt_reflections,
             refraction,
             stats,
             ui: ui::UiPass::new(&device, &queue, format),
@@ -2221,7 +2249,7 @@ impl Renderer {
             post_frame: Default::default(),
             post_pass: post::PostPass::new(&device, format, width, height),
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
-            graphics: Default::default(),
+            graphics,
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
             ao,
@@ -2291,7 +2319,7 @@ impl Renderer {
         self.globals.plant = look.plant.extend(1.0).into();
         self.globals.specular = look.specular.extend(1.0).into();
         self.globals.fog = look.fog.extend(self.globals.fog[3]).into();
-        self.globals.sky = look.sky.extend(1.0).into();
+        self.globals.sky = look.sky.extend((look.sky_shadow_transparency / 128.0).max(0.0)).into();
         self.calm_light = look.calm;
         self.globals.params[2] = self.fog_base.0 * look.fog_reduce;
         self.globals.params[3] = self.fog_base.1 * look.fog_reduce;
@@ -2351,7 +2379,7 @@ impl Renderer {
     /// с пустыми.
     fn globals_group(&self, buffer: &wgpu::Buffer, env: bool) -> wgpu::BindGroup {
         let cubes = if env { [&self.env_cube.views[0], &self.env_cube.views[1]] } else { [&self.env_cube.dummy; 2] };
-        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, &self.puddle_basins, self.ray.as_ref())
+        globals_bind_group(&self.device, &self.globals_layout, buffer, (&self.lightmap_view, &self.lightmap_prev), (&self.cloud_maps.0, &self.cloud_maps.1), &self.shadow_array, &self.shadow_sampler, &self.ssr.history, &self.lights, cubes, self.froxel.view(), self.terrain_shadow.view(), &self.ao.view, &self.puddle_basins, &self.vehicle_sky_buffer, self.ray.as_ref())
     }
 
     /// Куб окружения динамических отражений снимается из `center`; части машины `group` (`set_dynamic_group`) в него не
@@ -2669,7 +2697,11 @@ impl Renderer {
                     keep_own.insert((n, key.clone()), (mine.clone(), it.dents.clone()));
                     mine
                 });
-                items.push((key, buffer, meshes));
+                let logo = it.belong
+                    .filter(|_| self.dynamic_cache[&key].0.iter().any(|m| self.dynamic_cache[&key].3.meshes[m.source].logo))
+                    .map(|belong| self.belong_logos.get(&belong).copied().unwrap_or(0))
+                    .filter(|&logo| self.logo_material(game, logo).is_some());
+                items.push(PreviewItem { key, instances: buffer, own: meshes, logo });
                 // Декали части — за её матрицей в окне (`DecalsList::Render` узла-ребёнка части).
                 for (texture, tris) in it.decals.iter().flat_map(|d| d.iter()) {
                     if tris.is_empty() {
@@ -2745,6 +2777,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(&self.ao.view) },
                     // Низины луж (№319): окно их не читает (погоды нет), место в группе обязано быть.
                     wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(&self.puddle_basins) },
+                    wgpu::BindGroupEntry { binding: 27, resource: self.vehicle_sky_buffer.as_entire_binding() },
                 ]
                 .into_iter()
                 .chain(self.ray.iter().flat_map(|r| r.entries()))
@@ -2782,12 +2815,17 @@ impl Renderer {
             pass.set_bind_group(0, bind, &[]);
             for two_sided in [false, true] {
                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
-                for (key, instances, own) in &p.items {
-                    let Some((shared, materials, _, _)) = self.dynamic_cache.get(key) else { continue };
-                    let meshes = own.as_ref().unwrap_or(shared);
-                    pass.set_vertex_buffer(1, instances.slice(..));
+                for item in &p.items {
+                    let Some((shared, materials, _, model)) = self.dynamic_cache.get(&item.key) else { continue };
+                    let meshes = item.own.as_ref().unwrap_or(shared);
+                    let logo = item.logo.and_then(|index| self.logo_materials.get(&index));
+                    pass.set_vertex_buffer(1, item.instances.slice(..));
                     for mesh in meshes {
-                        let material = &materials[mesh.material];
+                        let material = if model.meshes[mesh.source].logo {
+                            logo.unwrap_or(&materials[mesh.material])
+                        } else {
+                            &materials[mesh.material]
+                        };
                         if material.two_sided != two_sided {
                             continue;
                         }
@@ -3260,6 +3298,7 @@ impl Renderer {
             // У части может быть модель фар без отдельного эффекта прожектора.
             let (key, radius) = projector.unwrap_or((h as u64, lights::HEADLIGHT_REACH));
             let Some(gam) = self.dynamic_gam(h) else { continue };
+            let first = out.len();
             for (i, bone) in gam.bones.iter().enumerate() {
                 if !lights::is_headlight_lp(&bone.name) || e.suppressed.as_ref().is_some_and(|s| s.contains(&bone.name.to_ascii_uppercase())) {
                     continue;
@@ -3267,6 +3306,7 @@ impl Renderer {
                 let at = self.dynamic_world[h] * self.dented_lp(h, Some(gam.bone_matrix(i)));
                 out.push(lights::Source { key, at, desc: lights::Desc::Headlight { radius, model: h, lens: bone.parent }, group: None, dim: 1.0 });
             }
+            lights::combine_headlights(&mut out, first);
         }
         out
     }
@@ -3327,6 +3367,92 @@ impl Renderer {
         let near = inverse.project_point3(Vec3::new(nx, ny, 0.0));
         let far = inverse.project_point3(Vec3::new(nx, ny, 1.0));
         Some((eye, (far - near).normalize_or_zero()))
+    }
+
+    pub fn vehicle_sky_enabled(&self) -> bool {
+        self.globals.sky[3] > 0.0 && self.ao_power() > 0.0
+    }
+
+    pub fn clear_vehicle_sky(&mut self) {
+        self.vehicle_sky_casters.clear();
+    }
+
+    pub fn add_vehicle_sky(&mut self, body: (u32, u32), chassis: Mat4, handles: impl Iterator<Item = usize>) {
+        self.vehicle_sky_casters.push((body, chassis, handles.collect()));
+    }
+
+    fn project_vehicle_sky(&mut self, camera: Vec3) {
+        if !self.vehicle_sky_enabled() {
+            return;
+        }
+        let casters = &mut self.vehicle_sky_casters;
+        let count = casters.len().min(vehicle_sky::COUNT);
+        if casters.len() > count {
+            let player = self.env_probe.map(|(_, body)| body);
+            let score = |body, chassis: Mat4| {
+                let distance = chassis.w_axis.truncate().distance_squared(camera);
+                // Камера вокруг игрока не должна вытеснять его тень соседней машиной.
+                (!player.is_some_and(|id| id == body && distance < ao::FAR * ao::FAR), distance)
+            };
+            casters.select_nth_unstable_by(count, |a, b| {
+                let (other_a, distance_a) = score(a.0.0, a.1);
+                let (other_b, distance_b) = score(b.0.0, b.1);
+                other_a.cmp(&other_b).then_with(|| distance_a.total_cmp(&distance_b))
+            });
+        }
+        let mut projections: [vehicle_sky::Projection; vehicle_sky::COUNT] = bytemuck::Zeroable::zeroed();
+        let mut grids = [None; vehicle_sky::COUNT];
+        let mut triangles = Vec::new();
+        let mut points = Vec::new();
+        for (slot, (body, chassis, handles)) in casters[..count].iter().enumerate() {
+            let center = chassis.w_axis.truncate();
+            if center.distance_squared(camera) > ao::FAR * ao::FAR {
+                continue;
+            }
+            let right = glam::Vec2::new(chassis.x_axis.x, chassis.x_axis.z).normalize_or_zero();
+            if right == glam::Vec2::ZERO {
+                continue;
+            }
+            let world_to_grid = Mat4::from_cols(
+                glam::Vec4::new(right.x, 0.0, -right.y, 0.0),
+                glam::Vec4::Y,
+                glam::Vec4::new(right.y, 0.0, right.x, 0.0),
+                glam::Vec4::W,
+            );
+            triangles.clear();
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            for &handle in handles {
+                let Some(gpu) = self.dynamic.get(handle).filter(|m| m.instance_count > 0) else { continue };
+                let cached = self.dynamic_keys.get(handle).and_then(|(key, _)| self.dynamic_cache.get(key));
+                let Some(model) = cached.map(|entry| &entry.3).or_else(|| gpu.anim.as_ref().map(|a| &a.model)) else { continue };
+                let mut world = self.dynamic_world[handle];
+                world.w_axis -= center.extend(0.0);
+                let world = world_to_grid * world;
+                for (index, mesh) in gpu.meshes.iter().enumerate() {
+                    let source = &model.meshes[mesh.source];
+                    let vertices = gpu.anim.as_ref().and_then(|a| a.posed.get(&index)).unwrap_or(&source.vertices);
+                    points.clear();
+                    points.extend(vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))));
+                    for indices in source.indices.chunks_exact(3) {
+                        let triangle = [points[indices[0] as usize], points[indices[1] as usize], points[indices[2] as usize]];
+                        for point in triangle {
+                            low = low.min(point);
+                            high = high.max(point);
+                        }
+                        triangles.push(triangle);
+                    }
+                }
+            }
+            let previous = self.vehicle_sky_grids.iter().flatten()
+                .find_map(|(id, grid)| (id == body).then_some(*grid));
+            if let Some((projection, grid)) = vehicle_sky::project(&triangles, low, high, previous) {
+                projections[slot] = projection.placed(center, right);
+                grids[slot] = Some((*body, grid));
+            }
+        }
+        self.vehicle_sky_grids = grids;
+        self.queue.write_buffer(&self.vehicle_sky_buffer, 0, bytemuck::cast_slice(&projections));
     }
 
     /// Камера для лучей через экран, когда кадр не рисуется (прогон рисует только последний).
@@ -3415,24 +3541,33 @@ impl Renderer {
     fn apply_logo(&mut self, game: &Game, handle: usize) {
         let Some(&logo) = self.dynamic_logo.get(&handle) else { return };
         let Some((key, _)) = self.dynamic_keys.get(handle) else { return };
-        let Some(model) = self.dynamic_cache.get(key).map(|c| c.3.clone()) else { return };
-        let Some(logos) = self.logos.clone().filter(|_| model.meshes.iter().any(|m| m.logo)) else { return };
-        let Some(mat) = logos.skins.first().and_then(|s| s.get(logo).or(s.first())) else { return };
-        let mut factory = MaterialFactory {
-            grass: &self.grass_press,
-            device: &self.device,
-            queue: &self.queue,
-            game,
-            layout: &self.material_layout,
-            repeat: &self.repeat_sampler,
-            clamp: &self.clamp_sampler,
-            textures: &mut self.textures,
-            logos: None,
-        };
-        let material = factory.material(&logos, mat, Shading::Lit, &mut self.stats);
+        if !self.dynamic_cache.get(key).is_some_and(|c| c.3.meshes.iter().any(|m| m.logo)) {
+            return;
+        }
+        let Some(material) = self.logo_material(game, logo).cloned() else { return };
         if let Some(last) = self.dynamic[handle].materials.last_mut() {
             *last = material;
         }
+    }
+
+    fn logo_material(&mut self, game: &Game, logo: usize) -> Option<&MaterialGpu> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.logo_materials.entry(logo) {
+            let logos = self.logos.as_deref()?;
+            let mat = logos.skins.first().and_then(|s| s.get(logo).or(s.first()))?;
+            let mut factory = MaterialFactory {
+                grass: &self.grass_press,
+                device: &self.device,
+                queue: &self.queue,
+                game,
+                layout: &self.material_layout,
+                repeat: &self.repeat_sampler,
+                clamp: &self.clamp_sampler,
+                textures: &mut self.textures,
+                logos: None,
+            };
+            entry.insert(factory.material(logos, mat, Shading::Lit, &mut self.stats));
+        }
+        self.logo_materials.get(&logo)
     }
 
     /// Конфигурация мешей подвижной (`PROP_DM_CFG`: разбитые варианты групп): меши и материалы той же модели и скина
@@ -3888,9 +4023,8 @@ impl Renderer {
     }
 
     pub fn for_level(&self, game: &Game, level: &Level, fog: (f32, f32)) -> Result<Self> {
-        let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size.0, self.size.1, game, level, fog)?;
+        let mut r = Renderer::new(self.device.clone(), self.queue.clone(), self.format, self.size, game, level, fog, self.graphics)?;
         r.collect_effects = self.collect_effects;
-        r.graphics = self.graphics;
         Ok(r)
     }
 
@@ -3979,7 +4113,7 @@ impl Renderer {
         let models = self.models.iter_mut().chain(self.dynamic.iter_mut()).chain(self.grass.iter_mut()).flat_map(|m| m.materials.iter_mut());
         let cached = self.dynamic_cache.values_mut().flat_map(|c| c.1.iter_mut());
         let parts = self.dynamic_parts.values_mut().flat_map(|p| p.skins.values_mut()).flat_map(|s| s.0.iter_mut());
-        for m in models.chain(cached).chain(parts) {
+        for m in models.chain(cached).chain(parts).chain(self.logo_materials.values_mut()) {
             m.bind_group.rebuild(device, layout, repeat, clamp);
         }
         for b in self.roads.iter_mut().chain(self.cliffs.iter_mut()) {
@@ -4224,6 +4358,23 @@ impl Renderer {
         (strength > 0.001).then(|| (light / light.max_element().max(0.001), strength))
     }
 
+    /// Координаты диска солнца и сила линзовых бликов для постобработки.
+    fn sun_flare(&self, sun_dir: Vec3, aspect: f32) -> [f32; 4] {
+        if !self.graphics.halo || self.globals.options[1] <= 0.0 || sun_dir.y <= 0.0 {
+            return [0.0; 4];
+        }
+        let clip = Mat4::from_cols_array_2d(&self.globals.view_proj) * sun_dir.extend(0.0);
+        if clip.w <= 0.0 {
+            return [0.0; 4];
+        }
+        let x = 0.5 + 0.5 * clip.x / clip.w;
+        let y = 0.5 - 0.5 * clip.y / clip.w;
+        let edge = x.min(y).min(1.0 - x).min(1.0 - y);
+        let edge_fade = (edge / 0.055).clamp(0.0, 1.0).sqrt();
+        let strength = edge_fade * (sun_dir.y / 0.12).min(1.0) * self.globals.options[1];
+        [x, y, strength, aspect]
+    }
+
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
@@ -4313,6 +4464,7 @@ impl Renderer {
         self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
+        self.project_vehicle_sky(camera.pos);
         self.globals.forward = camera.forward().extend(0.0).into();
         // Ближний каскад — каждый кадр, средний и дальний — через кадр по очереди: у не перерисованного остаются и карта,
         // и матрица, с которой она нарисована, так что выборка с ней согласна. Дальние тени отстают на кадр (при 144 Гц —
@@ -4367,16 +4519,14 @@ impl Renderer {
         } else {
             1.0 - 0.65 * self.inclement
         };
-        if self.graphics.samples() != self.samples {
-            self.set_samples(self.graphics.samples());
+        let samples = self.graphics.samples();
+        let rays = self.graphics.ray_traced() && self.ray.is_some();
+        if samples != self.samples || rays != self.rt_reflections {
+            self.rt_reflections = rays;
+            self.set_samples(samples);
         }
         if self.graphics.filtering != self.filtering {
             self.set_filtering(self.graphics.filtering);
-        }
-        let rays = self.graphics.ray_traced() && self.ray.is_some();
-        if rays != self.rt_reflections {
-            self.rt_reflections = rays;
-            self.set_samples(self.samples);
         }
         // При трассировке и модели, и вода получают отражение из сцены лучей.
         let ssr_on = self.ssr_wanted();
@@ -4402,7 +4552,7 @@ impl Renderer {
                 self.globals.ao_camera = pos.extend(1.0).into();
                 self.globals.ao_forward = fwd.extend(0.0).into();
                 let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
-                self.globals.ao = [ao_power, debug as u8 as f32, 0.0, 0.0];
+                self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }
             None => self.globals.ao = [0.0; 4],
         }
@@ -4448,7 +4598,8 @@ impl Renderer {
         if self.terrain_shadow.ensure(&self.device, self.graphics.sun_override) {
             self.rebuild_globals_bind();
         }
-        self.globals.fog_opts[2] = scatter;
+        // В ненастье туман заметнее подхватывает солнечный свет (№388). Высота дымки по-прежнему берётся из `scatter`.
+        self.globals.fog_opts[2] = daylight * (1.0 - 0.45 * self.inclement);
         // Объёмные облака (№226): режим определяет карту покрытия; цвет неба и
         // толщина слоя — с прежними облаками по доле плавной смены, как карта. Солнце в облаках — как в тумане.
         let placement = self.graphics.vol_clouds.then_some(self.graphics.cloud_placement)
@@ -4491,15 +4642,16 @@ impl Renderer {
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
-        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved);
-        self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, 0.0];
+        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra);
+        self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
         // туда же и при середине: из этой текстуры кадр берёт история.
         let gamma = self.graphics.gamma();
         // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
         let post_frame = self.post_frame;
-        let post_on = post_frame.any();
+        let sun_flare = self.sun_flare(sun_dir, aspect);
+        let post_on = post_frame.any() || sun_flare[2] > 0.0 || self.graphics.chromatic_aberration;
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
         let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
@@ -4632,7 +4784,7 @@ impl Renderer {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: self.color.as_ref().unwrap_or(out),
-                    resolve_target: self.color.as_ref().map(|_| out),
+                    resolve_target: self.color.as_ref().filter(|_| ao_power <= 0.0).map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -4681,6 +4833,30 @@ impl Renderer {
                 self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
+                if gi == 2 && ao_power > 0.0 {
+                    // Сохраняем границу проходов MSAA перед травой. Без этого перехода глубины с AO
+                    // на проверенной камере Rustic 0.0.18.25 терялся почти весь цвет сцены.
+                    drop(pass);
+                    self.ao.capture_models(&self.device, &mut encoder, &self.depth);
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, "глубина моделей для AO");
+                    }
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("scene after model depth"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: self.color.as_ref().unwrap_or(out),
+                            resolve_target: self.color.as_ref().map(|_| out),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
                 let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
@@ -4856,10 +5032,10 @@ impl Renderer {
         if !ssr_on {
             self.ssr_camera = None;
         }
-        // Затенение окружения (№307) — по глубине всей сцены; читают модели следующего кадра.
+        // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
         if ao_power > 0.0 {
             let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.device, &self.queue, &mut encoder, &self.depth, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }
@@ -4891,7 +5067,7 @@ impl Renderer {
             } else {
                 target
             };
-            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, self.graphics.bloom);
+            self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics, sun_flare, 0.5 / (0.5 * camera.fov_y().to_radians()).tan());
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "постэффекты");
             }

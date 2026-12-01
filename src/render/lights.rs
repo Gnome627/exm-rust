@@ -24,6 +24,12 @@ use std::collections::HashMap;
 
 /// Сколько источников уходит шейдерам за кадр (ближайшие к камере в её пирамиде).
 pub const MAX_LIGHTS: usize = 128;
+// Сетка XZ вокруг камеры, по 20 м на клетку. Четыре слова маски соответствуют 128 источникам.
+const GRID_SIDE: usize = 32;
+const GRID_CELL: f32 = 20.0;
+type LightMask = [u32; MAX_LIGHTS / 32];
+const LIGHT_ARRAY_SIZE: usize = MAX_LIGHTS * std::mem::size_of::<GpuLight>();
+pub(super) const LIGHT_FRAME_SIZE: usize = LIGHT_ARRAY_SIZE + GRID_SIDE * GRID_SIDE * std::mem::size_of::<LightMask>();
 /// Сторона карты теней источника.
 const SHADOW_SIZE: u32 = 512;
 /// Фонарей с тенями (по шесть слоёв) и фар с тенями (по слою).
@@ -57,6 +63,7 @@ const GRASS_CELL: f32 = 16.0;
 const GRASS_SHADOW_REACH: f32 = 40.0;
 /// Угол прожектора по вертикали (`ProjectorsServer::RenderItem`: `SetFovY(π/3)`).
 const PROJECTOR_FOV: f32 = std::f32::consts::FRAC_PI_3;
+const HEADLIGHT_ASPECT: f32 = 1.65;
 pub const HEADLIGHT_REACH: f32 = 80.0;
 
 pub fn is_headlight_lp(name: &str) -> bool {
@@ -98,6 +105,34 @@ pub struct Source {
     pub dim: f32,
 }
 
+/// Соседние параллельные лампы одной линзы дают общее пятно и одну карту глубины.
+/// Точки целой и разбитой конфигураций отфильтрованы до объединения.
+pub fn combine_headlights(sources: &mut Vec<Source>, first: usize) {
+    const PAIR_RADIUS: f32 = 0.30;
+    const PAIR_DIRECTION: f32 = 0.996;
+    let strength = 2.0 / (sources.len() - first).max(2) as f32;
+    let mut end = first;
+    for i in first..sources.len() {
+        let next = sources[i];
+        let pos = next.at.w_axis;
+        let dir = next.at.y_axis.truncate().normalize_or_zero();
+        if let Some(pair) = sources[first..end].iter_mut().find(|s| {
+            s.desc == next.desc && s.at.w_axis.distance_squared(pos) <= PAIR_RADIUS * PAIR_RADIUS
+                && s.at.y_axis.truncate().normalize_or_zero().dot(dir) >= PAIR_DIRECTION
+        }) {
+            pair.dim += 1.0;
+            pair.at.w_axis = pair.at.w_axis.lerp(pos, 1.0 / pair.dim);
+        } else {
+            sources[end] = next;
+            end += 1;
+        }
+    }
+    sources.truncate(end);
+    for s in &mut sources[first..] {
+        s.dim *= strength;
+    }
+}
+
 /// Источник для шейдера (`globals.wgsl`, `Light`).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -112,6 +147,38 @@ struct GpuLight {
     info: [f32; 4],
     /// Прожектор: матрица «мир → его экран» (текстура пятна).
     vp: [[f32; 4]; 4],
+}
+
+/// Габариты света в плоскости земли. Эллиптическое пятно фары целиком лежит в её пирамиде.
+fn light_bounds(light: &GpuLight) -> (Vec3, Vec3) {
+    let pos = Vec3::from_array([light.pos[0], light.pos[1], light.pos[2]]);
+    let r = light.pos[3];
+    if light.info[1] >= 0.0 {
+        return (pos - Vec3::splat(r), pos + Vec3::splat(r));
+    }
+    let vp = Mat4::from_cols_array_2d(&light.vp).transpose();
+    let dir = vp.w_axis.truncate();
+    let edge = vp.x_axis.truncate().abs() / vp.x_axis.truncate().length_squared()
+        + vp.y_axis.truncate().abs() / vp.y_axis.truncate().length_squared();
+    (pos + ((dir - edge) * r).clamp(Vec3::splat(-r), Vec3::ZERO),
+     pos + ((dir + edge) * r).clamp(Vec3::ZERO, Vec3::splat(r)))
+}
+
+fn light_grid(lights: &[GpuLight], eye: Vec3) -> Vec<LightMask> {
+    let mut grid = vec![[0; MAX_LIGHTS / 32]; GRID_SIDE * GRID_SIDE];
+    let cell = |x: f32| ((x + FADE_END) / GRID_CELL).floor() as i32;
+    for (i, l) in lights.iter().enumerate() {
+        let (lo, hi) = light_bounds(l);
+        // Запас для округления на границе клетки при вычислениях на GPU.
+        let lo = lo - eye - Vec3::splat(0.01);
+        let hi = hi - eye + Vec3::splat(0.01);
+        for z in cell(lo.z).max(0)..=cell(hi.z).min(GRID_SIDE as i32 - 1) {
+            for x in cell(lo.x).max(0)..=cell(hi.x).min(GRID_SIDE as i32 - 1) {
+                grid[z as usize * GRID_SIDE + x as usize][i / 32] |= 1 << (i % 32);
+            }
+        }
+    }
+    grid
 }
 
 /// Фонарь `LightObj`: модель узла (`ModelFile`: свет `LS_*` или эффект `ET_*`), место и узел, пока горит.
@@ -302,7 +369,7 @@ impl LightPass {
         let storage = |label, size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
         };
-        let lights = storage("lights", MAX_LIGHTS * std::mem::size_of::<GpuLight>());
+        let lights = storage("lights", LIGHT_FRAME_SIZE);
         let faces = storage("light faces", LAYERS * 64);
         let atlas = |label, rows| {
             device
@@ -488,7 +555,7 @@ impl LightPass {
     /// Источники кадра — шейдерам: ближайшие к камере в её пирамиде и не дальше конца затухания. С тенями
     /// (`shadows`) — места в картах теней: фонарь держит своё, пока остаётся среди ближайших. `strength` — сила
     /// прожектора (`1,3 − CI_SPECULAR/255`). Возвращает число источников и карты теней, которые надо нарисовать.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool) -> (u32, Vec<View>) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool) -> (u32, Vec<View>) {
         let mut near: Vec<(f32, Source)> = sources
             .iter()
             .filter_map(|s| {
@@ -566,18 +633,27 @@ impl LightPass {
                             let d = self.projectors[i];
                             (d.radius, d.aspect, d.layer as f32, None)
                         }
-                        Desc::Headlight { radius, model, lens } => (radius, 1.0, -1.0, Some((model, lens))),
+                        Desc::Headlight { radius, model, lens } => (radius, HEADLIGHT_ASPECT, -1.0, Some((model, lens))),
                         Desc::Point(_) => unreachable!(),
                     };
                     // Луч идёт по оси Y точки, у фары верх по −Z точки следует за креном машины.
                     let Some(dir) = s.at.y_axis.truncate().try_normalize() else { continue };
                     let world_up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
                     let up = if lens.is_some() { (-s.at.z_axis.truncate()).normalize_or(world_up) } else { world_up };
-                    let vp = Mat4::perspective_lh(PROJECTOR_FOV, aspect, SPOT_NEAR, radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
+                    let fov = if lens.is_some() { 2.0 * ((PROJECTOR_FOV * 0.5).tan() / aspect).atan() } else { PROJECTOR_FOV };
+                    let vp = Mat4::perspective_lh(fov, aspect, SPOT_NEAR, radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
                     l.color = [1.0, 1.0, 1.0, 1.0];
                     l.dir = dir.extend(strength * s.dim).into();
                     l.info[1] = texture;
                     l.vp = vp.to_cols_array_2d();
+                    if lens.is_some() {
+                        let (lo, hi) = light_bounds(&l);
+                        let center = (lo + hi) * 0.5;
+                        let extent = (hi - lo) * 0.5;
+                        if planes.iter().any(|p| p.truncate().dot(center) + p.w < -p.truncate().abs().dot(extent)) {
+                            continue;
+                        }
+                    }
                     let has_shadow = shadows && spots < ULTRA_SPOT_SHADOWS && (lens.is_some() || projectors < SPOT_SHADOWS);
                     // За пределами бюджета дальняя фара не должна просвечивать сквозь преграды.
                     if lens.is_some() && !has_shadow {
@@ -597,6 +673,10 @@ impl LightPass {
         }
         if !gpu.is_empty() {
             queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(&gpu));
+            if ultra {
+                let grid = light_grid(&gpu, eye);
+                queue.write_buffer(&self.lights, LIGHT_ARRAY_SIZE as u64, bytemuck::cast_slice(&grid));
+            }
         }
         if views.is_empty() {
             self.moved.clear();
@@ -848,6 +928,57 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearby_lamps_share_a_beam_only_with_the_same_lens() {
+        let lamp = |x, lens| Source {
+            key: 0,
+            at: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            desc: Desc::Headlight { radius: HEADLIGHT_REACH, model: 0, lens },
+            group: None,
+            dim: 1.0,
+        };
+        let mut sources = vec![lamp(0.0, 1), lamp(0.25, 1), lamp(0.27, 2), lamp(1.0, 1)];
+        combine_headlights(&mut sources, 0);
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].at.w_axis.x, 0.125);
+        assert_eq!(sources.iter().map(|s| s.dim).collect::<Vec<_>>(), [1.0, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn headlight_grid_covers_rolled_beam_without_adding_cells_behind_it() {
+        let eye = Vec3::new(4000.0, 300.0, 6000.0);
+        let pos = eye + Vec3::new(15.0, -1.0, 10.0);
+        let dir = Vec3::new(1.0, -0.1, 1.0).normalize();
+        let view = Mat4::look_to_lh(pos, dir, Vec3::new(0.3, 1.0, 0.0));
+        let fov = 2.0 * ((PROJECTOR_FOV * 0.5).tan() / HEADLIGHT_ASPECT).atan();
+        let vp = Mat4::perspective_lh(fov, HEADLIGHT_ASPECT, SPOT_NEAR, HEADLIGHT_REACH) * view;
+        let light = GpuLight {
+            pos: pos.extend(HEADLIGHT_REACH).into(),
+            color: [1.0; 4],
+            dir: dir.extend(1.0).into(),
+            info: [36.0, -1.0, 0.0, 0.0],
+            vp: vp.to_cols_array_2d(),
+        };
+        let grid = light_grid(&[light; MAX_LIGHTS], eye);
+        let mask_at = |p: Vec3| {
+            let x = ((p.x - eye.x + FADE_END) / GRID_CELL) as usize;
+            let z = ((p.z - eye.z + FADE_END) / GRID_CELL) as usize;
+            grid[z * GRID_SIDE + x]
+        };
+        let inv = vp.inverse();
+        for x in [-0.9, 0.0, 0.9] {
+            for y in [-0.9, 0.0, 0.9] {
+                for z in [0.0, 0.5, 0.99, 1.0] {
+                    let p = inv.project_point3(Vec3::new(x, y, z));
+                    if pos.distance(p) < HEADLIGHT_REACH {
+                        assert_eq!(mask_at(p), [u32::MAX; 4]);
+                    }
+                }
+            }
+        }
+        assert_eq!(mask_at(pos - dir * 40.0), [0; 4]);
+    }
 
     /// Описания `commonservers.xml`: фонарь столба `LS_LIGHT_TEST2` (`LightObject2`) и прожектор фар `PS_PROJECTOR`.
     #[test]

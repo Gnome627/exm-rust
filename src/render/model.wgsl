@@ -62,6 +62,9 @@ struct VsOut {
     @location(6) glow: vec3<f32>,
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) uv2: vec2<f32>,
+    // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
+    @location(8) rain_pos: vec2<f32>,
+    @location(9) rain_view: vec3<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
@@ -133,6 +136,16 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
+    out.rain_pos = world.xz;
+    out.rain_view = g.camera.xyz - world.xyz;
+    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+        material.flags.x < 0.5 && material.flags.z < 0.5) {
+        let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
+        let view = out.rain_view;
+        out.rain_pos = pos.xz * scale.xz;
+        out.rain_view = vec3<f32>(dot(view, in.m0.xyz), dot(view, in.m1.xyz), dot(view, in.m2.xyz)) /
+            max(scale, vec3<f32>(1e-5));
+    }
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
@@ -425,7 +438,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (material.flags.w > 0.5) {
         // Тень лежит на самом полотне. Земля под ним перед этим перерисована подложкой
         // (terrain.wgsl, fs_road) с той же тенью, поэтому сквозь полотно второй тени не видно.
-        light = ground * light;
+        light = ground_sky_light(in.world, ground, ground * light);
     } else if (material.flags.y < 0.5) {
         // В плавной смене времени суток тень на модели проявляется вместе с тенью земли (`blend.z`, №55).
         lum = max(dot(n, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
@@ -439,8 +452,8 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             let t = ground_tint(in.world, vn);
             ambient_light = ambient_light * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
         }
-        // Затенение окружения (№307): гасит только общий свет, как `ambient · a` у retruxx. Не у качающихся (листва:
-        // её глубина рябит от кадра к кадру) — и не у рельефа, дорог, травы: те его не читают (тёмные рёбра рельефа).
+        // Затенение окружения моделей (№307): гасит только общий свет, как `ambient · a` у retruxx.
+        // Качающиеся модели его не читают: глубина листвы рябит от кадра к кадру.
         if (material.flags.z < 0.5) {
             let ao = ambient_occlusion(in.world, depth_slope);
             ambient_light = ambient_light * ao;
@@ -534,8 +547,18 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // и скаты у обочин и обрывалась краем модели). Лужа земли у дороги уходит под прозрачный край в подложке `fs_road`.
     // Наклон полотна не проверяется: нормали полотна грунтовок неровные, и лужа резалась прямыми краями его
     // треугольников; лужицы и так стоят в ровной середине.
-    if (material.flags.w > 0.5 && g.puddles.x > 0.0 && g.weather.w < 0.5) {
-        color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), vec3<f32>(0.0, 1.0, 0.0), visibility);
+    if (g.weather.w < 0.5) {
+        let road = material.flags.w > 0.5;
+        // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
+        var impact = 0.0;
+        if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
+            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true, road);
+        }
+        if (road && g.puddles.x > 0.0) {
+            color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);
+        } else {
+            color *= 1.0 + impact;
+        }
     }
     if (material.shade.x > 0.5) {
         // Блик (№305). `cosA` исходных шейдеров — `lum`: он уже с тенью солнца, у оригинала теней на моделях не было, а

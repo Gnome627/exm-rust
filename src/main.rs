@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.18.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.19.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -757,7 +757,7 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -788,13 +788,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     let instance = graphics_instance();
     let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
-    let mut renderer = Renderer::new(device, queue, format, width, height, game, &level, args.fog)?;
-    // Кадры прогона (`EXM_FRAMES`) читают файлы фоном, как окно; кадр снимка ждёт их (`loader::set_async(false)` ниже).
-    render::loader::set_async(std::env::var_os("EXM_FRAMES").is_some());
     if let Some(g) = &args.gfx {
         settings.graphics.apply_str(g);
     }
-    renderer.graphics = settings.graphics;
+    let mut renderer = Renderer::new(device, queue, format, (width, height), game, &level, args.fog, settings.graphics)?;
+    // Кадры прогона (`EXM_FRAMES`) читают файлы фоном, как окно; кадр снимка ждёт их (`loader::set_async(false)` ниже).
+    render::loader::set_async(std::env::var_os("EXM_FRAMES").is_some());
     println!("ресурсы загружены за {:.2} с", started.elapsed().as_secs_f32());
     println!("сглаживание: выборок {} (видеокарта умеет {:?})", settings.graphics.samples(), graphics::supported_samples());
     print_info(&level, Some(&renderer));
@@ -1906,6 +1905,8 @@ struct App {
     parts: [f64; 5],
     diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
     draw_diag: ([f64; render::RENDER_PARTS], u64),
+    /// Сумма ожидания поверхности, максимум ожидания и сумма времени показа за интервал журнала, в мс.
+    surface_diag: [f64; 3],
     /// Звук и музыка (только в окне).
     audio: Option<audio::Audio>,
     /// Окно в фокусе (`PauseAllSounds`, когда нет).
@@ -2017,6 +2018,8 @@ impl App {
         let instance = graphics_instance();
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
+        let info = adapter.get_info();
+        perf_log(&self.game.root, &format!("{RELEASE}, видеоадаптер {} ({:?}), драйвер {} {}", info.name, info.backend, info.driver, info.driver_info));
         let caps = surface.get_capabilities(&adapter);
         // Цвет считается в гамма-пространстве, поэтому нужна поверхность без sRGB-преобразования.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -2071,6 +2074,7 @@ impl App {
         if let Some(s) = screen.as_mut() {
             s.present(&surface);
         }
+        let graphics = self.menu.as_ref().map_or_else(graphics::Graphics::default, |m| m.settings.graphics);
         let (game, level, args, net) = (&self.game, &self.level, &self.args, &self.net);
         let built = loading::scope(
             &mut |p, s| {
@@ -2079,7 +2083,7 @@ impl App {
                 }
             },
             || -> Result<_> {
-                let mut renderer = Renderer::new(device, queue, config.format, config.width, config.height, game, level, args.fog)?;
+                let mut renderer = Renderer::new(device, queue, config.format, (config.width, config.height), game, level, args.fog, graphics)?;
                 print_info(level, Some(&renderer));
                 stage_world();
                 let mut drive = Drive::new(game, level, &mut renderer, args.car, &args.outfit);
@@ -3450,7 +3454,12 @@ impl App {
                     state.config.present_mode = mode;
                     state.surface.configure(&state.renderer.device, &state.config);
                 }
-                match state.surface.get_current_texture() {
+                let acquire_started = Instant::now();
+                let frame = state.surface.get_current_texture();
+                let acquire_ms = acquire_started.elapsed().as_secs_f64() * 1000.0;
+                self.surface_diag[0] += acquire_ms;
+                self.surface_diag[1] = self.surface_diag[1].max(acquire_ms);
+                match frame {
                     Ok(frame) => {
                         let view = frame.texture.create_view(&Default::default());
                         let drawing = Instant::now();
@@ -3528,7 +3537,9 @@ impl App {
                             };
                             perf_log(&self.game.root, &format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1} [{}; шаги: {}], отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), p.join(", "), steps.join(", "), draw * 1000.0));
                         }
+                        let present_started = Instant::now();
                         frame.present();
+                        self.surface_diag[2] += present_started.elapsed().as_secs_f64() * 1000.0;
                     }
                     // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -3550,6 +3561,7 @@ impl App {
                 // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
                 self.meter.0 += 1;
                 self.meter.1 += (updated - now).as_secs_f64();
+                let frame_cap = self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused));
                 let since = self.meter.3.elapsed().as_secs_f64();
                 if since >= 1.0 {
                     let (frames, game, draw, _) = self.meter;
@@ -3568,7 +3580,9 @@ impl App {
                     // То же — в `exm_perf.log` в корне игры (в полноэкранном режиме заголовка не видно): время от запуска,
                     // фокус окна.
                     let p = self.parts.map(|t| t / n * 1000.0);
-                    perf_log(&self.game.root, &format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4]));
+                    let [acquire, acquire_max, present] = std::mem::take(&mut self.surface_diag);
+                    let cap = frame_cap.map_or_else(|| "выкл".into(), |fps| fps.to_string());
+                    perf_log(&self.game.root, &format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}] [поверхность {:.2} мс, максимум {acquire_max:.2}, показ {:.2} мс; {}×{}, {:?}, лимит {cap}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4], acquire / n, present / n, state.config.width, state.config.height, state.config.present_mode));
                     self.meter = (0, 0.0, 0.0, Instant::now());
                     self.parts = [0.0; 5];
                     if self.diag.0.elapsed() >= DIAG_EVERY {
@@ -3586,7 +3600,7 @@ impl App {
                 }
                 // Ограничитель кадров (issue #26): кадр дожидается своего срока от начала (`self.last`). Шаг мира идёт
                 // по настоящему времени (`update(dt)`), поэтому физика от предела не зависит — шагов на кадр больше.
-                if let Some(cap) = self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused)) {
+                if let Some(cap) = frame_cap {
                     let until = self.last + std::time::Duration::from_secs_f64(1.0 / cap as f64);
                     let left = until.saturating_duration_since(Instant::now());
                     if left > std::time::Duration::from_micros(1500) {

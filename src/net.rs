@@ -145,6 +145,7 @@ pub struct Pose {
     pub aim: Option<[f32; 3]>,
     /// Фары включены (issue #34: у призрака — так же).
     pub lights: bool,
+    pub braking: bool,
     /// Гудок держится (у призрака звучит там же).
     pub horn: bool,
     /// Камера игрока — место и направление взгляда (только у машины игрока, ключ 0; протокол 23, №283): хост по ней
@@ -883,7 +884,7 @@ impl Message {
                 if let Some(a) = &p.aim {
                     o.f32s(a);
                 }
-                o.u8(p.lights as u8 | (p.horn as u8) << 1 | (p.cam.is_some() as u8) << 2);
+                o.u8(p.lights as u8 | (p.horn as u8) << 1 | (p.cam.is_some() as u8) << 2 | (p.braking as u8) << 3);
                 if let Some((at, dir)) = &p.cam {
                     o.f32s(at);
                     o.f32s(dir);
@@ -1234,7 +1235,7 @@ impl Message {
                 let aim = if i.flag()? { Some(i.f32s()?) } else { None };
                 let flags = i.u8()?;
                 let cam = if flags & 4 != 0 { Some((i.f32s()?, i.f32s()?)) } else { None };
-                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0, cam })
+                Message::Pose(Pose { id, key, step, proto, map, pos, rot, vel, ang, health, armor, alive, belong, steer, damage, fire, outfit, aim, lights: flags & 1 != 0, horn: flags & 2 != 0, cam, braking: flags & 8 != 0 })
             }
             T_OUTFIT => {
                 let id = i.id()?;
@@ -2983,7 +2984,7 @@ mod tests {
             Message::Reject { text: "неверный пароль".into() },
             Message::Pose(pose("ZZ99", 123_456)),
             Message::Pose(Pose { alive: false, proto: String::new(), ..pose("0000", u32::MAX) }),
-            Message::Pose(Pose { key: 17, armor: [310.5, 0.0], belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), ..pose("AI01", 9) }),
+            Message::Pose(Pose { key: 17, armor: [310.5, 0.0], belong: -5, steer: -0.3, damage: 2, fire: 0b1011, outfit: 0xDEAD_BEEF, aim: Some([10.0, -2.0, 300.5]), braking: true, ..pose("AI01", 9) }),
             Message::Joined(info(3, "Новый", "NEW3")),
             Message::Joined(PlayerInfo { avatar: "mask_lisa:0:0".into(), ..info(4, "С аватаром", "AV04") }),
             Message::Left(info(3, "Новый", "NEW3")),
@@ -3272,9 +3273,9 @@ mod tests {
         assert_eq!(b.players().count(), 3);
 
         // Анна шлёт позу (с чужим id в пакете — хост поправит), её видят хост и Борис, но не она сама.
-        a.send_pose(&pose("HOST", 7));
+        a.send_pose(&Pose { braking: true, ..pose("HOST", 7) });
         let ev = pump(&mut [&mut host, &mut a, &mut b], 30);
-        let want = Pose { id: id("ANNA"), ..pose("ANNA", 7) };
+        let want = Pose { id: id("ANNA"), braking: true, ..pose("ANNA", 7) };
         assert!(ev[0].contains(&Event::Pose(want.clone())), "{:?}", ev[0]);
         assert!(ev[2].contains(&Event::Pose(want.clone())), "{:?}", ev[2]);
         assert!(!ev[1].iter().any(|e| matches!(e, Event::Pose(_))));

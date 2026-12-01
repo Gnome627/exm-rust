@@ -785,7 +785,7 @@ impl World {
         // нынешний из них выбирается в первом шаге (`Walker::update`), ход из сейва (`Runtime`) — поверх.
         let walkers: Vec<i32> = w.walkers.keys().copied().collect();
         for id in walkers {
-            let Some(names) = w.src.get(&id).and_then(|n| n.attr("PathsNames")).map(str::to_string) else { continue };
+            let names = w.src.get(&id).and_then(|n| n.attr("PathsNames")).unwrap_or("").to_string();
             for name in names.split(|c: char| "(), ;\t".contains(c)).filter(|t| !t.is_empty()) {
                 let path = w.external_paths.get(name).cloned().unwrap_or_default();
                 let added = w.walkers.get_mut(&id).is_some_and(|wk| wk.add_path(name, &path));
@@ -794,6 +794,12 @@ impl World {
                 }
             }
             if let (Some(rt), Some(wk)) = (w.saved_walkers.remove(&id), w.walkers.get_mut(&id)) {
+                // Как SetWalkPathByName при загрузке оригинала: путь мог быть назначен скриптом.
+                if let Some(name) = rt.attr("CurPathName").map(str::trim) {
+                    if let Some(path) = w.external_paths.get(name) {
+                        wk.add_path(name, path);
+                    }
+                }
                 wk.load_runtime(&rt);
             }
         }

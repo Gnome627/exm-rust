@@ -684,6 +684,7 @@ impl Drive {
             outfit: net::Outfit::hash(&u.prototype, &outfit_parts(u), &self.outfit_props(who)),
             aim: u.aimed.filter(|_| !u.dead).map(|a| a.to_array()),
             lights: u.headlights(),
+            braking: u.car.is_braking(),
             // Гудок — у машины игрока (`horn_sound`: держится, жива, не в городе, не на пути города).
             horn: who == Who::Player && key == 0 && self.horn_held && !u.dead && self.in_town.is_none(),
             // Своя камера — хосту для видимости клеток (№283, issue #116).
@@ -1321,6 +1322,8 @@ impl Drive {
                 set_armor(unit, armor);
             }
             unit.car.remote = Some(s.steer);
+            // Физика двойника следует позе. Тормоз владельца нужен для действий модели и эффектов.
+            unit.car.brake = unit.car.self_braking() + f32::from(u8::from(s.braking));
             // Фары владельца (issue #34).
             if unit.headlights() != lights {
                 unit.set_headlights(lights);
@@ -1635,6 +1638,7 @@ struct Sample {
     vel: Vec3,
     ang: Vec3,
     steer: f32,
+    braking: bool,
     fire: u16,
     aim: Option<Vec3>,
 }
@@ -1651,7 +1655,7 @@ impl Sample {
 /// Поза на время владельца `t`: между двумя принятыми — по прямой и сферически, после последней — по её скорости
 /// не дальше `EXTRAPOLATE`, до первой — первая. Спуск и прицел — ближайшей позы не позже `t`.
 fn sample(poses: &VecDeque<(f64, net::Pose)>, t: f64) -> Option<Sample> {
-    let of = |p: &net::Pose, pos: Vec3, rot: Quat| Sample { pos, rot, vel: Vec3::from_array(p.vel), ang: Vec3::from_array(p.ang), steer: p.steer, fire: p.fire, aim: p.aim.map(Vec3::from_array) };
+    let of = |p: &net::Pose, pos: Vec3, rot: Quat| Sample { pos, rot, vel: Vec3::from_array(p.vel), ang: Vec3::from_array(p.ang), steer: p.steer, braking: p.braking, fire: p.fire, aim: p.aim.map(Vec3::from_array) };
     let (first_t, first) = poses.front()?;
     if t <= *first_t {
         let (pos, rot) = place_of(first);
@@ -1689,7 +1693,7 @@ mod cine_tests {
 
     #[test]
     fn ghost_trailer_matches_the_tractor_at_the_pivot() {
-        let pose = |pos, rot, vel, ang| Sample { pos, rot, vel, ang, steer: 0.0, fire: 0, aim: None };
+        let pose = |pos, rot, vel, ang| Sample { pos, rot, vel, ang, steer: 0.0, braking: false, fire: 0, aim: None };
         let tractor = pose(Vec3::new(40.0, 2.0, 50.0), Quat::from_rotation_y(1.0), Vec3::Z * 12.0, Vec3::Y * 0.5);
         let mut trailer = pose(Vec3::ZERO, Quat::from_rotation_y(0.6), Vec3::ZERO, Vec3::Y * 0.3);
         let rot = trailer.rot;

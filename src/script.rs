@@ -3271,7 +3271,36 @@ impl Script {
             }
         }
         self.saved_maps = l.visited.iter().cloned().collect();
+        self.restore_isl_version();
         self.pump_journal();
+    }
+
+    /// ISL держит версию кампании в переменных `GlobalVar` и копирует её на новую карту через `GAME_VERSION`.
+    /// После загрузки Lua создаётся заново. Если старая сборка успела потерять значение текущей карты,
+    /// версия кампании остаётся в сохранённой сцене Края, где её записал первый `GlobalVar`.
+    fn restore_isl_version(&self) {
+        let globals = self.lua.globals();
+        if globals.get::<mlua::String>("ISL_VERSION").is_err() {
+            return;
+        }
+        let Some(id) = self.shared.borrow().world.find("GlobalVar") else { return };
+        let Ok(vars) = globals.get::<Table>("__TriggerVars") else { return };
+        let Ok(table) = vars.get::<Table>(id).or_else(|_| self.lua.create_table()) else { return };
+        let version = table.get::<String>("ISLVersion").ok().filter(|v| !v.is_empty()).or_else(|| {
+            let start = self.saved_maps.get("r1m1")?;
+            let trigger = start.children_named("Object").find(|n| n.attr("Name") == Some("GlobalVar"))?;
+            crate::save::trigger_state(trigger).vars.into_iter().find_map(|(name, value)| {
+                match value {
+                    crate::save::Var::Str(version) if name == "ISLVersion" && !version.is_empty() => Some(version),
+                    _ => None,
+                }
+            })
+        });
+        if let Some(version) = version {
+            if table.set("ISLVersion", version.as_str()).is_ok() && vars.set(id, table).is_ok() {
+                let _ = globals.set("GAME_VERSION", version);
+            }
+        }
     }
 
     /// Сцена посещённой карты, если игрок на ней был (её `LoadVisitedMap` читает вместо сцены карты).
@@ -4086,6 +4115,7 @@ impl Script {
             let mut locations: Vec<i32> = locations.into_iter().collect();
             locations.sort_unstable();
             for &loc in &locations {
+                let is_passage = sh.world.passages.contains_key(&loc);
                 let (center, radius, belong, name) = sh.world.get(loc).map(|e| (e.pos, e.radius, e.belong, e.name.clone())).unwrap_or_default();
                 // `TimeOutFinished`/`SetTimeOut(m_lookingTimeOut)`: «объект в локации» — раз в `LookingTimeOut` (1 с по
                 // умолчанию), для всех, кто внутри, а не каждый шаг.
@@ -4120,6 +4150,11 @@ impl Script {
                     if !checks(mover_belong) {
                         continue;
                     }
+                    // Прицеп в составе машины не является участником переезда между картами.
+                    if is_passage && sh.world.trailers.values().any(|&trailer| trailer == who) {
+                        inside.remove(&(loc, who));
+                        continue;
+                    }
                     // `Location::_CheckIncomingOutgoingObjects`: пересечение двух сфер через
                     // `IntersectionManager`, а не попадание центра машины в локацию (фальстарт r4m1).
                     let was_in = inside.contains(&(loc, who));
@@ -4128,7 +4163,7 @@ impl Script {
                     if now_in && !was_in {
                         list.push(("GE_OBJECT_ENTERS_LOCATION", who));
                         inside.insert((loc, who));
-                        if Some(who) == player_vehicle && passages.contains(&loc) {
+                        if Some(who) == player_vehicle && sh.passage.is_none() && passages.contains(&loc) {
                             pass_to = sh.world.passages.get(&loc).cloned();
                         }
                         if Some(who) == player_vehicle && npc_locations.contains(&loc) && !sh.world.inactive.contains(&loc) {
@@ -4159,7 +4194,8 @@ impl Script {
             }
             let sh = &mut *sh;
             let personal = self.personal_rules(&sh.world.level_name);
-            let net_passing = !sh.world.remote.is_empty() && sh.passage.as_ref().is_some_and(|p| !p.immediate);
+            let passing = sh.passage.as_ref().is_some_and(|p| !p.immediate);
+            let net_passing = !sh.world.remote.is_empty() && passing;
             for t in sh.triggers.iter_mut() {
                 if t.state != State::Wait {
                     continue;
@@ -4191,6 +4227,7 @@ impl Script {
                         // Сеть: переезд уже идёт (сбор у выезда) — второй выезд не спрашивает: хост, подъехав к
                         // начавшему переезд гостю, иначе получал своё «Выехать?», и окно останавливало мир.
                         e if e.contains("LOCATION") && net_passing => false,
+                        e if e.contains("LOCATION") && passing && sh.world.find(obj).is_some_and(|loc| sh.world.passages.contains_key(&loc)) => false,
                         e if e.contains("LOCATION") => {
                             let mut hit = false;
                             if let Some(list) = sh.world.find(obj).and_then(|loc| location_events.get(&loc)) {
@@ -5285,6 +5322,38 @@ mod tests {
             }
         }
         assert_eq!(script.shared.borrow().report.fired.get("triggerExitToMap12"), Some(&1), "второе окно выезда");
+    }
+
+    #[test]
+    fn trailer_does_not_reopen_passage_after_answer() {
+        for answer in [1, 0] {
+            let (_, mut script) = r1m1();
+            let mut inside = HashSet::new();
+            script.exec("TakeQuest('d_FindBenInSouth_Quest') CompleteQuest('d_FindBenInSouth_Quest') GetPlayerVehicle():AttachTrailer('MolokovozTrailer')");
+            let (player, trailer, center, outside) = {
+                let sh = script.shared.borrow();
+                let player = sh.world.player_vehicle().unwrap();
+                let trailer = sh.world.trailers[&player];
+                let loc = sh.world.get(sh.world.find("ToR1M2").unwrap()).unwrap();
+                (player, trailer, loc.pos, loc.pos + Vec3::Z * (loc.radius + 50.0))
+            };
+            {
+                let mut sh = script.shared.borrow_mut();
+                sh.world.get_mut(player).unwrap().pos = outside;
+                sh.world.get_mut(trailer).unwrap().pos = outside;
+            }
+            settle(&mut script, &mut inside);
+            script.shared.borrow_mut().world.get_mut(player).unwrap().pos = center;
+            settle(&mut script, &mut inside);
+            assert!(script.waiting(), "окно должно появиться при въезде тягача");
+            script.answer(answer);
+            script.shared.borrow_mut().world.get_mut(trailer).unwrap().pos = center;
+            settle(&mut script, &mut inside);
+            assert!(!script.waiting(), "прицеп не должен снова открывать окно после ответа {answer}");
+            let sh = script.shared.borrow();
+            assert_eq!(sh.report.fired.get("triggerExitToMap12"), Some(&1));
+            assert_eq!(sh.passage.is_some(), answer == 1);
+        }
     }
 
     /// Шаги по 0,02 с, пока каждая локация не проверит въезд и выезд (`m_timeForNextCheck` — до 0,7 с).

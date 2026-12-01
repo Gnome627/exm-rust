@@ -360,12 +360,14 @@ struct Fade {
     /// тоже (№235: ступенью оно гасило прямой свет склонов `terrain_relight` в начале смены).
     map_sun: Vec3,
     shadow: f32,
+    sky_shadow: f32,
     /// Доля теней на солнечном свете моделей (`shadow_presence`) и накал фонарей (`lamp_glow`) в начале смены (№55).
     presence: f32,
     glow: f32,
     stars: f32,
     /// Погода в начале смены: если на ней сменилась погода (№279), дождь прежней стихает, новой — разгорается.
     kind: usize,
+    day_time: usize,
     t: f32,
 }
 
@@ -601,7 +603,7 @@ impl Weather {
             (true, s) => s,
             _ => 0.0,
         };
-        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), kind: self.current, t: 0.0 });
+        self.fade = Some(Fade { colors, sun: self.sun_dir(), map_sun: self.map_sun_dir(), shadow, sky_shadow: self.sky_shadow_transparency(), presence: self.shadow_presence(), glow: self.lamp_glow(), stars: self.stars_alpha(), kind: self.current, day_time: self.day_time, t: 0.0 });
         self.day_time = next;
         self.stale = true;
         self.update_colors();
@@ -615,6 +617,11 @@ impl Weather {
             return s.slots().2;
         }
         self.fade.as_ref().map_or(1.0, |f| f.share(self.current))
+    }
+
+    /// Исходная пара погоды и времени. У гостя цель перехода может смениться с приходом погоды хоста.
+    pub fn fade_from(&self) -> Option<(usize, usize)> {
+        self.fade.as_ref().map(|f| (f.kind, f.day_time))
     }
 
     /// Смена на весь цикл, если она идёт: соседние опоры и доля (рендер ставит по ним лайтмапы и облака).
@@ -845,6 +852,15 @@ impl Weather {
         }
     }
 
+    /// Прозрачность тени от неба в единицах ShadowTransparency, в том числе при погашенных солнечных тенях.
+    pub fn sky_shadow_transparency(&self) -> f32 {
+        if let Some(value) = self.mix(|kind, time| self.kinds[kind].shadow_transparency[time]) {
+            return value;
+        }
+        let value = self.kind().shadow_transparency[self.day_time];
+        self.fade.as_ref().map_or(value, |f| f.sky_shadow + (value - f.sky_shadow) * f.share(self.current))
+    }
+
     /// Горят ли фонари (`ai::UpdateLights`: когда погода гасит тени). У оригинала время суток сменяется ступенью, и
     /// фонари — вместе с ним; в плавной смене они зажигаются в её начале (смеркается сразу) и гаснут в конце (пока
     /// светает) — сила теней доходит до нуля только к концу перехода, и фонари полминуты не горели в темноте (№52).
@@ -1055,6 +1071,10 @@ mod tests {
         w.set_calm();
         w.update_day_time([2, 0, 10, 9, 2234]);
         let night = (w.color(SKY), w.sun_dir());
+        w.kinds[w.current].shadow_transparency[NIGHT] = 16.0;
+        w.kinds[w.current].shadow_transparency[SUNRISE] = 64.0;
+        assert!(!w.shadow().0);
+        assert_eq!(w.sky_shadow_transparency(), 16.0);
         assert!(!w.fade_day_time([2, 30, 10, 9, 2234]), "та же ночь — смены нет");
         assert!(w.fade_day_time([10, 0, 10, 9, 2234]));
         assert_eq!(w.day_time, SUNRISE);
@@ -1067,6 +1087,7 @@ mod tests {
         }
         let k = w.kind();
         let half = (night.0 * 255.0).lerp(k.colors[SKY][SUNRISE], 0.5) / 255.0;
+        assert!((w.sky_shadow_transparency() - 40.0).abs() < 1e-3);
         assert!((w.color(SKY) - half).length() < 1e-3, "на полпути {:?} ≠ {:?}", w.color(SKY), half);
         assert!((w.stars_alpha() - 0.5).abs() < 1e-3);
         assert!(w.sun_dir().y > night.1.y && w.sun_dir().y < w.sun.direction(SUNRISE).y);

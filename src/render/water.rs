@@ -154,7 +154,7 @@ impl WaterPass {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         globals: &wgpu::BindGroupLayout,
-        samples: u32,
+        (samples, rays): (u32, bool),
         game: &Game,
         level: &Level,
         reflection: &wgpu::TextureView,
@@ -210,7 +210,7 @@ impl WaterPass {
             ],
         });
         let (surface_pipeline, surf_pipeline) =
-            Self::pipelines(device, format, globals, &layout, samples, false);
+            Self::pipelines(device, format, globals, &layout, samples, rays);
         let key = |name: &str, default: &str| {
             level
                 .keys

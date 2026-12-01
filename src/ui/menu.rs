@@ -175,12 +175,13 @@ const GFX_SLOTS: [(&str, &str, &str); 11] = [
 /// (№307) — под объёмными облаками, флажок трассировки — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
-const INLINE_ROWS: [(&str, &str); 5] = [
+const INLINE_ROWS: [(&str, &str); 7] = [
     ("ShadowDist", "exm_filtering"),
     ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
     ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path"),
+    ("Halo", "exm_bloom"), ("ChromaticAberration", "exm_bloom"),
 ];
-const CHECK_ROWS: [&str; 7] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace"];
+const CHECK_ROWS: [&str; 9] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace", "Halo", "ChromaticAberration"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
@@ -188,7 +189,7 @@ const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 /// Строки `CHECK_ROWS` с одним флажком.
-const NO_SLIDER: [&str; 1] = ["RayTrace"];
+const NO_SLIDER: [&str; 3] = ["RayTrace", "Halo", "ChromaticAberration"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -1409,7 +1410,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing")), ("Halo", tr("gfx.halo")), ("ChromaticAberration", tr("gfx.chromatic_aberration"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1625,6 +1626,8 @@ impl Menu {
         }
         let ray_supported = crate::graphics::ray_tracing_supported();
         self.set_check(self.page_child(0, "checkRayTrace"), g.ray_traced());
+        self.set_check(self.page_child(0, "checkHalo"), g.halo);
+        self.set_check(self.page_child(0, "checkChromaticAberration"), g.chromatic_aberration);
         self.set_check(self.page_child(0, "checkVolClouds"), g.vol_clouds);
         for (name, enabled) in [
             ("checkRayTrace", ray_supported),
@@ -2542,6 +2545,8 @@ impl Menu {
                 self.update_fps_rows();
             }
             "checkGodRays" => self.settings.graphics.god_rays = on,
+            "checkHalo" => self.settings.graphics.halo = on,
+            "checkChromaticAberration" => self.settings.graphics.chromatic_aberration = on,
             "checkAo" => self.settings.graphics.ao = on,
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => {
@@ -4432,6 +4437,15 @@ mod tests {
         assert_eq!(m.ui.wnds[m.page_child(0, "lblGodRays").unwrap()].caption, format!("Сумеречные лучи: {}%", crate::graphics::GOD_RAYS_DEFAULT));
         m.step_slider(&game, "sliderGodRays", 0, 5);
         assert_eq!(m.settings.graphics.god_rays_power, crate::graphics::GOD_RAYS_DEFAULT + 5);
+        let halo = m.page_child(0, "checkHalo").unwrap();
+        let aberration = m.page_child(0, "checkChromaticAberration").unwrap();
+        assert_eq!(y(&m, "lblChromaticAberration"), y(&m, "lblHalo") + step);
+        assert!(m.settings.graphics.halo && m.settings.graphics.chromatic_aberration);
+        m.on_check(aberration, false);
+        assert!(m.settings.graphics.halo && !m.settings.graphics.chromatic_aberration);
+        m.on_check(aberration, true);
+        m.on_check(halo, false);
+        assert!(!m.settings.graphics.halo && m.settings.graphics.chromatic_aberration);
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 

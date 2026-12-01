@@ -26,6 +26,14 @@
 use crate::posteffects::Frame;
 
 const SHADER: &str = r#"
+struct Ghost {
+    // Положение RGB и масштаб изображения диафрагмы на сенсоре.
+    projection: vec4<f32>,
+    radiance: vec4<f32>,
+    // Высота луча на отражающей границе в долях её свободного радиуса.
+    barrel: vec4<f32>,
+};
+
 struct Params {
     // x — альфа размытия движения, y — блум (0/1), z — лист (0/1), w — сепия (0/1).
     on: vec4<f32>,
@@ -36,6 +44,11 @@ struct Params {
     sepia: vec4<f32>,
     // Шаг размытия в долях текстуры (x, y).
     step: vec4<f32>,
+    // UV солнца, сила гало, соотношение сторон.
+    sun_flare: vec4<f32>,
+    // Масштаб проекции из угловых координат в кадр (x).
+    sun_optics: vec4<f32>,
+    ghosts: array<Ghost, 3>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -43,6 +56,7 @@ struct Params {
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(3) var lin: sampler;
 @group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(5) var halo_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -59,6 +73,9 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 }
 
 const LUM = vec3<f32>(0.3, 0.59, 0.11);
+// Угловой радиус яркого ядра диска из sky.wgsl.
+const SUN_CORE_RADIUS = 0.016;
+const MAX_PUPIL_BLUR = 0.36;
 
 // `post_downsample_ps20`: уменьшенная копия и яркость за порогом в альфе.
 @fragment
@@ -68,6 +85,35 @@ fn fs_down(in: VsOut) -> @location(0) vec4<f32> {
     return clamp(vec4<f32>(c.rgb, a), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
+fn scene_peak(uv: vec2<f32>) -> f32 {
+    let c = textureSample(scene, lin, uv).rgb;
+    return max(c.r, max(c.g, c.b));
+}
+
+// Один пиксель хранит видимость диска. Сравниваем его с фоном вокруг, чтобы светлое небо само не давало блики.
+@fragment
+fn fs_halo_visibility() -> @location(0) vec4<f32> {
+    let uv = params.sun_flare.xy;
+    let aspect = vec2<f32>(params.sun_flare.w, 1.0);
+    let scale = params.sun_optics.x;
+    let field = (uv - vec2<f32>(0.5)) * aspect / scale;
+    let angular_scale = scale * (1.0 + dot(field, field));
+    let background = clamp(0.10 * angular_scale, 0.055, 0.16);
+    let dx = vec2<f32>(background / aspect.x, 0.0);
+    let dy = vec2<f32>(0.0, background);
+    let sky = 0.25 * (scene_peak(uv + dx) + scene_peak(uv - dx) + scene_peak(uv + dy) + scene_peak(uv - dy));
+    let radius = SUN_CORE_RADIUS * 0.875 * angular_scale;
+    var visible = 0.0;
+    // Девять выборок по диску вместо проверки одной точки: облако или край рельефа гасят блики постепенно.
+    for (var i = 0; i < 9; i++) {
+        let angle = f32(i) * 0.785398;
+        let offset = select(vec2<f32>(0.0), vec2<f32>(cos(angle), sin(angle)) * radius / aspect, i < 8);
+        let disc = scene_peak(uv + offset);
+        visible += smoothstep(0.76, 0.98, disc) * smoothstep(0.025, 0.13, disc - sky);
+    }
+    return vec4<f32>(visible / 9.0, 0.0, 0.0, 1.0);
+}
+
 // `post_blur_vs20`/`post_blur_ps20`: четыре соседа крестом поровну.
 @fragment
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
@@ -75,6 +121,44 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let c1 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(0.0, s.y)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(0.0, s.y)), 0.5);
     let c2 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(s.x, 0.0)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(s.x, 0.0)), 0.5);
     return mix(c1, c2, 0.5);
+}
+
+// По координате на сенсоре восстанавливаем луч на диафрагме и отражающей поверхности.
+fn ghost_pupil(pupil: vec2<f32>, reflection: vec2<f32>, blur: f32) -> f32 {
+    let radius = length(pupil);
+    let diaphragm = 1.0 - smoothstep(1.0 - blur, 1.0 + blur, radius);
+    let glass = 1.0 - smoothstep(0.86, 1.12, length(reflection));
+    return diaphragm * glass * (1.0 - 0.25 * min(radius * radius, 1.0));
+}
+
+fn lens_flare(uv: vec2<f32>) -> vec3<f32> {
+    let visible = textureLoad(halo_tex, vec2<i32>(0), 0).r;
+    if (visible == 0.0) { return vec3<f32>(0.0); }
+    let sensor = vec2<f32>(params.sun_flare.w, 1.0) / params.sun_optics.x;
+    let p = (uv - vec2<f32>(0.5)) * sensor;
+    let sun = (params.sun_flare.xy - vec2<f32>(0.5)) * sensor;
+    // Срез краем линзы проявляется раньше, с сохранением обычного виньетирования у края кадра.
+    // Поправка меняет только высоту луча для отсечения, центр и размер блика считаются по оптике.
+    let field = length(sun);
+    let clipping_field = mix(field, max(field, 0.80), 1.0 - exp(-16.0 * field));
+    let clip_sun = sun * (clipping_field / max(field, 0.0001));
+    var flux = vec3<f32>(0.0);
+    for (var i = 0; i < 3; i++) {
+        let ghost = params.ghosts[i];
+        // За границами изображения диафрагмы выборки RGB дают ноль.
+        let displacement = p - sun * ghost.projection.y;
+        let dispersion = max(abs(ghost.projection.x - ghost.projection.y), abs(ghost.projection.z - ghost.projection.y));
+        let extent = vec2<f32>((1.0 + MAX_PUPIL_BLUR) * abs(ghost.projection.w)) + abs(sun) * dispersion;
+        if (any(abs(displacement) > extent)) { continue; }
+        for (var ch = 0; ch < 3; ch++) {
+            let pupil = (p - sun * ghost.projection[ch]) / ghost.projection.w;
+            let reflection = pupil * ghost.barrel.x + clip_sun * ghost.barrel.y;
+            // Конечный размер солнца размывает границу его изображения в каждом отражении.
+            let blur = clamp(SUN_CORE_RADIUS * abs(ghost.projection[ch] / ghost.projection.w), 0.14, MAX_PUPIL_BLUR);
+            flux[ch] += ghost_pupil(pupil, reflection, blur) * ghost.radiance[ch];
+        }
+    }
+    return flux * visible * params.sun_flare.z;
 }
 
 fn sat(c: vec3<f32>) -> vec3<f32> {
@@ -89,6 +173,13 @@ fn r11(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(scene, lin, in.uv).rgb;
+    // Радиальный сдвиг растёт к углам. Центральная часть кадра остаётся резкой.
+    if (params.step.w > 0.0 && params.step.z == 0.0) {
+        let radial = in.uv - vec2<f32>(0.5);
+        let shift = radial * dot(radial, radial) * 0.015;
+        c.r = textureSample(scene, lin, in.uv + shift).r;
+        c.b = textureSample(scene, lin, in.uv - shift).b;
+    }
     if (params.on.x > 0.0) {
         c = sat(mix(c, textureSample(history, lin, in.uv).rgb, params.on.x));
     }
@@ -102,6 +193,13 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         r = r11(c * params.bloom.x + r);
         let glow = r11(vec3<f32>(2.0 * params.bloom.z * b.a));
         c = sat(r + glow);
+    }
+    if (params.sun_flare.z > 0.0) {
+        let flux = lens_flare(in.uv);
+        // Суммирование света с мягким ограничением светов в готовом кадре.
+        let linear = c * c;
+        let headroom = 1.0 - linear;
+        c = sqrt(linear + headroom * flux / (headroom + flux + 0.12));
     }
     if (params.on.z > 0.0) {
         c = sat(mix(c, params.mask.rgb, params.mask.a));
@@ -150,12 +248,14 @@ impl Small {
 }
 
 pub struct PostPass {
+    halo_visibility: wgpu::RenderPipeline,
+    halo: wgpu::TextureView,
     down: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Числа сведения, выборки ярких и четырёх размытий: шесть мест по `SLOT` байт, пишутся одной записью за кадр.
+    /// Числа проходов: места по `SLOT` байт, пишутся одной записью за кадр.
     params: wgpu::Buffer,
     format: wgpu::TextureFormat,
     size: (u32, u32),
@@ -167,8 +267,7 @@ pub struct PostPass {
     fresh: bool,
     /// Когда история записана последний раз (`Frame::now`, мс).
     written: Option<u32>,
-    /// Группы привязок: выборка ярких, четыре размытия, сведение и запись истории с прошлой историей 0 или 1. Меняются
-    /// только с целями.
+    /// Группы привязок для блума, сведения, истории и гало. Меняются только с целями.
     binds: Vec<wgpu::BindGroup>,
 }
 
@@ -189,6 +288,7 @@ impl PostPass {
                 tex(2),
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                tex(5),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -206,8 +306,10 @@ impl PostPass {
             })
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 7, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 8, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         PostPass {
+            halo_visibility: pipeline("fs_halo_visibility"),
+            halo: texture(device, "post sun visibility", format, 1, 1),
             down: pipeline("fs_down"),
             blur: pipeline("fs_blur"),
             compose: pipeline("fs_compose"),
@@ -239,11 +341,12 @@ impl PostPass {
             binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[pass % 2], 2 + pass as u64));
         }
         for h in 0..2 {
-            binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 0));
+            binds.push(self.bind(device, &self.halo, &s.history[h], &s.bloom[0], 0));
         }
         for h in 0..2 {
             binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 6));
         }
+        binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[0], 7));
         self.binds = binds;
     }
 
@@ -255,16 +358,17 @@ impl PostPass {
         self.rebind(device);
     }
 
-    fn bind(&self, device: &wgpu::Device, scene: &wgpu::TextureView, history: &wgpu::TextureView, bloom: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
+    fn bind(&self, device: &wgpu::Device, halo: &wgpu::TextureView, history: &wgpu::TextureView, bloom: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.scene) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(history) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(80) }) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(SLOT) }) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(halo) },
             ],
         })
     }
@@ -282,10 +386,10 @@ impl PostPass {
         pass.draw(0..3, 0..1);
     }
 
-    /// Кадр из `scene` — с постэффектами `frame` в `target`. `bloom_level` — `g_postEffectBloom` (1 — блум в четверть
-    /// экрана, иначе в половину). Без размытия движения история не пишется — в следующий раз её альфа не берётся.
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, bloom_level: u32) {
-        let div = if bloom_level == 1 { 4 } else { 2 };
+    /// Кадр из `scene` с графическими и сценарными постэффектами в `target`.
+    /// Без размытия движения история не пишется — в следующий раз её альфа не берётся.
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, frame: &Frame, graphics: &crate::graphics::Graphics, sun_flare: [f32; 4], sensor_scale: f32) {
+        let div = if graphics.bloom == 1 { 4 } else { 2 };
         if div != self.small.div {
             self.small = Small::new(device, self.format, self.size, div);
             self.fresh = false;
@@ -303,17 +407,20 @@ impl PostPass {
         };
         let on = [blur_alpha, bloom_on, frame.mask.is_some() as u8 as f32, sepia_on];
         // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`),
-        // 6 — история (только смешивание с прошлой).
-        let mut slots = [[[0.0f32; 4]; 16]; 7];
+        // 6 — история, 7 — оценка видимости солнца.
+        let mut slots = [[[0.0f32; 4]; 16]; 8];
         let width = frame.bloom.map_or(0.0, |bl| bl.width);
         for (i, slot) in slots.iter_mut().enumerate() {
             let w = width + 0.25 + i.saturating_sub(2) as f32;
             let step = match i {
                 2..=5 => [w / self.size.0 as f32, w / self.size.1 as f32, 0.0, 0.0],
                 6 => [0.0, 0.0, 1.0, 0.0],
-                _ => [0.0; 4],
+                _ => [0.0, 0.0, 0.0, graphics.chromatic_aberration as u8 as f32],
             };
-            slot[..5].copy_from_slice(&[on, b, mask, sepia, step]);
+            slot[..7].copy_from_slice(&[on, b, mask, sepia, step, sun_flare, [sensor_scale, 0.0, 0.0, 0.0]]);
+        }
+        if sun_flare[2] > 0.0 {
+            slots[0][7..].copy_from_slice(super::lens::ghosts().as_flattened());
         }
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&slots));
         let (prev, next) = (self.current, 1 - self.current);
@@ -323,6 +430,9 @@ impl PostPass {
             for pass in 0..4 {
                 Self::quad(encoder, "post bloom blur", &self.small.bloom[1 - pass % 2], &self.blur, &self.binds[1 + pass]);
             }
+        }
+        if sun_flare[2] > 0.0 {
+            Self::quad(encoder, "post sun visibility", &self.halo, &self.halo_visibility, &self.binds[9]);
         }
         let bind = &self.binds[5 + prev];
         Self::quad(encoder, "post compose", target, &self.compose, bind);

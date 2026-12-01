@@ -1641,7 +1641,7 @@ impl Unit {
             return;
         }
         if self.hull0.is_empty() {
-            self.hull0 = physics.car_boxes(&self.car);
+            self.hull0 = physics.car_boxes(&self.car).collect();
         }
         for &(h, part, center, half) in &self.hull0 {
             let Some(p) = self.parts.get(part) else { continue };
@@ -1715,7 +1715,7 @@ impl Unit {
         // тормозит на ходу, `STAND1` — стоит; сменилось — эффекты и анимация заново.
         if !self.dead {
             let v = physics.car_velocity(&self.car);
-            let a = if self.car.brake <= self.car.self_braking() + 0.000_1 {
+            let a = if !self.car.is_braking() {
                 crate::anim::MOVE1
             } else if v.length_squared() >= 0.1 {
                 crate::anim::MOVE2
@@ -1854,6 +1854,10 @@ impl Unit {
                 Fate::Gone => hidden,
             };
             renderer.set_dynamic(handle, at);
+        }
+        if !self.hidden && !self.gone && renderer.vehicle_sky_enabled() {
+            let handles = self.parts.iter().chain(&self.wheels).filter(|p| p.attached()).filter_map(|p| p.handle);
+            renderer.add_vehicle_sky(self.car.body().into_raw_parts(), chassis, handles);
         }
         if std::mem::take(&mut self.look_dirty) {
             self.look = std::sync::Arc::new(self.make_look(game));
@@ -2215,7 +2219,7 @@ struct Composite {
 struct CompositeMember {
     body: physics::RigidBodyHandle,
     bone: usize,
-    geom: Mat4,
+    bone_from_body: Mat4,
     mass: f32,
     off: bool,
     lost: bool,
@@ -2730,6 +2734,8 @@ pub struct Drive {
     /// Части прогона (`--part`): машина игрока из реестра получает их при первой пересборке. У загрузки сейва части
     /// нужны только для сборки машины боя — объекты в реестре уже из сейва (`forget_outfit`).
     outfit_parts: Vec<(String, String)>,
+    /// Явный `--vehicle` переносит в реестр весь собранный комплект.
+    replace_outfit: bool,
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
     pub spawned_cars: u32,
@@ -3176,6 +3182,7 @@ impl Drive {
             drop_velocity: HashMap::new(),
             pick_ups: Vec::new(),
             outfit_parts: outfit.parts.clone(),
+            replace_outfit: outfit.vehicle.is_some(),
             drone_paths: HashMap::new(),
             placed: 0,
             spawned_cars: 0,
@@ -4695,7 +4702,7 @@ impl Drive {
             self.hit_kinds[match hit {
                 physics::Hit::World(_) => 0,
                 physics::Hit::Placement(_) => 1,
-                physics::Hit::Breakable(_) => 2,
+                physics::Hit::Breakable(_) | physics::Hit::ScriptedBreakable(_) => 2,
                 physics::Hit::Car(_) => 3,
             }] += 1;
         }
@@ -4723,6 +4730,15 @@ impl Drive {
             physics::Hit::Breakable(index) => {
                 if !matches!(shot.who, Who::Turret(_)) {
                     self.breakable_wave(game, level, index);
+                }
+            }
+            physics::Hit::ScriptedBreakable(id) => {
+                if !matches!(shot.who, Who::Turret(_)) {
+                    if let Some((proto, at)) = self.scripted_breakable_at(id) {
+                        if let Some(blast) = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())) {
+                            self.waves.push(Wave { at, blast, attacker: None, gun: None });
+                        }
+                    }
                 }
             }
             physics::Hit::Car(collider) => {
@@ -4777,6 +4793,11 @@ impl Drive {
             physics::Hit::Car(_) => format!("ET_PS_{e}VEHICLEEXPLOSION"),
             physics::Hit::Breakable(index) => {
                 let t = game.prototype_attr(&level.placements[*index].prototype, "EffectType").unwrap_or("").trim();
+                format!("ET_PS_{e}{t}HIT")
+            }
+            physics::Hit::ScriptedBreakable(id) => {
+                let proto = self.scripted_breakable_at(*id).map(|(proto, _)| proto);
+                let t = proto.as_deref().and_then(|p| game.prototype_attr(p, "EffectType")).unwrap_or("").trim();
                 format!("ET_PS_{e}{t}HIT")
             }
         };
@@ -4859,6 +4880,13 @@ impl Drive {
                     let dist = level.placements[index].pos.distance(at);
                     self.hurt_turret(level, target, blast.damage_at(dist) / parts, attacker, true);
                 }
+                physics::Hit::ScriptedBreakable(id) => {
+                    let Some((proto, pos)) = self.scripted_breakable_at(id) else { continue };
+                    let threshold = game.prototype_f32(&proto, "CriticalHitEnergy").unwrap_or(0.0);
+                    if blast.force_at(pos.distance(at)) > game.config_f32("ai_bo_activate_coeff", 0.01) * threshold {
+                        self.scripted_breaks.push((id, true));
+                    }
+                }
                 physics::Hit::World(_) => {}
             }
         }
@@ -4892,7 +4920,7 @@ impl Drive {
         let cars: Vec<(physics::RigidBodyHandle, bool, Vec<physics::WheelTouch>)> = std::iter::once(&self.player)
             .chain(self.others.iter())
             .filter(|u| !u.dead && !u.hidden)
-            .map(|u| (u.car.body(), u.car.brake > u.car.self_braking() + 0.000_1, self.physics.wheel_touches(&u.car)))
+            .map(|u| (u.car.body(), u.car.is_braking(), self.physics.wheel_touches(&u.car)))
             .collect();
         let wet = self.water_splashes(level);
         // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
@@ -7925,19 +7953,7 @@ impl Drive {
         let (Some(w), Some(script)) = (self.weather.as_mut(), self.script.as_ref()) else { return };
         let mut sh = script.shared.borrow_mut();
         let sh = &mut *sh;
-        // Сеть: погода хоста (итог сюжета) у гостя — как у хоста.
-        if let Some(i) = sh.net_weather.take().filter(|&i| i != w.current) {
-            // Посреди плавной смены (смена погоды хоста, №279) — без сброса перехода.
-            if w.fade() < 1.0 {
-                w.switch(i);
-            } else {
-                w.set_active(i);
-                w.update_day_time(sh.world.time.list());
-                self.post_asks.extend(w.post_asks());
-            }
-            self.smooth_posted = None;
-            println!("погода хоста: {}", w.kind().name);
-        }
+        let host_weather = sh.net_weather.take();
         for ask in std::mem::take(&mut sh.weather) {
             if let Some(i) = ask {
                 w.set_active(i);
@@ -8000,7 +8016,19 @@ impl Drive {
             self.smooth_posted = None;
             println!("t={:.1} с: опции времени суток: динамическая {}, постоянная {} — {}", self.clock, mode.0, mode.1, ["восход", "день", "закат", "ночь"][w.day_time]);
         }
-        if dynamic && w.fade_day_time(sh.world.time.list()) {
+        let day_changed = dynamic && w.fade_day_time(sh.world.time.list());
+        // Часы и новая погода могут прийти одним сетевым сообщением. Переход уже хранит прежние время и погоду.
+        if let Some(i) = host_weather.filter(|&i| i != w.current) {
+            if w.fade_from().is_some() || w.smooth().is_some() {
+                w.switch(i);
+            } else {
+                w.set_active(i);
+                self.post_asks.extend(w.post_asks());
+            }
+            self.smooth_posted = None;
+            println!("погода хоста: {}", w.kind().name);
+        }
+        if day_changed {
             // Смена погоды в плавной смене: переход уже начат от того, что видно, — к новой погоде.
             if roll && w.smooth().is_none() && w.roll(&mut sh.rand) {
                 println!("t={:.1} с: смена погоды: {}", self.clock, w.kind().name);
@@ -8096,7 +8124,10 @@ impl Drive {
             // Плавная смена времени суток (сеть): прежние лайтмап и облака остаются для смешивания.
             let fading = w.fade() < 1.0;
             if let Some(path) = w.lightmap(&level.dir) {
-                if fading {
+                if let Some((kind, day)) = w.fade_from().filter(|_| fading) {
+                    if let Some(from) = w.lightmap_at(&level.dir, kind, day) {
+                        renderer.set_lightmap(&from);
+                    }
                     renderer.fade_lightmap(&path);
                 } else {
                     renderer.set_lightmap(&path);
@@ -8125,6 +8156,7 @@ impl Drive {
             map_sun: w.map_sun_dir(),
             shadows,
             shadow_transparency,
+            sky_shadow_transparency: w.sky_shadow_transparency(),
             fog_reduce: w.fog_reduce(),
             clouds_offset: w.clouds_drawn(self.physics.render_alpha),
             stars: w.stars_alpha(),
@@ -8250,6 +8282,10 @@ impl Drive {
                 // Скин пустышки — `SetSkin` скрипта (`CreateNewDummyObject(…, skin)`: Феликс 1, отец 2).
                 if let Some(handle) = renderer.add_dynamic_look(game, &model, skin, 0) {
                     renderer.set_dynamic(handle, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    let state = shared.borrow().world.walkers.get(&id).filter(|w| w.dead.is_none()).map(|w| w.state);
+                    if let Some(state) = state.filter(|&s| s != crate::walkers::WalkState::Stand) {
+                        renderer.set_dynamic_action(game, handle, state.action(), true);
+                    }
                     if game.prototype_attr(&proto, "Class") == Some("Submarine") {
                         renderer.set_dynamic_next(handle, 0, None);
                         renderer.set_dynamic_next(handle, 1, None);
@@ -8259,7 +8295,7 @@ impl Drive {
                 // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
                 // его находят.
                 if game.prototype_attr(&proto, "Class") == Some("BreakableObject") {
-                    let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    let colliders = self.physics.add_scripted_breakable(game, id, &proto, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.scripted_breakables.insert(id, (model.clone(), colliders));
                 } else if !matches!(game.prototype_attr(&proto, "Class"), Some("PhysicUnit" | "Submarine")) {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
@@ -8990,6 +9026,7 @@ impl Drive {
         }
         self.unit_sync_prof[4] += reshape_started.elapsed().as_secs_f64();
         renderer.clear_decals();
+        renderer.clear_vehicle_sky();
         self.player.sync(game, &self.physics, renderer, &mut rand, &mut self.unit_sync_prof);
         // Куб окружения динамических отражений (№208) — над машиной игрока, без неё самой.
         let probe = self.physics.car_transform(&self.player.car).w_axis.truncate() + Vec3::Y * 1.5;
@@ -9917,7 +9954,6 @@ impl Drive {
             renderer.set_dynamic_next(h, logic.props.action_block, None);
             renderer.set_dynamic_next(h, logic.props.action_die, None);
             renderer.set_dynamic_next(h, crate::anim::ATTACK2, Some(crate::anim::ATTACK2));
-            renderer.set_dynamic_action(game, h, crate::anim::ATTACK2, true);
         }
         let place = Mat4::from_rotation_translation(rot, pos);
         let gun = platform_gam.load_point("LP_GUN").map(|m| place * m);
@@ -9956,14 +9992,21 @@ impl Drive {
             }
             logic.effects = effects;
             if let Some(h) = arm_handle {
-                renderer.set_dynamic_action(game, h, arm_action, true);
-                renderer.set_dynamic_elapsed(h, arm_elapsed);
-                if !effects {
+                if effects {
+                    renderer.set_dynamic_action(game, h, arm_action, true);
+                } else {
+                    // Boss02Arm::_SetCustomNodeAction: при выключенных эффектах восстанавливается только анимация.
                     renderer.set_dynamic_effect_actions(game, h, &[crate::anim::DEATH2]);
+                    renderer.set_dynamic_anim_action(h, arm_action, true);
                 }
+                renderer.set_dynamic_elapsed(h, arm_elapsed);
             }
             if let Some(h) = handle {
-                renderer.set_dynamic_action(game, h, action, true);
+                if dead {
+                    renderer.set_dynamic_anim_action(h, action, true);
+                } else {
+                    renderer.set_dynamic_action(game, h, action, true);
+                }
                 renderer.set_dynamic_elapsed(h, elapsed);
             }
         } else if dead {
@@ -9978,15 +10021,20 @@ impl Drive {
             if let Some(c) = logic.container.take() {
                 shared.borrow_mut().world.remove(c);
             }
-        } else if let Some(c) = container {
-            match platform_gam.load_point("LP_LOAD01") {
-                Some(m) => {
-                    let (_, r, t) = (place * m).to_scale_rotation_translation();
-                    if let Some(e) = shared.borrow_mut().world.get_mut(c) {
-                        (e.pos, e.rot) = (t, r);
+        } else {
+            if let Some(h) = arm_handle {
+                renderer.set_dynamic_action(game, h, arm_action, true);
+            }
+            if let Some(c) = container {
+                match platform_gam.load_point("LP_LOAD01") {
+                    Some(m) => {
+                        let (_, r, t) = (place * m).to_scale_rotation_translation();
+                        if let Some(e) = shared.borrow_mut().world.get_mut(c) {
+                            (e.pos, e.rot) = (t, r);
+                        }
                     }
+                    None => println!("Error: LoadPoint not found: LP_LOAD01 for model '{platform_model}'"),
                 }
-                None => println!("Error: LoadPoint not found: LP_LOAD01 for model '{platform_model}'"),
             }
         }
         if let Some(h) = handle {
@@ -10749,17 +10797,16 @@ impl Drive {
         let world = Mat4::from_rotation_translation(rot, pos);
         let bone_at = |b: usize| pose.get(b).copied().unwrap_or(Mat4::IDENTITY);
         let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
-        let coeff = if as_rope { ragdoll::ROPE_MASS_SIZE } else { ragdoll::BODY_MASS_SIZE };
         let mut members = Vec::new();
         for i in 0..gam.hier_geoms.len() {
             let (bone, geom, size) = ragdoll::geom_offset(&gam, i);
             let solid = !(as_rope && !ragdoll::has_parent(&gam, bone));
-            let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, coeff, solid, true);
+            let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, as_rope, solid, true);
             members.push((body, true));
         }
         let extras: Vec<(usize, physics::RigidBodyHandle)> = ragdoll::roots(&gam)
             .into_iter()
-            .map(|r| (r, self.physics.spawn_ragdoll_member(Mat4::from_translation((world * bone_at(r)).w_axis.truncate()), Vec3::splat(0.1), 1.0, 1.0, false, false)))
+            .map(|r| (r, self.physics.spawn_ragdoll_member(Mat4::from_translation((world * bone_at(r)).w_axis.truncate()), Vec3::splat(0.1), 1.0, as_rope, false, false)))
             .collect();
         for (i, &(member, _)) in members.iter().enumerate() {
             let (bone, geom, _) = ragdoll::geom_offset(&gam, i);
@@ -10930,24 +10977,23 @@ impl Drive {
     /// (и у опор статики); на убранном объекте конец свободен. Уже оборванные провода, висевшие на этом объекте как на
     /// мире, переходят на его тело (`ReattachExternalJoint`).
     fn break_ropes(&mut self, game: &Game, level: &Level, renderer: &mut Renderer, placement: usize, keep_end: bool) {
-        let name = level.placements[placement].object.clone();
+        let p = &level.placements[placement];
+        let name = &p.object;
         if name.is_empty() {
             return;
         }
         let body = if keep_end { self.physics.breakable_body(placement) } else { None };
         for rope in self.rope_links.remove(&name.to_ascii_lowercase()).unwrap_or_default() {
             let Some(r) = self.ragdolls.iter().position(|x| x.id == rope) else { continue };
-            // Шарнир на мире: последний такой после первого, иначе первый (у оригинала флаг первого не проверяется).
-            let rg = &self.ragdolls[r];
-            let Some(&(joint, at, _, _)) = rg.externals.iter().skip(1).rev().find(|e| e.3).or(rg.externals.first()) else { continue };
-            let k = rg.externals.iter().position(|e| e.0 == joint).unwrap_or(0);
-            let lp = rg.externals[k].2.clone();
-            let Some(member) = rg.model.bones.iter().position(|b| b.name.eq_ignore_ascii_case(&lp)).and_then(|b| rg.model.hier_geoms.iter().position(|(_, x)| *x as usize == b)).map(|i| rg.members[i].0) else { continue };
-            self.physics.remove_joint(joint);
-            let new = self.physics.ball_joint(body, member, at);
-            self.ragdolls[r].externals[k].0 = new;
+            // В сейве оба конца могут стать креплениями к миру. Переносим ближний к этому столбу конец.
+            let Some(end) = self.ragdolls[r].externals.iter_mut().filter(|e| e.3)
+                .min_by(|a, b| a.1.distance_squared(p.pos).total_cmp(&b.1.distance_squared(p.pos))) else { continue };
+            if let Some(new) = body.and_then(|body| self.physics.reattach_ball_joint(end.0, body)) {
+                end.0 = new;
+                end.3 = false;
+            }
         }
-        let wires: Vec<usize> = (0..level.wires.len()).filter(|w| !self.broken_wires.contains(w) && level.wires[*w].posts.iter().any(|p| p.0.eq_ignore_ascii_case(&name))).collect();
+        let wires: Vec<usize> = (0..level.wires.len()).filter(|w| !self.broken_wires.contains(w) && level.wires[*w].posts.iter().any(|p| p.0.eq_ignore_ascii_case(name))).collect();
         for w in wires {
             let wire = &level.wires[w];
             let Some(model) = wire.broken_model.clone() else { continue };
@@ -10958,7 +11004,7 @@ impl Drive {
             let Some(r) = self.spawn_ragdoll(game, renderer, "brokenRope", &model, None, Mat4::from_rotation_translation(p.rot, p.pos), 1.0, p.scale.z, true, None) else { continue };
             let id = self.ragdolls[r].id;
             for (j, (post, at)) in wire.posts.iter().enumerate() {
-                let this = post.eq_ignore_ascii_case(&name);
+                let this = post.eq_ignore_ascii_case(name);
                 if this && !keep_end {
                     continue;
                 }
@@ -11015,7 +11061,7 @@ impl Drive {
                 }
                 if let Some((model, colliders)) = self.scripted_breakables.get_mut(&id) {
                     self.physics.remove_colliders(colliders);
-                    *colliders = self.physics.add_switchable_solid(game, model, at);
+                    *colliders = self.physics.add_scripted_breakable(game, id, &e.prototype, model, at);
                 }
                 // Твёрдая пустышка поехала: её геометрия переходит с неподвижного мира на своё кинематическое тело.
                 if let Some(&body) = self.moving_solids.get(&id) {
@@ -11145,7 +11191,6 @@ impl Drive {
             return None;
         };
         let (_, rot, pos) = world.to_scale_rotation_translation();
-        let world = Mat4::from_rotation_translation(rot, pos);
         let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
         let mut members = Vec::new();
         for (g, bone) in &gam.hier_geoms {
@@ -11157,12 +11202,14 @@ impl Drive {
             let geom = Mat4::from_rotation_translation(r, Vec3::from(g.translation));
             let size = Vec3::from(g.sizes);
             let share = size.x * size.y * size.z / total * mass;
+            let bone_world = world * bone_pose;
+            let (scale, rotation, position) = (bone_world * geom).to_scale_rotation_translation();
+            let body_world = Mat4::from_rotation_translation(rotation, position);
             if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
-                let at = (world * bone_pose * geom).w_axis;
-                println!("  обломок кости {bone} ({}): {:.1} {:.1} {:.1}", gam.bones.get(bone).map_or("", |b| b.name.as_str()), at.x, at.y, at.z);
+                println!("  обломок кости {bone} ({}): {:.1} {:.1} {:.1}, масштаб {:.2?}", gam.bones.get(bone).map_or("", |b| b.name.as_str()), position.x, position.y, position.z, scale);
             }
-            let body = self.physics.spawn_member(world * bone_pose * geom, size * 0.5, share);
-            members.push(CompositeMember { body, bone, geom, mass: share, off: false, lost: false });
+            let body = self.physics.spawn_member(body_world, size * scale.abs() * 0.5, share);
+            members.push(CompositeMember { body, bone, bone_from_body: body_world.inverse() * bone_world, mass: share, off: false, lost: false });
         }
         let id = match id {
             Some(id) => id,
@@ -11232,7 +11279,7 @@ impl Drive {
                     self.physics.set_body_enabled(m.body, false);
                 }
                 if let Some(w) = world.get_mut(m.bone) {
-                    *w = Some(at * m.geom.inverse());
+                    *w = Some(at * m.bone_from_body);
                 }
 
                 if !m.lost {
@@ -11299,7 +11346,10 @@ impl Drive {
         if let Some(t) = left {
             rt.set("DeadTimer", format!("{t:.3}")).set("TestVisibility", c.test_visibility as i32);
         }
-        let (_, rot, pos) = c.origin.to_scale_rotation_translation();
+        let (scale, rot, pos) = c.origin.to_scale_rotation_translation();
+        if !scale.abs_diff_eq(Vec3::ONE, 1e-5) {
+            rt.set("InitialNodeScale", v(scale));
+        }
         rt.set("Enabled", 1)
             .set("ModelName", &c.model_name)
             .set("Mass", format!("{:.3}", c.mass))
@@ -11322,7 +11372,7 @@ impl Drive {
         let vec = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 3).map(|v| Vec3::new(v[0], v[1], v[2]));
         let quat = |k: &str| rt.attr_floats(k).filter(|v| v.len() >= 4).map(|v| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize());
         let Some(model) = rt.attr("ModelName").map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else { return false };
-        let origin = Mat4::from_rotation_translation(quat("InitialNodeRot").unwrap_or(Quat::IDENTITY), vec("InitialNodePos").unwrap_or_default());
+        let origin = Mat4::from_scale_rotation_translation(vec("InitialNodeScale").unwrap_or(Vec3::ONE), quat("InitialNodeRot").unwrap_or(Quat::IDENTITY), vec("InitialNodePos").unwrap_or_default());
         let Some(c) = self.spawn_composite(game, renderer, &model, None, origin, rt.attr_f32("Mass").unwrap_or(1.0), Some(id)) else { return false };
         let bodies: Vec<physics::RigidBodyHandle> = self.composites[c].members.iter().map(|m| m.body).collect();
         for (i, body) in bodies.into_iter().enumerate() {
@@ -11363,6 +11413,12 @@ impl Drive {
             self.net_op_placement(ev.placement, ev.removed);
             self.set_breakable_state(game, level, renderer, ev);
         }
+        for id in self.physics.take_scripted_rams() {
+            if let Some((proto, _)) = self.scripted_breakable_at(id) {
+                let explosive = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())).is_some();
+                self.scripted_breaks.push((id, explosive));
+            }
+        }
         for (id, destroyed) in std::mem::take(&mut self.scripted_breaks) {
             self.break_scripted(game, renderer, id, destroyed);
         }
@@ -11392,7 +11448,8 @@ impl Drive {
         }
         if b.destroyable {
             renderer.set_placement(ev.placement, hidden);
-            let c = model(if ev.removed { "DestroyedModel" } else { "BrokenModel" }).and_then(|m| self.spawn_composite(game, renderer, &m, None, place, b.mass, None));
+            let scaled_place = place * Mat4::from_scale(p.scale);
+            let c = model(if ev.removed { "DestroyedModel" } else { "BrokenModel" }).and_then(|m| self.spawn_composite(game, renderer, &m, None, scaled_place, b.mass, None));
             if let (Some(c), Some((at, force))) = (c, ev.cause) {
                 self.composite_impulse(c, at, force);
             }
@@ -11430,13 +11487,19 @@ impl Drive {
         }
     }
 
-    /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта (`CreateNewObject`: его твёрдая модель — не ломаемое
-    /// тело). Уничтожимый уходит из мира (`Remove`) и сменяется обломками — `BrokenModel` или `DestroyedModel`, с
+    fn scripted_breakable_at(&self, id: i32) -> Option<(String, Vec3)> {
+        let sh = self.script.as_ref()?.shared.borrow();
+        let e = sh.world.get(id).filter(|e| e.alive)?;
+        Some((e.prototype.clone(), e.pos))
+    }
+
+    /// Смена состояния ломаемого объекта из скрипта. Уничтожимый уходит из мира (`Remove`)
+    /// и сменяется обломками — `BrokenModel` или `DestroyedModel`, с
     /// `BreakEffect`, убранный — и со своей волной; неуничтожимый убранный просто уходит. Сорвать неуничтожимый объект из
     /// скрипта нельзя: таких в данных нет.
     fn break_scripted(&mut self, game: &Game, renderer: &mut Renderer, id: i32, destroyed: bool) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
-        let Some((proto, pos, rot)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.pos, e.rot)) else { return };
+        let Some((proto, name, pos, rot, scale)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.name.clone(), e.pos, e.rot, e.scale)) else { return };
         let destroyable = game.prototype_f32(&proto, "Destroyable").unwrap_or(0.0) > 0.0;
         if !destroyed && !destroyable {
             return;
@@ -11449,13 +11512,14 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         shared.borrow_mut().world.remove(id);
+        self.dead_names.push(name);
         if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
             println!("ломаемый из скрипта {id} ({proto}): {} уничтожимый {destroyable}", if destroyed { "убран" } else { "сорван" });
         }
         if !destroyable {
             return;
         }
-        let place = Mat4::from_rotation_translation(rot, pos);
+        let place = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos);
         let model = game.prototype_attr(&proto, if destroyed { "DestroyedModel" } else { "BrokenModel" }).map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty());
         if let Some(m) = model {
             self.spawn_composite(game, renderer, &m, None, place, game.prototype_f32(&proto, "Mass").unwrap_or(1.0), None);
@@ -11957,6 +12021,7 @@ impl Drive {
     /// снимала с частей аффиксы, свойства и прочность.
     pub fn forget_outfit(&mut self) {
         self.outfit_parts.clear();
+        self.replace_outfit = false;
     }
 
     /// Игрок пересел в машину боя `others[k]` (`Player::AddChild` существующей машины): юниты меняются местами — новая
@@ -12040,14 +12105,14 @@ impl Drive {
         let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
         let mut sh = script.shared.borrow_mut();
         let w = &mut sh.world;
+        let replace = std::mem::take(&mut self.replace_outfit);
+        let registered = w.parts_of(v);
+        if let Some(e) = w.get_mut(v) {
+            e.prototype = self.player.prototype.clone();
+        }
         // Части уже в реестре (сейв, машина игрока из сцены карты): машина боя пересоберётся по ним — с прочностью,
         // патронами, здоровьем и баком из реестра. Части прогона (`--part`) встают и в реестр.
-        if !w.parts_of(v).is_empty() {
-            // Машина прогона (`--vehicle`): мировой объект — того же прототипа, иначе пересборка из реестра
-            // вернёт машину сцены и потеряет гнёзда (например, бортовые орудия Урала на месте Жука).
-            if let Some(e) = w.get_mut(v) {
-                e.prototype = self.player.prototype.clone();
-            }
+        if !replace && !registered.is_empty() {
             for (slot, proto) in std::mem::take(&mut self.outfit_parts) {
                 let obj = w.create(&proto);
                 if let Some(old) = w.set_part(v, &slot, Some(obj)) {
@@ -12057,9 +12122,7 @@ impl Drive {
             w.parts_changed.insert(v);
             return;
         }
-        if let Some(e) = w.get_mut(v) {
-            e.prototype = self.player.prototype.clone();
-        }
+        self.outfit_parts.clear();
         let mut seen = HashSet::new();
         for p in &self.player.parts {
             if p.slot.is_empty() || p.prototype.is_empty() || !seen.insert(p.slot.to_ascii_uppercase()) {
@@ -12073,7 +12136,16 @@ impl Drive {
                     e.health = Some((now, max));
                 }
             }
-            w.set_part(v, &p.slot, Some(obj));
+            if let Some(old) = w.set_part(v, &p.slot, Some(obj)) {
+                w.remove(old);
+            }
+        }
+        // У новой машины могут отсутствовать гнёзда прежней. Кузов в общем гнезде уже заменён, чтобы
+        // склад перенёс содержимое напрямую при `set_part`.
+        for slot in registered.keys().filter(|s| !seen.contains(&s.to_ascii_uppercase())) {
+            if let Some(old) = w.set_part(v, slot, None) {
+                w.remove(old);
+            }
         }
         // Склад уже по кузову, а машина собрана такой — пересобирать нечего.
         w.parts_changed.remove(&v);

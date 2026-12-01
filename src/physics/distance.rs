@@ -82,6 +82,26 @@ mod tests {
     }
 
     #[test]
+    fn point_vehicle_steers_right_in_the_direction_of_travel() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Traktor01").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        for throttle in [1.0, -1.0] {
+            let mut p = Physics::new(&terrain);
+            let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+            p.refresh_queries(true);
+            p.set_body_updating(car.body, false);
+            car.pilot = Some(Input { throttle, steer: 0.5, ..Default::default() });
+            for _ in 0..60 {
+                p.step(&mut [], &mut [&mut car]);
+            }
+            let nose = p.car_transform(&car).z_axis.truncate();
+            assert!(nose.x * throttle > 0.02, "ход {throttle}: нос повернул в неверную сторону: {nose}");
+            assert!(p.car_velocity(&car).x > 0.05, "ход {throttle}: машина ушла влево");
+        }
+    }
+
+    #[test]
     fn point_tractor_keeps_trailer_and_restores_entire_family() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
         let terrain = Terrain { n: 128, heights: vec![0.0;128*128] };
@@ -186,7 +206,9 @@ impl Physics {
             let base = car.wheels.first().unwrap().0.w_axis.z-car.wheels.last().unwrap().0.w_axis.z;
             if base.abs() > f32::EPSILON {
                 let factor = (2.0/(1.0-steer.cos())).sqrt();
-                let yaw = velocity.length() / (factor * -steer.signum() * base) * velocity.normalize_or_zero().dot(rot*Vec3::Z) * STEP;
+                // Положительный руль в наших осях уже поворачивает передние колёса к +X.
+                // При движении задом знак поворота меняет продольная скорость.
+                let yaw = velocity.dot(rot * Vec3::Z) / (factor * steer.signum() * base) * STEP;
                 rot = (Quat::from_axis_angle(rot*Vec3::Y,yaw)*rot).normalize();
             }
         }
