@@ -761,6 +761,7 @@ pub struct Renderer {
     globals: Globals,
     vehicle_sky_casters: Vec<((u32, u32), Mat4, Vec<usize>)>,
     vehicle_sky_grids: [Option<((u32, u32), vehicle_sky::Grid)>; vehicle_sky::COUNT],
+    vehicle_sky_raster: vehicle_sky::Raster,
     globals_buffer: wgpu::Buffer,
     vehicle_sky_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
@@ -2147,6 +2148,7 @@ impl Renderer {
             globals,
             vehicle_sky_casters: Vec::new(),
             vehicle_sky_grids: [None; vehicle_sky::COUNT],
+            vehicle_sky_raster: vehicle_sky::Raster::default(),
             globals_buffer,
             vehicle_sky_buffer,
             globals_bind,
@@ -3436,9 +3438,7 @@ impl Renderer {
                 glam::Vec4::new(right.y, 0.0, right.x, 0.0),
                 glam::Vec4::W,
             );
-            triangles.clear();
-            let mut low = Vec3::splat(f32::INFINITY);
-            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            self.vehicle_sky_raster.clear();
             for &handle in handles {
                 let Some(gpu) = self.dynamic.get(handle).filter(|m| m.instance_count > 0) else { continue };
                 let cached = self.dynamic_keys.get(handle).and_then(|(key, _)| self.dynamic_cache.get(key));
@@ -3449,21 +3449,15 @@ impl Renderer {
                 for (index, mesh) in gpu.meshes.iter().enumerate() {
                     let source = &model.meshes[mesh.source];
                     let vertices = gpu.anim.as_ref().and_then(|a| a.posed.get(&index)).unwrap_or(&source.vertices);
-                    points.clear();
-                    points.extend(vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))));
-                    for indices in source.indices.chunks_exact(3) {
-                        let triangle = [points[indices[0] as usize], points[indices[1] as usize], points[indices[2] as usize]];
-                        for point in triangle {
-                            low = low.min(point);
-                            high = high.max(point);
-                        }
-                        triangles.push(triangle);
-                    }
+                    self.vehicle_sky_raster.add_mesh(
+                        vertices.iter().map(|v| world.transform_point3(Vec3::from_array(v.pos))),
+                        &source.indices,
+                    );
                 }
             }
             let previous = self.vehicle_sky_grids.iter().flatten()
                 .find_map(|(id, grid)| (id == body).then_some(*grid));
-            if let Some((projection, grid)) = vehicle_sky::project(&triangles, low, high, previous) {
+            if let Some((projection, grid)) = self.vehicle_sky_raster.project(previous) {
                 projections[slot] = projection.placed(center, right);
                 grids[slot] = Some((*body, grid));
             }
