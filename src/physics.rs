@@ -2251,20 +2251,28 @@ impl Physics {
         }
     }
 
-    /// Тело куклы (`GeomObj::SetGeom`): коробка `size` (полные стороны) с массой `mass` в единицах оригинала,
-    /// распределённой шаром радиуса «наибольшая сторона × `mass_size`» (`sphere_mass`) или коробкой со сторонами ×
-    /// `mass_size` (якорь корня); `solid` ложно — без столкновений (`DisableGeometry`). Тела одной и разных кукол друг
-    /// друга не задевают.
-    pub fn spawn_ragdoll_member(&mut self, at: Mat4, size: Vec3, mass: f32, mass_size: f32, solid: bool, sphere_mass: bool) -> RigidBodyHandle {
+    /// Тело куклы (`GeomObj::SetGeom`): коробка `size` (полные стороны) с массой `mass` в единицах оригинала.
+    /// Масса звена распределена шаром, масса якоря корня — коробкой. `solid` ложно для тел без столкновений
+    /// (`DisableGeometry`). Тела одной и разных кукол друг друга не задевают.
+    pub fn spawn_ragdoll_member(&mut self, at: Mat4, size: Vec3, mass: f32, as_rope: bool, solid: bool, sphere_mass: bool) -> RigidBodyHandle {
         let (_, rot, pos) = at.to_scale_rotation_translation();
-        let body = self.bodies.insert(RigidBodyBuilder::dynamic().position(iso(pos, rot)).linear_damping(LINEAR_DAMPING).angular_damping(ANGULAR_DAMPING));
+        // После тарана нескольких опор лёгкие звенья с длинным плечом связывают тяжёлые столбы в один остров.
+        // Удваиваем число подшагов этого острова, чтобы коррекция шарниров не раскачивала всю линию (#157).
+        let additional_iterations = if as_rope && sphere_mass { self.params.num_solver_iterations.get() } else { 0 };
+        let body = self.bodies.insert(
+            RigidBodyBuilder::dynamic()
+                .position(iso(pos, rot))
+                .linear_damping(LINEAR_DAMPING)
+                .angular_damping(ANGULAR_DAMPING)
+                .additional_solver_iterations(additional_iterations),
+        );
         let m = mass.max(1e-3) * MASS_SCALE;
         let inertia = if sphere_mass {
+            let mass_size = if as_rope { crate::ragdoll::ROPE_MASS_SIZE } else { crate::ragdoll::BODY_MASS_SIZE };
             let r = size.max_element() * mass_size;
             Vector3::repeat(0.4 * m * r * r)
         } else {
-            let s = size * mass_size;
-            Vector3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0)
+            Vector3::new(size.y * size.y + size.z * size.z, size.x * size.x + size.z * size.z, size.x * size.x + size.y * size.y) * (m / 12.0)
         };
         let groups = if solid { InteractionGroups::new(Group::GROUP_2 | Group::GROUP_5, Group::ALL.difference(Group::GROUP_5)) } else { InteractionGroups::none() };
         let half = size * 0.5;
@@ -2282,8 +2290,8 @@ impl Physics {
 
     /// Шарнир куклы `Universal` (`dJointCreateUniversal` + `SetUniversalJointParams`): точки `frame` на обоих телах
     /// совпадают, поворот вокруг оси X рамки запрещён, вокруг Y и Z — в упорах `limits` (без упоров — свободно).
-    /// `frame` — рамка в осях мира, когда `child` стоит в позе `child_place`, а `parent` — где стоит сейчас: так
-    /// оригинал ставит оси, на время поставив тело в позу покоя кости.
+    /// Начало `frame` задаёт точку шарнира в текущей позе обоих тел. Оси `frame` заданы при повороте `child`
+    /// в позе `child_place`, как при временной перестановке звена в оригинале.
     pub fn universal_joint(&mut self, parent: RigidBodyHandle, child: RigidBodyHandle, frame: Mat4, child_place: Mat4, limits: Option<([f32; 2], [f32; 2])>) -> ImpulseJointHandle {
         let to_iso = |m: Mat4| {
             let (_, r, t) = m.to_scale_rotation_translation();
@@ -2291,7 +2299,9 @@ impl Physics {
         };
         let f = to_iso(frame);
         let local1 = self.bodies[parent].position().inverse() * f;
-        let local2 = to_iso(child_place).inverse() * f;
+        let mut local2 = to_iso(child_place).inverse() * f;
+        // ODE задаёт якорь в текущей позе, до временной перестановки звена для установки осей.
+        local2.translation.vector = self.bodies[child].position().inverse_transform_point(&Point3::from(f.translation.vector)).coords;
         // Кости куклы друг друга не задевают; шарнир к миру касаний не гасит, как в ODE: на теле «мир» висят рельеф и
         // обстановка, и без них сорванный столб проворачивался сквозь землю.
         let mut joint = GenericJointBuilder::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_X).local_frame1(local1).local_frame2(local2).contacts_enabled(parent == self.world_body);
@@ -4592,6 +4602,26 @@ mod tests {
         }
         println!("объект {placement} «{}» в {}, порог {:.0}, сорвано {broken:?}", p.prototype, p.pos, p.breakable.unwrap().critical_energy);
         assert!(broken.contains(&(placement, true)), "машина ИИ не сорвала объект: {broken:?}");
+    }
+
+    #[test]
+    fn universal_joint_sets_anchor_before_adjusting_rest_axes() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let level = Level::load(&game, "r1m1").unwrap();
+        let mut physics = Physics::new(&level.terrain);
+        let parent_pose = Mat4::from_translation(Vec3::new(60.0, 15.0, 40.0));
+        let child_pose = Mat4::from_translation(Vec3::new(60.5, 15.0, 48.0));
+        let rest_rot = Quat::from_rotation_y(0.5);
+        let child_rest = Mat4::from_rotation_translation(rest_rot, Vec3::new(60.5, 15.0, 42.0));
+        let anchor = Vec3::new(60.0, 15.0, 48.0);
+        let parent = physics.spawn_member(parent_pose, Vec3::ONE, 1.0);
+        let child = physics.spawn_member(child_pose, Vec3::ONE, 1.0);
+        let handle = physics.universal_joint(parent, child, Mat4::from_translation(anchor), child_rest, None);
+        let joint = &physics.impulse_joints.get(handle).unwrap().data;
+        let parent_anchor = physics.bodies[parent].position() * joint.local_anchor1();
+        let child_anchor = physics.bodies[child].position() * joint.local_anchor2();
+        assert!((parent_anchor - child_anchor).norm() < 1e-4, "{parent_anchor:?} != {child_anchor:?}");
+        assert!((iso(Vec3::ZERO, rest_rot).rotation * joint.local_frame2.rotation).angle() < 1e-4);
     }
 
     #[test]

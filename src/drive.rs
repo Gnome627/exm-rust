@@ -10797,17 +10797,16 @@ impl Drive {
         let world = Mat4::from_rotation_translation(rot, pos);
         let bone_at = |b: usize| pose.get(b).copied().unwrap_or(Mat4::IDENTITY);
         let total: f32 = gam.hier_geoms.iter().map(|(g, _)| g.sizes[0] * g.sizes[1] * g.sizes[2]).sum::<f32>().max(1e-6);
-        let coeff = if as_rope { ragdoll::ROPE_MASS_SIZE } else { ragdoll::BODY_MASS_SIZE };
         let mut members = Vec::new();
         for i in 0..gam.hier_geoms.len() {
             let (bone, geom, size) = ragdoll::geom_offset(&gam, i);
             let solid = !(as_rope && !ragdoll::has_parent(&gam, bone));
-            let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, coeff, solid, true);
+            let body = self.physics.spawn_ragdoll_member(world * bone_at(bone) * geom, size, size.x * size.y * size.z / total * mass, as_rope, solid, true);
             members.push((body, true));
         }
         let extras: Vec<(usize, physics::RigidBodyHandle)> = ragdoll::roots(&gam)
             .into_iter()
-            .map(|r| (r, self.physics.spawn_ragdoll_member(Mat4::from_translation((world * bone_at(r)).w_axis.truncate()), Vec3::splat(0.1), 1.0, 1.0, false, false)))
+            .map(|r| (r, self.physics.spawn_ragdoll_member(Mat4::from_translation((world * bone_at(r)).w_axis.truncate()), Vec3::splat(0.1), 1.0, as_rope, false, false)))
             .collect();
         for (i, &(member, _)) in members.iter().enumerate() {
             let (bone, geom, _) = ragdoll::geom_offset(&gam, i);
