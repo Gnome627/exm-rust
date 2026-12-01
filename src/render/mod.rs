@@ -89,7 +89,8 @@ pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
 ];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
-const SHADOW_SIZE: u32 = 2048;
+// Солнечные каскады используют одинаковое разрешение, поскольку лежат в массиве текстур.
+const SHADOW_SIZE: u32 = 1024;
 /// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
 const SHADOW_SPLITS: [f32; 3] = [40.0, 150.0, 520.0];
 /// Во сколько раз каскад детальных теней может быть дальше предыдущего: тексель каскада растёт с его дальней
@@ -743,6 +744,7 @@ pub struct Renderer {
     /// Снос облаков погоды (`Look::clouds_offset`); в шейдеры (`weather.x`) — с [`VOL_CLOUDS_DRIFT`] при объёмных.
     clouds_offset: f32,
     shadows_drawn: bool,
+    shadow_size: u32,
     /// Дальние границы каскадов кадра (`cascade_splits` по опции); сменились — все каскады рисуются заново.
     cascade_far: Vec<f32>,
     /// Замер видеокарты по частям кадра (`EXM_GPU_TIMES`).
@@ -1659,6 +1661,13 @@ impl Renderer {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, (width, height): (u32, u32), game: &Game, level: &Level, fog: (f32, f32), graphics: crate::graphics::Graphics) -> Result<Self> {
+        let shadow_size = std::env::var("EXM_SUN_SHADOW_SIZE").ok().and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| matches!(n, 512 | 1024 | 1536 | 2048)).unwrap_or(SHADOW_SIZE);
+        let grass_density = std::env::var("EXM_GRASS_DENSITY").ok().and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| (25..=100).contains(n)).unwrap_or(100);
+        if std::env::var_os("EXM_BENCH").is_some() {
+            println!("солнечные тени {shadow_size}×{shadow_size}, плотность травы {grass_density}%");
+        }
         let light = level.light;
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1670,7 +1679,7 @@ impl Renderer {
             fog: light.fog.extend(fog.1).into(),
             sky: light.sky.extend(23.0 / 128.0).into(),
             params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
-            splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], SHADOW_SIZE as f32]],
+            splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], shadow_size as f32]],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
             // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
             weather: [0.0, 23.0 / 128.0, 1.0, 0.0],
@@ -1764,7 +1773,7 @@ impl Renderer {
         // Карта теней: массив глубин, по слою на каскад.
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow"),
-            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: CASCADES as u32 },
+            size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: CASCADES as u32 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1931,8 +1940,8 @@ impl Renderer {
                 bind_group_layouts: &[&cascade_layout, &material_layout],
                 push_constant_ranges: &[],
             });
-            // Тексель карты теней в координатах отсечения каскада (орто, −1…1 на `SHADOW_SIZE`) — расширение тонких.
-            let constants: HashMap<String, f64> = [("TEXEL".to_string(), 2.0 / SHADOW_SIZE as f64)].into_iter().collect();
+            // Тексель карты теней в координатах отсечения каскада (орто, −1…1) — расширение тонких.
+            let constants: HashMap<String, f64> = [("TEXEL".to_string(), 2.0 / f64::from(shadow_size))].into_iter().collect();
             let pipeline = |label, entry| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -2075,6 +2084,9 @@ impl Renderer {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
                         grasspress::mark_leaves(&mut model);
                         let radius = model_radius(&model);
+                        if grass_density < 100 {
+                            grasspress::thin_leaves(&mut model, grass_density);
+                        }
                         factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
                     });
                     match loaded {
@@ -2168,6 +2180,7 @@ impl Renderer {
             stepped: false,
             clouds_offset: 0.0,
             shadows_drawn: false,
+            shadow_size,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
             overdraw: overdraw::Overdraw::new(&device),
@@ -4287,7 +4300,7 @@ impl Renderer {
             // кадр, и проекция начала мира (за километры) уезжала на текселя за кадр — сетка прыгала под всеми краями
             // теней. От прежнего центра (он в пределах каскада) поворот сдвигает предметы плавно, на доли текселя, а при
             // неподвижном солнце сетка, как и раньше, неподвижна в мире: центр шагает только целыми текселями.
-            let texel = radius * 2.0 / SHADOW_SIZE as f32;
+            let texel = radius * 2.0 / self.shadow_size as f32;
             let base = self.cascade_anchor[i].unwrap_or(Vec3::ZERO);
             let d = center - base;
             let (x, y) = (d.dot(light_right), d.dot(light_up));
@@ -4326,7 +4339,7 @@ impl Renderer {
         // Описанный многоугольник окружности сечения конуса: 8 вершин на радиусе / cos(π/8).
         const RING: usize = 8;
         let widen = (half < std::f32::consts::FRAC_PI_2 - 0.05).then(|| half.tan() / (std::f32::consts::PI / RING as f32).cos());
-        let size = SHADOW_SIZE as f32;
+        let size = self.shadow_size as f32;
         let mut near = 0.0;
         self.cascade_far
             .iter()
@@ -4346,7 +4359,7 @@ impl Renderer {
                     }
                     4.0 * texel
                 } else {
-                    let Some(widen) = widen else { return CascadeCut::whole() };
+                    let Some(widen) = widen else { return CascadeCut::whole(self.shadow_size) };
                     for d in [d0, d1] {
                         for k in 0..RING {
                             let a = k as f32 / RING as f32 * std::f32::consts::TAU;
@@ -4542,7 +4555,7 @@ impl Renderer {
         // Сторона текселя каждого каскада в метрах (у ортогональной матрицы строка x — 1/радиус): по ней тени источников
         // света размываются так же, как солнечные (`light_visibility`), и считается она каждый кадр — ночью тоже.
         for (i, c) in cascades.iter().enumerate() {
-            self.globals.sun_texel[i / 4][i % 4] = 2.0 / (c.row(0).truncate().length().max(1e-6) * SHADOW_SIZE as f32);
+            self.globals.sun_texel[i / 4][i % 4] = 2.0 / (c.row(0).truncate().length().max(1e-6) * self.shadow_size as f32);
         }
         self.frame_no += 1;
         let fwd_now = camera.forward();
@@ -5225,8 +5238,8 @@ struct CascadeCut {
 
 impl CascadeCut {
     /// Без среза: весь каскад.
-    fn whole() -> Self {
-        CascadeCut { planes: Vec::new(), scissor: (0, 0, SHADOW_SIZE, SHADOW_SIZE) }
+    fn whole(size: u32) -> Self {
+        CascadeCut { planes: Vec::new(), scissor: (0, 0, size, size) }
     }
 }
 
