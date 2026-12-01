@@ -124,6 +124,7 @@ pub struct Graphics {
     pub high_materials: bool,
     /// «Трассировка отражений» (№209, решение пользователя 10.11.2026): флажок под «Отражениями». Только на видеокарте
     /// с лучами ([`ray_tracing_supported`]); включённая заменяет «Отражения» целиком (окно гасит их список).
+    /// По умолчанию флажок запрошен до определения возможностей устройства. Фактический режим даёт `ray_traced`.
     pub ray_tracing: bool,
     pub lights: Lights,
     /// Сглаживание: выборок на точку из [`SAMPLE_COUNTS`], как выбрал игрок, или [`FXAA`]; рисует рендер
@@ -209,9 +210,10 @@ pub const FILTERING: [(bool, u16); 6] = [(false, 1), (true, 1), (true, 2), (true
 impl Default for Graphics {
     fn default() -> Self {
         // Настройки Steam-копии пользователя — по умолчанию для альфы 0.0.1.0 (решение пользователя 03.11.2026, №132);
-        // туман «Ультра», отражения «Динамические» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2);
+        // Туман «Ультра» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Dynamic, high_materials: true, ray_tracing: false, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        // Отражения Cubemap с трассировкой на поддерживаемой видеокарте — решение пользователя 02.12.2026 (№408).
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -528,13 +530,15 @@ mod tests {
     /// «Динамические» отражения и флажок трассировки пишутся и читаются независимо.
     #[test]
     fn dynamic_reflections_and_ray_tracing_roundtrip() {
-        assert!(!Graphics::default().ray_tracing);
         let mut g = Graphics::default();
-        g.apply_str("reflections=3,ray_tracing=1");
-        let enabled = g.clone();
+        assert_eq!(g.reflections, Reflections::Cubemap);
+        assert!(g.ray_tracing);
+        assert_eq!(g.ray_traced(), ray_tracing_supported());
+        g.apply_str("reflections=3,ray_tracing=0");
+        let disabled = g;
         assert!(g.apply_param("exm_ray_reflection_quality", "3"));
-        assert_eq!(g, enabled);
-        assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, true));
+        assert_eq!(g, disabled);
+        assert_eq!((g.reflections, g.ray_tracing), (Reflections::Dynamic, false));
         let mut back = Graphics::default();
         let attrs = g.attrs();
         assert!(!attrs.contains("exm_ray_reflection_quality"));
@@ -543,7 +547,9 @@ mod tests {
             assert!(back.apply_param(k, v.trim_matches('"')));
         }
         assert_eq!(back, g);
-        assert_eq!(g.ray_traced(), ray_tracing_supported());
+        assert!(!back.ray_traced());
+        assert!(back.apply_param("exm_ray_tracing", "1"));
+        assert_eq!(back.ray_traced(), ray_tracing_supported());
     }
 
     /// Каскады по дальности детальных теней (№124): наименьшая — каскады до опции; на всём ползунке — не больше пяти,
