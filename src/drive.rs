@@ -2734,6 +2734,8 @@ pub struct Drive {
     /// Части прогона (`--part`): машина игрока из реестра получает их при первой пересборке. У загрузки сейва части
     /// нужны только для сборки машины боя — объекты в реестре уже из сейва (`forget_outfit`).
     outfit_parts: Vec<(String, String)>,
+    /// Явный `--vehicle` переносит в реестр весь собранный комплект.
+    replace_outfit: bool,
     /// Сколько построек и машин скрипты поставили в мир.
     pub placed: u32,
     pub spawned_cars: u32,
@@ -3180,6 +3182,7 @@ impl Drive {
             drop_velocity: HashMap::new(),
             pick_ups: Vec::new(),
             outfit_parts: outfit.parts.clone(),
+            replace_outfit: outfit.vehicle.is_some(),
             drone_paths: HashMap::new(),
             placed: 0,
             spawned_cars: 0,
@@ -12019,6 +12022,7 @@ impl Drive {
     /// снимала с частей аффиксы, свойства и прочность.
     pub fn forget_outfit(&mut self) {
         self.outfit_parts.clear();
+        self.replace_outfit = false;
     }
 
     /// Игрок пересел в машину боя `others[k]` (`Player::AddChild` существующей машины): юниты меняются местами — новая
@@ -12102,14 +12106,14 @@ impl Drive {
         let (Some(script), Some(&Some(v))) = (self.script.as_ref(), self.entities.first()) else { return };
         let mut sh = script.shared.borrow_mut();
         let w = &mut sh.world;
+        let replace = std::mem::take(&mut self.replace_outfit);
+        let registered = w.parts_of(v);
+        if let Some(e) = w.get_mut(v) {
+            e.prototype = self.player.prototype.clone();
+        }
         // Части уже в реестре (сейв, машина игрока из сцены карты): машина боя пересоберётся по ним — с прочностью,
         // патронами, здоровьем и баком из реестра. Части прогона (`--part`) встают и в реестр.
-        if !w.parts_of(v).is_empty() {
-            // Машина прогона (`--vehicle`): мировой объект — того же прототипа, иначе пересборка из реестра
-            // вернёт машину сцены и потеряет гнёзда (например, бортовые орудия Урала на месте Жука).
-            if let Some(e) = w.get_mut(v) {
-                e.prototype = self.player.prototype.clone();
-            }
+        if !replace && !registered.is_empty() {
             for (slot, proto) in std::mem::take(&mut self.outfit_parts) {
                 let obj = w.create(&proto);
                 if let Some(old) = w.set_part(v, &slot, Some(obj)) {
@@ -12119,9 +12123,7 @@ impl Drive {
             w.parts_changed.insert(v);
             return;
         }
-        if let Some(e) = w.get_mut(v) {
-            e.prototype = self.player.prototype.clone();
-        }
+        self.outfit_parts.clear();
         let mut seen = HashSet::new();
         for p in &self.player.parts {
             if p.slot.is_empty() || p.prototype.is_empty() || !seen.insert(p.slot.to_ascii_uppercase()) {
@@ -12135,7 +12137,16 @@ impl Drive {
                     e.health = Some((now, max));
                 }
             }
-            w.set_part(v, &p.slot, Some(obj));
+            if let Some(old) = w.set_part(v, &p.slot, Some(obj)) {
+                w.remove(old);
+            }
+        }
+        // У новой машины могут отсутствовать гнёзда прежней. Кузов в общем гнезде уже заменён, чтобы
+        // склад перенёс содержимое напрямую при `set_part`.
+        for slot in registered.keys().filter(|s| !seen.contains(&s.to_ascii_uppercase())) {
+            if let Some(old) = w.set_part(v, slot, None) {
+                w.remove(old);
+            }
         }
         // Склад уже по кузову, а машина собрана такой — пересобирать нечего.
         w.parts_changed.remove(&v);
