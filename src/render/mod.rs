@@ -1666,8 +1666,10 @@ impl Renderer {
         let shadow_size = std::env::var("EXM_SUN_SHADOW_SIZE").ok().and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| matches!(n, 512 | 1024 | 1536 | 2048)).unwrap_or(SHADOW_SIZE);
         let grass_density = std::env::var("EXM_GRASS_DENSITY").ok().and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| (25..=100).contains(n)).unwrap_or(100);
+            .filter(|n| (25..=100).contains(n));
+        let mut grass_order = grassorder::GrassOrder::new(grass_density.is_none());
         if std::env::var_os("EXM_BENCH").is_some() {
+            let grass_density = if grass_order.lod_enabled { "100/75/50".to_string() } else { grass_density.unwrap_or(100).to_string() };
             println!("солнечные тени {shadow_size}×{shadow_size}, плотность травы {grass_density}%");
         }
         let light = level.light;
@@ -2086,10 +2088,13 @@ impl Renderer {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
                         grasspress::mark_leaves(&mut model);
                         let radius = model_radius(&model);
-                        if grass_density < 100 {
-                            grasspress::thin_leaves(&mut model, grass_density);
+                        if let Some(density) = grass_density.filter(|&d| d < 100) {
+                            grasspress::thin_leaves(&mut model, density);
                         }
-                        factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats).map(|m| (m, radius)).ok_or_else(|| "нет скинов".to_string())
+                        let (meshes, materials) = factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats)
+                            .ok_or_else(|| "нет скинов".to_string())?;
+                        grass_order.add_lod_meshes(&device, &model, &meshes);
+                        Ok(((meshes, materials), radius))
                     });
                     match loaded {
                         Ok(((meshes, materials), radius)) => {
@@ -2187,7 +2192,7 @@ impl Renderer {
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
             overdraw: overdraw::Overdraw::new(&device),
-            grass_order: grassorder::GrassOrder::new(),
+            grass_order,
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
             color: (samples > 1).then(|| attachment(&device, format, width, height, samples)),
