@@ -473,7 +473,7 @@ impl WaterPass {
                     bias: label == "прибой",
                     underlay: false,
                     coverage: None,
-                    opaque_model: false,
+                    model_shader: ModelShader::General,
                 },
             )
         };

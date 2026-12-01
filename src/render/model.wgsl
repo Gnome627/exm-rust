@@ -6,6 +6,8 @@
 override A2C: bool = false;
 // Конвейер непрозрачных моделей: ранняя глубина без discard и alpha-to-coverage.
 override OPAQUE_MODEL: bool = false;
+// Трава получает свой конвейер и только нужный ей путь шейдера.
+override GRASS_ONLY: bool = false;
 
 struct Material {
     diffuse: vec4<f32>,
@@ -118,11 +120,11 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
 fn vs(in: VsIn) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var pos = in.pos;
-    if (material.flags.z > 0.5 && material.flags.z < 1.5) {
+    if (!GRASS_ONLY && material.flags.z > 0.5 && material.flags.z < 1.5) {
         pos = tree_bend(pos);
     }
     var world = m * vec4<f32>(pos, 1.0);
-    if (material.flags.z > 1.5) {
+    if (GRASS_ONLY || material.flags.z > 1.5) {
         let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
@@ -140,7 +142,7 @@ fn vs(in: VsIn) -> VsOut {
     out.uv2 = in.uv2;
     out.rain_pos = world.xz;
     out.rain_view = g.camera.xyz - world.xyz;
-    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+    if (!GRASS_ONLY && g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
         material.flags.x < 0.5 && material.flags.z < 0.5) {
         let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
         let view = out.rain_view;
@@ -151,7 +153,7 @@ fn vs(in: VsIn) -> VsOut {
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
-    if (material.flags.z > 1.5 && g.weather.w < 0.5) {
+    if ((GRASS_ONLY || material.flags.z > 1.5) && g.weather.w < 0.5) {
         let volume = fog_volume_at(world.xyz);
         if (volume.a >= 0.0) {
             out.glow = air_glow(world.xyz);
@@ -610,6 +612,9 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (GRASS_ONLY) {
+        return grass_color(in, front);
+    }
     return model_color(in, front);
 }
 
