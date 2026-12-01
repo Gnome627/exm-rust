@@ -651,14 +651,14 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 /// `visible` — видимые экземпляры каждой модели группы.
 fn group_commands<'a>(
     pipelines: [&'a wgpu::RenderPipeline; 2],
-    opaque: Option<&'a [wgpu::RenderPipeline; 2]>,
+    opaque: Option<&'a wgpu::RenderPipeline>,
     group: &'a [ModelGpu],
     visible: &'a [Vec<std::ops::Range<u32>>],
 ) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
     [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
         group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
             model.meshes.iter().filter(move |mesh| model.materials[mesh.material].two_sided == two_sided).map(move |mesh| bundle::Cmd {
-                pipeline: opaque.filter(|_| !model.materials[mesh.material].cutout).map_or(pipeline, |p| &p[usize::from(two_sided)]),
+                pipeline: opaque.filter(|_| !two_sided && !model.materials[mesh.material].cutout).unwrap_or(pipeline),
                 material: &model.materials[mesh.material].bind_group.group,
                 vertices: &mesh.vertices,
                 indices: &mesh.indices,
@@ -837,7 +837,8 @@ pub struct Renderer {
     terrain_chunks: Vec<Chunk>,
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
-    opaque_models: Option<[wgpu::RenderPipeline; 2]>,
+    opaque_model: Option<wgpu::RenderPipeline>,
+    grass_pipeline: wgpu::RenderPipeline,
     models: Vec<ModelGpu>,
     /// Модель, скин и конфигурация каждой статики.
     static_keys: Vec<ModelKey>,
@@ -1269,14 +1270,23 @@ struct PipelineSpec<'a> {
     underlay: bool,
     /// Шейдер моделей (`override A2C` в `model.wgsl`): `Some(true)` — альфа-тест покрытием выборок, если кадр с MSAA.
     coverage: Option<bool>,
-    opaque_model: bool,
+    model_shader: ModelShader,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelShader {
+    General,
+    Opaque,
+    Grass,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
     let a2c = spec.coverage == Some(true) && samples > 1;
     let mut constants: HashMap<String, f64> = spec.coverage.map(|_| ("A2C".to_string(), a2c as u8 as f64)).into_iter().collect();
-    if spec.opaque_model {
-        constants.insert("OPAQUE_MODEL".into(), 1.0);
+    match spec.model_shader {
+        ModelShader::Opaque => { constants.insert("OPAQUE_MODEL".into(), 1.0); }
+        ModelShader::Grass => { constants.insert("GRASS_ONLY".into(), 1.0); }
+        ModelShader::General => {}
     }
     let color = [Some(wgpu::ColorTargetState {
         format,
@@ -1321,7 +1331,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
             stencil: Default::default(),
             bias: if spec.bias { wgpu::DepthBiasState { constant: -8, slope_scale: -1.5, clamp: 0.0 } } else { Default::default() },
         }),
-        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: a2c && !spec.opaque_model, ..Default::default() },
+        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: a2c && spec.model_shader != ModelShader::Opaque, ..Default::default() },
         multiview: None,
         cache: None,
     })
@@ -1355,7 +1365,8 @@ struct ScenePipelines {
     terrain: wgpu::RenderPipeline,
     model: wgpu::RenderPipeline,
     model_two_sided: wgpu::RenderPipeline,
-    opaque_models: Option<[wgpu::RenderPipeline; 2]>,
+    opaque_model: Option<wgpu::RenderPipeline>,
+    grass: wgpu::RenderPipeline,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
     tracer: wgpu::RenderPipeline,
@@ -1371,7 +1382,7 @@ struct SceneLayouts<'a> {
 
 fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, l: &SceneLayouts, reflections: bool) -> ScenePipelines {
     fn spec<'a>(label: &'a str, source: &'a str, layouts: &'a [&'a wgpu::BindGroupLayout], buffers: &'a [wgpu::VertexBufferLayout<'a>], cull: bool, blend: bool) -> PipelineSpec<'a> {
-        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None, opaque_model: false }
+        PipelineSpec { label, source, layouts, buffers, cull, blend, bias: false, underlay: false, coverage: None, model_shader: ModelShader::General }
     }
     let stars_source = crate::render::wgsl::SKY.replace("fn vs(", "fn vs_clouds(").replace("fn fs(", "fn fs_clouds(").replace("fn vs_stars(", "fn vs(").replace("fn fs_stars(", "fn fs(");
     let model_layouts = [l.globals, l.material];
@@ -1387,12 +1398,17 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
         terrain: pipeline(device, format, samples, spec("terrain", terrain_source, &[l.globals, l.terrain], &[POSITION_LAYOUT], true, false)),
         model: pipeline(device, format, samples, model_spec(true, false)),
         model_two_sided: pipeline(device, format, samples, model_spec(false, false)),
-        opaque_models: std::env::var_os("EXM_LEGACY_OPAQUE").is_none().then(|| {
-            [true, false].map(|cull| pipeline(device, format, samples, PipelineSpec {
+        opaque_model: std::env::var_os("EXM_LEGACY_OPAQUE").is_none().then(|| {
+            pipeline(device, format, samples, PipelineSpec {
                 label: "opaque model",
-                opaque_model: true,
-                ..model_spec(cull, false)
-            }))
+                model_shader: ModelShader::Opaque,
+                ..model_spec(true, false)
+            })
+        }),
+        grass: pipeline(device, format, samples, PipelineSpec {
+            label: "grass",
+            model_shader: ModelShader::Grass,
+            ..model_spec(false, false)
         }),
         road: pipeline(device, format, samples, model_spec(true, true)),
         road_underlay: pipeline(device, format, samples, PipelineSpec {
@@ -1958,7 +1974,7 @@ impl Renderer {
             });
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_models, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_model, grass: grass_pipeline, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
         let filtering = graphics.filtering;
@@ -2216,7 +2232,8 @@ impl Renderer {
             terrain_chunks,
             model_pipeline,
             model_pipeline_two_sided,
-            opaque_models,
+            opaque_model,
+            grass_pipeline,
             models,
             placement_slots,
             static_keys,
@@ -4180,7 +4197,8 @@ impl Renderer {
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
-        self.opaque_models = p.opaque_models;
+        self.opaque_model = p.opaque_model;
+        self.grass_pipeline = p.grass;
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
         self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_reflections);
@@ -4902,11 +4920,12 @@ impl Renderer {
                         occlusion_query_set: None,
                     });
                 }
-                let pipelines = [&self.model_pipeline, &self.model_pipeline_two_sided];
+                let two_sided = if gi == 2 { &self.grass_pipeline } else { &self.model_pipeline_two_sided };
+                let pipelines = [&self.model_pipeline, two_sided];
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
-                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, self.opaque_models.as_ref().filter(|_| gi != 2), group, &visible[first..]))
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, self.opaque_model.as_ref().filter(|_| gi != 2), group, &visible[first..]))
                 };
                 if let Some(o) = self.overdraw.as_mut() {
                     o.begin(&mut pass, gi);

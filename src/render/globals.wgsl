@@ -409,13 +409,12 @@ fn env_probe_dir(d: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
 // Каскад солнечных теней на глубине вдоль взгляда: первый, чья дальняя граница не ближе точки.
 fn cascade_at(depth: f32) -> i32 {
     let count = i32(g.splits[1].y);
-    var index = 0;
-    for (var i = 0; i < count - 1; i = i + 1) {
-        if (depth > g.splits[i / 4][i % 4]) {
-            index = i + 1;
-        }
-    }
-    return index;
+    // До пяти каскадов, их четыре внутренние границы лежат в одном vec4.
+    // Не читаем неактивные границы после смены дальности детальных теней.
+    let crossed = vec4<f32>(depth) > g.splits[0];
+    let candidates = select(vec4<i32>(0), vec4<i32>(1, 2, 3, 4), crossed);
+    let valid = select(candidates, vec4<i32>(0), vec4<i32>(1, 2, 3, 4) >= vec4<i32>(count));
+    return max(max(valid.x, valid.y), max(valid.z, valid.w));
 }
 
 // Сдвиг глубины при сравнении с картой теней — в текселях каскада (в метрах вдоль солнца), а не долей глубины каскада:
@@ -772,16 +771,22 @@ fn air_light_mask(ray: vec3<f32>) -> vec4<u32> {
 // обрывался по силуэту. Поэтому `apply_fog` кладёт его поверх края тумана, а не внутри смеси.
 fn air_glow(world: vec3<f32>) -> vec3<f32> {
     let count = u32(g.lights.x);
+    if (count == 0u) {
+        return vec3<f32>(0.0);
+    }
     let ray = world - g.camera.xyz;
     let len = length(ray);
-    if (count == 0u || len < 1.0e-3) {
+    if (len < 1.0e-3) {
+        return vec3<f32>(0.0);
+    }
+    let mask = air_light_mask(ray);
+    if (all(mask == vec4<u32>(0u))) {
         return vec3<f32>(0.0);
     }
     let dir = ray / len;
     let fade = g.lights.z;
     var sum = vec3<f32>(0.0);
     var headlights = 0.0;
-    let mask = air_light_mask(ray);
     var bits = mask.x;
     let words = (count + 31u) / 32u;
     for (var word = 0u; word < words;) {
@@ -814,10 +819,12 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
         if (span.x >= span.y) {
             continue;
         }
+        var eye = vec4<f32>(0.0);
+        var along = vec4<f32>(0.0);
         if (kind > 0.5) {
             let m = light_frame.sources[i].vp;
-            let eye = m * vec4<f32>(g.camera.xyz, 1.0);
-            let along = m * vec4<f32>(dir, 0.0);
+            eye = m * vec4<f32>(g.camera.xyz, 1.0);
+            along = m * vec4<f32>(dir, 0.0);
             span = clip_span(span, eye.w + eye.x, along.w + along.x);
             span = clip_span(span, eye.w - eye.x, along.w - along.x);
             span = clip_span(span, eye.w + eye.y, along.w + along.y);
@@ -856,7 +863,8 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             var visibility = 1.0;
             let layer = i32(light_frame.sources[i].info.x);
             if (kind > 0.5) {
-                let q = light_frame.sources[i].vp * vec4<f32>(p, 1.0);
+                // Луч уже преобразован в координаты прожектора при отсечении.
+                let q = eye + along * t;
                 if (q.w <= 0.0) {
                     continue;
                 }

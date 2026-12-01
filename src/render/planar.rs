@@ -50,7 +50,7 @@ impl Planar {
                     bias: false,
                     underlay: false,
                     coverage,
-                    opaque_model: false,
+                    model_shader: ModelShader::General,
                 },
             )
         };
