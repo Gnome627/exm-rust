@@ -118,6 +118,12 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
 
 @vertex
 fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    // Путь без сортировки травы отправляет на GPU целые клетки.
+    if (material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
+        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        return out;
+    }
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var pos = in.pos;
     if (!GRASS_ONLY && material.flags.z > 0.5 && material.flags.z < 1.5) {
@@ -129,12 +135,7 @@ fn vs(in: VsIn) -> VsOut {
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
     }
-    var out: VsOut;
     out.clip = g.view_proj * world;
-    // Дальше своей дальности экземпляр целиком выбрасывается за экран.
-    if (material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
-        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-    }
     out.world = world.xyz;
     out.normal = (m * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;

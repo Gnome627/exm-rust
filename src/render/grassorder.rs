@@ -35,8 +35,8 @@ impl GrassOrder {
     }
 
     /// Раскладка кадра: `visible` — видимые клетки каждого вида травы, `planes` — боковые плоскости пирамиды камеры,
-    /// `forward`, `far` — дальность травы вдоль взгляда (как у клеток).
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grass: &[ModelGpu], visible: &[Vec<Range<u32>>], eye: Vec3, forward: Vec3, far: f32, planes: &[Vec4; 4]) {
+    /// `far` — радиус от камеры, за которым вершинный шейдер отбрасывает куст целиком.
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grass: &[ModelGpu], visible: &[Vec<Range<u32>>], eye: Vec3, far: f32, planes: &[Vec4; 4]) {
         if self.kinds.len() != grass.len() {
             self.kinds = grass.iter().map(|_| Kind { buffer: None, capacity: 0, bands: Default::default() }).collect();
             self.last = None;
@@ -54,11 +54,11 @@ impl GrassOrder {
                     let m = &model.cpu[i as usize];
                     let at = Vec3::new(m[12], m[13], m[14]);
                     let radius = model.radius * Vec3::new(m[0], m[1], m[2]).length();
-                    let to = at - eye;
-                    if to.dot(forward) - radius > far || !planes.iter().all(|p| p.truncate().dot(at) + p.w >= -radius) {
+                    let distance = at.distance(eye);
+                    if distance > far || !planes.iter().all(|p| p.truncate().dot(at) + p.w >= -radius) {
                         continue;
                     }
-                    self.scratch.push((to.length(), i));
+                    self.scratch.push((distance, i));
                 }
             }
             self.scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
