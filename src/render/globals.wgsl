@@ -446,7 +446,11 @@ fn terrain_sun(world: vec3<f32>) -> f32 {
 
 // Доля солнечного света в точке: 1 — на солнце, 0 — в тени (каскады теней моделей и тень рельефа).
 fn sun_visibility(world: vec3<f32>) -> f32 {
-    return min(cascade_visibility(world), terrain_sun(world));
+    let terrain = terrain_sun(world);
+    if (terrain == 0.0) {
+        return 0.0;
+    }
+    return min(cascade_visibility(world), terrain);
 }
 
 // Тень моделей по каскадам: каскад выбирается по глубине, край тени размывается выборкой 3x3.
@@ -569,9 +573,16 @@ fn ground_relit(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
     let was = dot(normal, normalize(g.map_sun.xyz));
     let now = max(dot(normal, normalize(g.sun.xyz)), 0.0);
     let face = select(1.0, clamp(now / max(was, 1.0e-3), 0.0, 1.0), was > 0.0);
-    let vis = terrain_sun_ground(world) * face * cascade_visibility(shadow_at) * cloud_light(world);
     let ratio = lightmap_ratio(world, lit);
     let low = mix(1.0, min(1.0, (1.0 - k) / max(ratio, 0.01)), g.blend.z);
+    if (low == 1.0) {
+        return 1.0;
+    }
+    let direct = terrain_sun_ground(world) * face;
+    if (direct == 0.0) {
+        return 1.0 - (1.0 - low) / k;
+    }
+    let vis = direct * cascade_visibility(shadow_at) * cloud_light(world);
     return 1.0 - (1.0 - mix(low, 1.0, vis)) / k;
 }
 

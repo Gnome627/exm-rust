@@ -90,7 +90,7 @@ pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
 // Солнечные каскады используют одинаковое разрешение, поскольку лежат в массиве текстур.
-const SHADOW_SIZE: u32 = 1024;
+const SHADOW_SIZE: u32 = 2048;
 /// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
 const SHADOW_SPLITS: [f32; 3] = [40.0, 150.0, 520.0];
 /// Во сколько раз каскад детальных теней может быть дальше предыдущего: тексель каскада растёт с его дальней
@@ -734,6 +734,8 @@ pub struct Renderer {
     /// на прошлом кадре.
     frame_no: u64,
     cascade_cam: [Option<(Vec3, Vec3, Vec3)>; CASCADES],
+    /// Угол обзора и пропорции кадра, для которых построены срезы каскадов.
+    cascade_projection: Option<(f32, f32)>,
     /// Центр каждого каскада в прошлом кадре — начало его сетки текселей (`Renderer::cascades`, №313).
     cascade_anchor: [Option<Vec3>; CASCADES],
     /// Сколько кадров каскад не перерисовывался (№146).
@@ -2175,6 +2177,7 @@ impl Renderer {
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
+            cascade_projection: None,
             cascade_anchor: [None; CASCADES],
             cascade_age: [0; CASCADES],
             stepped: false,
@@ -4550,13 +4553,12 @@ impl Renderer {
             self.globals.splits[1][1] = self.cascade_far.len() as f32;
             self.globals.splits[1][2] = *self.cascade_far.last().unwrap();
         }
+        let projection = (camera.fov_y(), aspect);
+        if self.cascade_projection.replace(projection) != Some(projection) {
+            self.shadows_drawn = false;
+        }
         let cascades = self.cascades(camera, aspect);
         let cuts = self.cascade_cuts(camera, aspect, &cascades);
-        // Сторона текселя каждого каскада в метрах (у ортогональной матрицы строка x — 1/радиус): по ней тени источников
-        // света размываются так же, как солнечные (`light_visibility`), и считается она каждый кадр — ночью тоже.
-        for (i, c) in cascades.iter().enumerate() {
-            self.globals.sun_texel[i / 4][i % 4] = 2.0 / (c.row(0).truncate().length().max(1e-6) * self.shadow_size as f32);
-        }
         self.frame_no += 1;
         let fwd_now = camera.forward();
         let mut redraw = vec![false; cascades.len()];
@@ -4569,6 +4571,10 @@ impl Renderer {
             // так перерисовываются через кадр.
             let jumped = self.cascade_cam[i].is_none_or(|(p, f, s)| p.distance(camera.pos) > CASCADE_MOVE || f.dot(fwd_now) < CASCADE_TURN_COS || s.dot(self.sun_dir) < 0.99999);
             redraw[i] = self.shadows_on && (due || jumped || !self.shadows_drawn);
+            // При переиспользовании слоя размер текселя остаётся от его матрицы. Ночью он нужен источникам света.
+            if redraw[i] || !self.shadows_on {
+                self.globals.sun_texel[i / 4][i % 4] = 2.0 / (cascade.row(0).truncate().length().max(1e-6) * self.shadow_size as f32);
+            }
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
                 let wind = self.globals.wind;
@@ -4903,7 +4909,7 @@ impl Renderer {
             let ordered = self.grass_order.enabled;
             if ordered {
                 let first = self.models.len() + self.dynamic.len();
-                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, camera.forward(), GRASS_DISTANCE, &planes);
+                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, GRASS_DISTANCE, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
                 if gi == 2 && ao_power > 0.0 {
