@@ -3271,7 +3271,36 @@ impl Script {
             }
         }
         self.saved_maps = l.visited.iter().cloned().collect();
+        self.restore_isl_version();
         self.pump_journal();
+    }
+
+    /// ISL держит версию кампании в переменных `GlobalVar` и копирует её на новую карту через `GAME_VERSION`.
+    /// После загрузки Lua создаётся заново. Если старая сборка успела потерять значение текущей карты,
+    /// версия кампании остаётся в сохранённой сцене Края, где её записал первый `GlobalVar`.
+    fn restore_isl_version(&self) {
+        let globals = self.lua.globals();
+        if globals.get::<mlua::String>("ISL_VERSION").is_err() {
+            return;
+        }
+        let Some(id) = self.shared.borrow().world.find("GlobalVar") else { return };
+        let Ok(vars) = globals.get::<Table>("__TriggerVars") else { return };
+        let Ok(table) = vars.get::<Table>(id).or_else(|_| self.lua.create_table()) else { return };
+        let version = table.get::<String>("ISLVersion").ok().filter(|v| !v.is_empty()).or_else(|| {
+            let start = self.saved_maps.get("r1m1")?;
+            let trigger = start.children_named("Object").find(|n| n.attr("Name") == Some("GlobalVar"))?;
+            crate::save::trigger_state(trigger).vars.into_iter().find_map(|(name, value)| {
+                match value {
+                    crate::save::Var::Str(version) if name == "ISLVersion" && !version.is_empty() => Some(version),
+                    _ => None,
+                }
+            })
+        });
+        if let Some(version) = version {
+            if table.set("ISLVersion", version.as_str()).is_ok() && vars.set(id, table).is_ok() {
+                let _ = globals.set("GAME_VERSION", version);
+            }
+        }
     }
 
     /// Сцена посещённой карты, если игрок на ней был (её `LoadVisitedMap` читает вместо сцены карты).
