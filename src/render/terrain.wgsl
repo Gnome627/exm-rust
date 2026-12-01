@@ -22,10 +22,14 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
     return out;
 }
 
-fn layer(cell: vec2<i32>) -> i32 {
+fn tile_quad(base: vec2<i32>) -> vec4<i32> {
     let side = i32(g.params.y);
-    let c = clamp(cell, vec2<i32>(0), vec2<i32>(side - 1));
-    return i32(textureLoad(tile_index, c, 0).r);
+    let c = clamp(base, vec2<i32>(0), vec2<i32>(side - 1));
+    let quad = textureLoad(tile_index, c, 0);
+    // Правый и дальний края упакованы с повтором. За нулевым краем
+    // обе позиции оси должны читать нулевой тайл.
+    let columns = select(quad, quad.rrbb, base.x < 0);
+    return vec4<i32>(select(columns, columns.rgrg, base.y < 0));
 }
 
 // Рисунок тайлов в точке (серый: цвет даёт лайтмап).
@@ -40,10 +44,11 @@ fn tile_color(world: vec3<f32>) -> vec3<f32> {
     let uv = world.xz / TILE;
     let dx = dpdxCoarse(uv);
     let dy = dpdyCoarse(uv);
-    let l00 = layer(base);
-    let l10 = layer(base + vec2<i32>(1, 0));
-    let l01 = layer(base + vec2<i32>(0, 1));
-    let l11 = layer(base + vec2<i32>(1, 1));
+    let q = tile_quad(base);
+    let l00 = q.x;
+    let l10 = q.y;
+    let l01 = q.z;
+    let l11 = q.w;
     let t00 = textureSampleGrad(tiles, tile_sampler, uv, l00, dx, dy).rgb;
     var t10 = t00;
     if (l10 != l00) {
@@ -74,10 +79,11 @@ fn puddle_soil(world: vec3<f32>) -> f32 {
     let p = (world.xz + puddle_soil_warp(world.xz)) / TILE - 0.5;
     let base = vec2<i32>(floor(p));
     let f = fract(p);
-    let a = puddle_tile(layer(base));
-    let b = puddle_tile(layer(base + vec2<i32>(1, 0)));
-    let c = puddle_tile(layer(base + vec2<i32>(0, 1)));
-    let d = puddle_tile(layer(base + vec2<i32>(1, 1)));
+    let q = tile_quad(base);
+    let a = puddle_tile(q.x);
+    let b = puddle_tile(q.y);
+    let c = puddle_tile(q.z);
+    let d = puddle_tile(q.w);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 

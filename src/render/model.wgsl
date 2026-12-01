@@ -4,6 +4,12 @@
 // Alpha-to-coverage (опция «Сглаживание» с MSAA): альфа-тест отдаёт не «есть/нет», а долю выборок точки — край
 // листвы и сеток сглаживается, как край треугольника. Ставит конвейер (`PipelineSpec::coverage`).
 override A2C: bool = false;
+// Конвейер непрозрачных моделей: ранняя глубина без discard и alpha-to-coverage.
+override OPAQUE_MODEL: bool = false;
+// Трава получает свой конвейер и только нужный ей путь шейдера.
+override GRASS_ONLY: bool = false;
+// Качающаяся листва с одним диффузом: свой путь без веток дорог, травы, бликов и отражений.
+override FOLIAGE_ONLY: bool = false;
 
 struct Material {
     diffuse: vec4<f32>,
@@ -114,23 +120,24 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
 
 @vertex
 fn vs(in: VsIn) -> VsOut {
+    var out: VsOut;
+    // Путь без сортировки травы отправляет на GPU целые клетки.
+    if (!FOLIAGE_ONLY && material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
+        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        return out;
+    }
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var pos = in.pos;
-    if (material.flags.z > 0.5 && material.flags.z < 1.5) {
+    if (FOLIAGE_ONLY || (!GRASS_ONLY && material.flags.z > 0.5 && material.flags.z < 1.5)) {
         pos = tree_bend(pos);
     }
     var world = m * vec4<f32>(pos, 1.0);
-    if (material.flags.z > 1.5) {
+    if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5)) {
         let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
     }
-    var out: VsOut;
     out.clip = g.view_proj * world;
-    // Дальше своей дальности экземпляр целиком выбрасывается за экран.
-    if (material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
-        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-    }
     out.world = world.xyz;
     out.normal = (m * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
@@ -138,7 +145,7 @@ fn vs(in: VsIn) -> VsOut {
     out.uv2 = in.uv2;
     out.rain_pos = world.xz;
     out.rain_view = g.camera.xyz - world.xyz;
-    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+    if (!GRASS_ONLY && !FOLIAGE_ONLY && g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
         material.flags.x < 0.5 && material.flags.z < 0.5) {
         let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
         let view = out.rain_view;
@@ -149,8 +156,9 @@ fn vs(in: VsIn) -> VsOut {
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
-    if (material.flags.z > 1.5 && g.weather.w < 0.5) {
-        if (fog_volume_at(world.xyz).a >= 0.0) {
+    if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5) && g.weather.w < 0.5) {
+        let volume = fog_volume_at(world.xyz);
+        if (volume.a >= 0.0) {
             out.glow = air_glow(world.xyz);
         }
         let p = world.xyz;
@@ -159,7 +167,7 @@ fn vs(in: VsIn) -> VsOut {
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p), puddle_grass(p));
+        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount_at(p, volume), puddle_grass(p));
     }
     return out;
 }
@@ -278,8 +286,62 @@ fn ggx_highlight(n: vec3<f32>, v: vec3<f32>, roughness: f32, strength: f32) -> f
     return highlight / (1.0 + 4.0 * highlight);
 }
 
+fn model_coverage(alpha: f32, cutout: bool) -> f32 {
+    // Порог оригинала: 100 из 255. При MSAA растягиваем альфу за порогом
+    // на ширину её перепада в один пиксель для маски покрытия.
+    let threshold = 0.39;
+    let cover = clamp((alpha - threshold) / max(fwidth(alpha), 1e-4) + 0.5, 0.0, 1.0);
+    let soft = A2C && g.weather.w < 0.5 && cutout;
+    if (cutout && select(alpha < threshold, cover <= 0.0, soft)) {
+        discard;
+    }
+    return select(select(alpha, 1.0, A2C), cover, soft);
+}
+
+fn model_shadow_at(world: vec3<f32>, vn: vec3<f32>) -> vec3<f32> {
+    // Сдвиг на полтекселя каскада, к скользящему солнцу — до двух (№142).
+    let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
+    return world + vn * sun_texel_at(world) * (0.5 + 1.5 * grazing);
+}
+
+fn foliage_color(in: VsOut, front: bool) -> vec4<f32> {
+    let tex = textureSample(albedo, albedo_sampler, in.uv);
+    let out_a = model_coverage(tex.a, true);
+    var vn = normalize(in.normal);
+    if (front == (g.options.w > 0.0)) {
+        vn = -vn;
+    }
+    let visibility = sun_visibility(model_shadow_at(in.world, vn)) * cloud_light(in.world);
+    let world_pass = g.weather.w < 0.5;
+    var t = vec3<f32>(1.0);
+    if (g.options.x > 0.0 && world_pass) {
+        t = ground_tint(in.world, vn);
+    }
+    var light: vec3<f32>;
+    if (material.flags.y < 0.5) {
+        let lum = max(dot(vn, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
+        let ambient = g.ambient.rgb * mix(vec3<f32>(1.0), t, min(0.5 * g.options.x, 1.0));
+        light = max(ambient + g.diffuse.rgb * lum, vec3<f32>(0.0));
+    } else {
+        light = shade(visibility);
+        if (world_pass) {
+            light *= g.plant.rgb;
+        }
+        light *= mix(vec3<f32>(1.0), t, 0.35 * g.options.x);
+    }
+    let color = tex.rgb * light;
+    if (g.weather.w > 0.5) {
+        return vec4<f32>(color, 1.0);
+    }
+    var ls = vec3<f32>(0.0);
+    if (g.lights.x > 0.5) {
+        ls = light_sum(in.world, vn);
+    }
+    return vec4<f32>(fog_and_lights(color, tex.rgb, ls, in.world), out_a);
+}
+
 fn model_color(in: VsOut, front: bool) -> vec4<f32> {
-    if (material.flags.z > 1.5) {
+    if (!OPAQUE_MODEL && material.flags.z > 1.5) {
         return grass_color(in, front);
     }
     // Каждая выборка — только у материала, которому она нужна (флаги материала одни на весь вызов отрисовки, ветвление
@@ -397,24 +459,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
             cube = textureSample(cube_map, albedo_sampler, r);
         }
     }
-    // Порог альфа-теста оригинала: AlphaRef = 100 из 255.
-    let threshold = 0.39;
-    // Покрытие: альфа за порогом, растянутая на ширину своего перепада в одну точку экрана, — половина на пороге, так
-    // что без MSAA (отсечение по половине) силуэт тот же, что у теста оригинала. С MSAA доля идёт в маску выборок.
-    let cover = clamp((tex.a - threshold) / max(fwidth(tex.a), 1e-4) + 0.5, 0.0, 1.0);
-    if (material.flags.x > 0.5) {
-        if (A2C && g.weather.w < 0.5) {
-            if (cover <= 0.0) {
-                discard;
-            }
-        } else if (tex.a < threshold) {
-            discard;
-        }
-    }
-    // Альфа выхода у непрозрачного конвейера — только покрытие: у материала без альфа-теста точка закрыта целиком.
-    var out_a = tex.a;
-    if (A2C) {
-        out_a = select(1.0, cover, material.flags.x > 0.5 && g.weather.w < 0.5);
+    // С MSAA у непрозрачной модели альфа целиком покрывает выборки.
+    var out_a = select(tex.a, 1.0, A2C);
+    if (!OPAQUE_MODEL) {
+        out_a = model_coverage(tex.a, material.flags.x > 0.5);
     }
     // Точка выборки тени отодвинута по нормали, чтобы поверхность не затеняла саму себя: на полтекселя каскада, к
     // скользящему солнцу — до двух (№142: прежние постоянные 0,12 м вместе со сдвигом глубины съедали тень свеса крыши
@@ -422,8 +470,7 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // дважды, 18 выборок карты теней на пиксель).
     var shadow_at = in.world;
     if (material.flags.w < 0.5) {
-        let grazing = 1.0 - abs(dot(vn, g.sun.xyz));
-        shadow_at = in.world + vn * sun_texel_at(in.world) * (0.5 + 1.5 * grazing);
+        shadow_at = model_shadow_at(in.world, vn);
     }
     // Тени от облаков (№170) и рельефа (№233): лежащее на земле (полотно) — с маской запечённых теней лайтмапа, как
     // сама земля.
@@ -606,6 +653,12 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (FOLIAGE_ONLY) {
+        return foliage_color(in, front);
+    }
+    if (GRASS_ONLY) {
+        return grass_color(in, front);
+    }
     return model_color(in, front);
 }
 

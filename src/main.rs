@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.19.0";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.19.9";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -79,6 +79,7 @@ mod video;
 mod ragdoll;
 mod loading;
 mod perf;
+mod frame_profile;
 mod posteffects;
 mod camerashake;
 
@@ -757,7 +758,12 @@ fn main() -> Result<()> {
     let console = new_console(&game, args.console);
     let event_loop = EventLoop::new()?;
     let bindings = input::Bindings::load(&game);
-    let mut app = App { net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut frame_trace = frame_profile::Trace::open()?;
+    if let Some(out) = frame_trace.as_mut() {
+        out.meta("версия", RELEASE);
+        out.meta("режим", "окно");
+    }
+    let mut app = App { frame_trace, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -786,7 +792,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
     ui::text::set_screen_height(height);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let instance = graphics_instance();
-    let (_, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
+    let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, None))?;
     let started = Instant::now();
     if let Some(g) = &args.gfx {
         settings.graphics.apply_str(g);
@@ -1510,12 +1516,35 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 renderer.set_model_views(game, views);
                 renderer.graphics = menu.settings.graphics;
                 post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
-                // `EXM_BENCH=сек`: ещё столько секунд кадров как в окне на 144 Гц — шаги мира по накопленному времени,
-                // синхронизация, анимации, интерфейс, подготовка отрисовки и ожидание видеокарты; итог — среднее,
-                // 95-й процентиль и худший кадр по частям. Им меряется работа кадра без синхронизации с монитором.
+                // `EXM_BENCH=сек`: фиксированная шкала симуляции, кадры без поверхности и синхронизации с монитором.
                 if let Some(bench) = std::env::var("EXM_BENCH").ok().and_then(|v| v.parse::<f32>().ok()) {
                     let view = target.create_view(&Default::default());
-                    let dt = 1.0 / 144.0;
+                    let mut trace = frame_profile::Trace::open()?;
+                    let pipelined = (trace.is_some() || std::env::var_os("EXM_BENCH_PIPELINE").is_some())
+                        && std::env::var_os("EXM_BENCH_DUMP").is_none() && renderer.overdraw.is_none();
+                    let hz = std::env::var("EXM_BENCH_HZ").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&v| (30..=1000).contains(&v)).unwrap_or(144);
+                    let dt = 1.0 / hz as f32;
+                    let warmup = std::env::var("EXM_BENCH_WARMUP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if pipelined { 2.0 } else { 0.0 });
+                    anyhow::ensure!(bench.is_finite() && bench > 0.0 && warmup.is_finite() && warmup >= 0.0, "некорректная длительность стенда или прогрева");
+                    let warm_frames = (warmup * hz as f32).round() as usize;
+                    let measured_frames = (bench * hz as f32).round() as usize;
+                    anyhow::ensure!(measured_frames > 0, "стенд короче одного кадра");
+                    let total_frames = warm_frames.checked_add(measured_frames).context("слишком длинный стенд")?;
+                    let mut submissions = std::collections::VecDeque::new();
+                    let mut gpu_samples = Vec::new();
+                    let mut measured_at = Instant::now();
+                    let look_spin = std::env::var("EXM_LOOK_SPIN").ok().and_then(|v| v.parse::<f32>().ok());
+                    if let Some(trace) = trace.as_mut() {
+                        trace.meta("версия", RELEASE);
+                        trace.meta("адаптер", &format!("{:?}", adapter.get_info()));
+                        trace.meta("режим", if pipelined { "стенд, до 3 кадров в полёте" } else { "стенд, ожидание каждого кадра" });
+                        trace.meta("шкала симуляции, Гц", &hz.to_string());
+                        trace.meta("кадров прогрева", &warm_frames.to_string());
+                        trace.gpu_features(renderer.device.features());
+                    }
+                    if render::gputime::GpuTimer::requested() && renderer.gpu_timer.is_none() {
+                        println!("стенд: адаптер не поддерживает требуемые метки GPU");
+                    }
                     let mut pending = 0.0f32;
                     // Части: шаги, синхронизация, анимации, интерфейс, отрисовка (процессор), видеокарта.
                     // Седьмая часть — время шагов и отрисовки вместе: с шагами в другом потоке (№266) — сколько шли
@@ -1523,20 +1552,42 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let mut frames: Vec<[f64; 7]> = Vec::new();
                     let overlap = overlap_sim() && net.is_none();
                     let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
-                    let (render_before, sync_before) = (renderer.prof, drive.sync_prof);
+                    let (mut render_before, mut sync_before) = (renderer.prof, drive.sync_prof);
                     let mut prof_mark = drive.prof;
-                    let shadow_draws_before = renderer.shadow_draws;
-                    let bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
-                    let scene_bundles_before = renderer.scene_bundle_stats();
-                    let packing_before = renderer.shadow_packing_prof;
-                    let cascades_before = renderer.cascade_prof;
-                    let anim_before = renderer.anim_prof;
-                    let ai_before = drive.ai_prof;
+                    let mut shadow_draws_before = renderer.shadow_draws;
+                    let mut bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
+                    let mut scene_bundles_before = renderer.scene_bundle_stats();
+                    let mut packing_before = renderer.shadow_packing_prof;
+                    let mut cascades_before = renderer.cascade_prof;
+                    let mut anim_before = renderer.anim_prof;
+                    let mut ai_before = drive.ai_prof;
                     let mut phys_mark = drive.physics.prof;
                     let mut render_mark = renderer.prof;
                     let _ = perf::take();
                     let bench_clock = (steps + 1) as f32 * physics::STEP;
-                    for k in 0..(bench / dt) as usize {
+                    for k in 0..total_frames {
+                        if k == warm_frames {
+                            if warm_frames > 0 {
+                                let _ = renderer.device.poll(wgpu::Maintain::Wait);
+                                submissions.clear();
+                            }
+                            (render_before, sync_before) = (renderer.prof, drive.sync_prof);
+                            shadow_draws_before = renderer.shadow_draws;
+                            bundles_before = (renderer.shadow_bundle_builds, renderer.shadow_bundle_hits);
+                            scene_bundles_before = renderer.scene_bundle_stats();
+                            packing_before = renderer.shadow_packing_prof;
+                            cascades_before = renderer.cascade_prof;
+                            anim_before = renderer.anim_prof;
+                            ai_before = drive.ai_prof;
+                            measured_at = Instant::now();
+                        }
+                        let measuring = k >= warm_frames;
+                        let frame_id = (k.saturating_sub(warm_frames) + 1) as u64;
+                        let cpu_before = trace.as_mut().filter(|_| measuring).map(|out| {
+                            out.begin(&level.name, (width, height), renderer.graphics);
+                            frame_profile::CpuParts::snapshot(&renderer, Some(&drive))
+                        });
+                        let gpu_marked = measuring && renderer.gpu_timer.as_mut().is_some_and(|t| t.begin_frame(frame_id));
                         let mut f = [0.0f64; 7];
                         let mut t = Instant::now();
                         let mut lap = |slot: usize, f: &mut [f64; 7]| {
@@ -1552,9 +1603,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         lap(0, &mut f);
                         drive.sync(game, &mut level, &mut renderer);
                         lap(1, &mut f);
-                        renderer.animate((dt * 1000.0) as u32);
+                        let time_ms = |frame: usize| (frame as u64 * 1000) / u64::from(hz);
+                        renderer.animate((time_ms(k + 1) - time_ms(k)) as u32);
                         lap(2, &mut f);
-                        if let Some(spin) = std::env::var("EXM_LOOK_SPIN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        if let Some(spin) = look_spin {
                             drive.orbit_yaw = (drive.orbit_yaw + spin * dt).rem_euclid(360.0);
                         }
                         let (pos, target_at) = drive.chase(dt, &level);
@@ -1564,15 +1616,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         renderer.ui.sprites = hud.sprites();
                         post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
-                        if overlap {
+                        let submission = if overlap {
                             // Как в окне (`render_with_sim`): кадр — в другом потоке, шаги мира — здесь же.
                             renderer.stepped = pending >= physics::STEP;
                             let (drive, pending, renderer, camera) = (&mut drive, &mut pending, &mut renderer, &camera);
-                            let (draw_ms, sim_ms) = worker::run(
+                            let ((submission, draw_ms), sim_ms) = worker::run(
                                 || {
                                     let t = Instant::now();
-                                    renderer.render(&view, camera);
-                                    t.elapsed().as_secs_f64() * 1000.0
+                                    let submission = renderer.render_frame(&view, camera);
+                                    (submission, t.elapsed().as_secs_f64() * 1000.0)
                                 },
                                 || {
                                     let t = Instant::now();
@@ -1584,19 +1636,31 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             f[0] = sim_ms;
                             f[4] = draw_ms;
                             lap(6, &mut f);
+                            submission
                         } else {
-                            renderer.render(&view, &camera);
-                        }
+                            renderer.render_frame(&view, &camera)
+                        };
+                        if !overlap { lap(4, &mut f); }
                         // `EXM_BENCH_DUMP=папка`: каждый кадр стенда — в PNG (кадры подряд как в окне: мерцание, №158).
                         if let Ok(dir) = std::env::var("EXM_BENCH_DUMP") {
                             save_target(&renderer, &target, width, height, &std::path::Path::new(&dir).join(format!("{k:04}.png")))?;
                         }
-                        lap(4, &mut f);
-                        let _ = renderer.device.poll(wgpu::Maintain::Wait);
-                        lap(5, &mut f);
-                        if let Some(mut t) = renderer.gpu_timer.take() {
-                            t.collect(&renderer.device);
-                            renderer.gpu_timer = Some(t);
+                        let wait_started = Instant::now();
+                        if pipelined {
+                            submissions.push_back(submission);
+                            if submissions.len() == 3 {
+                                let done = submissions.pop_front().unwrap();
+                                let _ = renderer.device.poll(wgpu::Maintain::WaitForSubmissionIndex(done));
+                            }
+                        } else {
+                            let _ = renderer.device.poll(wgpu::Maintain::Wait);
+                        }
+                        f[5] = wait_started.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(t) = renderer.gpu_timer.as_mut() {
+                            t.collect(|sample| {
+                                if let Some(out) = trace.as_mut() { out.gpu(&sample); }
+                                gpu_samples.push(sample);
+                            });
                         }
                         if let Some(mut o) = renderer.overdraw.take() {
                             o.collect(&renderer.device);
@@ -1607,7 +1671,13 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         }
                         let (disk_ms, disk) = perf::take();
                         let work: f64 = f[1] + f[2] + f[3] + f[6];
-                        if work > 8.0 {
+                        if let (Some(out), Some(before)) = (trace.as_mut(), cpu_before) {
+                            before.record(out, frame_id, &renderer, Some(&drive));
+                            out.values(frame_id, "frame_ms", [("работа CPU", work), ("шаги мира", f[0]), ("синхронизация", f[1]), ("анимации", f[2]),
+                                ("камера и интерфейс", f[3]), ("отрисовка CPU", f[4]), ("ожидание очереди GPU", f[5]), ("чтение с диска", disk_ms)]);
+                            out.values(frame_id, "count", [("GPU-метки запрошены", gpu_marked as u8 as f64)]);
+                        }
+                        if measuring && !pipelined && work > 8.0 {
                             let parts: Vec<String> = drive.prof.iter().zip(&prof_mark).zip(drive::PROF_NAMES).map(|((a, b), n)| ((a - b) * 1000.0, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
                             let phys: Vec<String> = drive.physics.prof.iter().zip(&phys_mark).map(|(a, b)| format!("{:.1}", (a - b) * 1000.0)).collect();
                             let rparts: Vec<String> = renderer.prof.iter().zip(&render_mark).zip(render::RENDER_NAMES).map(|((a, b), n)| (a - b, n)).filter(|p| p.0 > 0.5).map(|(ms, n)| format!("{n} {ms:.1}")).collect();
@@ -1617,20 +1687,25 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         prof_mark = drive.prof;
                         phys_mark = drive.physics.prof;
                         render_mark = renderer.prof;
-                        frames.push(f);
+                        if measuring { frames.push(f); }
                     }
-                    let names = ["шаги мира", "синхронизация", "анимации", "камера и интерфейс", "отрисовка (процессор)", "видеокарта"];
+                    let _ = renderer.device.poll(wgpu::Maintain::Wait);
+                    let throughput = frames.len() as f64 / measured_at.elapsed().as_secs_f64();
+                    if let Some(t) = renderer.gpu_timer.as_mut() {
+                        t.collect(|sample| {
+                            if let Some(out) = trace.as_mut() { out.gpu(&sample); }
+                            gpu_samples.push(sample);
+                        });
+                    }
+                    if let Some(out) = trace.as_mut() { out.flush()?; }
+                    let names = ["шаги мира", "синхронизация", "анимации", "камера и интерфейс", "отрисовка (процессор)", "ожидание очереди GPU"];
                     let work = |f: &[f64; 7]| f[1] + f[2] + f[3] + f[6];
                     println!("стенд: шаги мира {}", if overlap { "одновременно с отрисовкой (№266)" } else { "до отрисовки" });
-                    let mut works: Vec<f64> = frames.iter().map(work).collect();
-                    works.sort_by(f64::total_cmp);
-                    let n = works.len().max(1);
-                    let pct = |q: f64| works[((n as f64 * q) as usize).min(n - 1)];
-                    println!("стенд: {} кадров, работа кадра (без видеокарты): среднее {:.2} мс, 95% {:.2}, худший {:.2}", frames.len(), works.iter().sum::<f64>() / n as f64, pct(0.95), pct(1.0));
+                    let n = frames.len();
+                    println!("стенд: {n} кадров, прогрев {warm_frames}, шкала симуляции {hz} Гц; обработано {throughput:.1} кадр/с вне окна");
+                    frame_profile::report("работа CPU по критическому пути", frames.iter().map(work).collect());
                     for (k, name) in names.iter().enumerate() {
-                        let mut v: Vec<f64> = frames.iter().map(|f| f[k]).collect();
-                        v.sort_by(f64::total_cmp);
-                        println!("  {name}: среднее {:.3}, 95% {:.3}, худший {:.3}", v.iter().sum::<f64>() / n as f64, v[((n as f64 * 0.95) as usize).min(n - 1)], v[n - 1]);
+                        frame_profile::report(name, frames.iter().map(|f| f[k]).collect());
                     }
                     println!("  вызовов отрисовки в тенях за кадр: {:.0}; каскады, мс: {:?}", (renderer.shadow_draws - shadow_draws_before) as f64 / n as f64, renderer.cascade_prof.iter().zip(&cascades_before).map(|(a, b)| format!("{:.3}", (a - b) / n as f64)).collect::<Vec<_>>());
                     println!("  команды теней: пересобрано {}, использовано повторно {}", renderer.shadow_bundle_builds - bundles_before.0, renderer.shadow_bundle_hits - bundles_before.1);
@@ -1639,9 +1714,17 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     println!("  упаковка подвижных теней: {:.3} мс/кадр", (renderer.shadow_packing_prof - packing_before) / n as f64);
                     println!("  анимации: частицы {:.3}, модели {:.3}", (renderer.anim_prof[0] - anim_before[0]) / n as f64, (renderer.anim_prof[1] - anim_before[1]) / n as f64);
-                    if let Some(t) = renderer.gpu_timer.as_ref() {
-                        let parts: Vec<String> = t.report().iter().map(|(l, ms)| format!("{l} {ms:.2}")).collect();
-                        println!("  видеокарта по частям (мс): {}", parts.join(", "));
+                    if renderer.gpu_timer.is_some() {
+                        println!("  покрытие GPU: {}/{n} кадров; переставленных меток: {}", gpu_samples.len(), gpu_samples.iter().map(|s| s.reordered).sum::<usize>());
+                        frame_profile::report("GPU по меткам кадра", gpu_samples.iter().map(|s| s.total).collect());
+                        let mut by_pass = std::collections::BTreeMap::<_, Vec<f64>>::new();
+                        for sample in &gpu_samples {
+                            for &(label, ms) in &sample.parts {
+                                by_pass.entry(label).or_default().push(ms);
+                            }
+                        }
+                        println!("  проходы GPU, статистика по кадрам с данным проходом:");
+                        for (name, samples) in by_pass { frame_profile::report(name, samples); }
                     }
                     if let Some(o) = renderer.overdraw.as_ref() {
                         let pixels = (width * height) as f64;
@@ -1905,6 +1988,7 @@ struct App {
     parts: [f64; 5],
     diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
     draw_diag: ([f64; render::RENDER_PARTS], u64),
+    frame_trace: Option<frame_profile::Trace>,
     /// Сумма ожидания поверхности, максимум ожидания и сумма времени показа за интервал журнала, в мс.
     surface_diag: [f64; 3],
     /// Звук и музыка (только в окне).
@@ -2019,6 +2103,10 @@ impl App {
         let surface = instance.create_surface(window.clone())?;
         let (adapter, device, queue) = pollster::block_on(render::create_device(&instance, Some(&surface)))?;
         let info = adapter.get_info();
+        if let Some(out) = self.frame_trace.as_mut() {
+            out.meta("адаптер", &format!("{info:?}"));
+            out.gpu_features(device.features());
+        }
         perf_log(&self.game.root, &format!("{RELEASE}, видеоадаптер {} ({:?}), драйвер {} {}", info.name, info.backend, info.driver, info.driver_info));
         let caps = surface.get_capabilities(&adapter);
         // Цвет считается в гамма-пространстве, поэтому нужна поверхность без sRGB-преобразования.
@@ -3005,6 +3093,17 @@ impl App {
 impl ApplicationHandler for App {
     /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(out) = self.frame_trace.as_mut() {
+            if let Some(state) = self.state.as_mut() {
+                let _ = state.renderer.device.poll(wgpu::Maintain::Wait);
+                if let Some(t) = state.renderer.gpu_timer.as_mut() {
+                    t.collect(|sample| out.gpu(&sample));
+                }
+            }
+            if let Err(e) = out.flush() {
+                perf_log(&self.game.root, &format!("EXM_FRAME_TRACE: {e}"));
+            }
+        }
         self.net_leave();
         quit_now(self.state.as_ref().map(|s| &*s.window));
     }
@@ -3324,7 +3423,11 @@ impl App {
                 // Части кадра до него — долгий кадр в `exm_perf.log` пишет, что в нём выросло (№146).
                 let parts_before = self.parts;
                 let prof_before = self.state.as_ref().and_then(|s| s.drive.as_ref()).map(|d| d.prof);
-                let dt = (now - self.last).as_secs_f32().min(0.1);
+                let trace_before = self.frame_trace.as_ref().and_then(|_| self.state.as_ref()).map(|s| {
+                    frame_profile::CpuParts::snapshot(&s.renderer, s.drive.as_ref())
+                });
+                let interval = now - self.last;
+                let dt = interval.as_secs_f32().min(0.1);
                 self.last = now;
                 if self.video_frame(dt) {
                     if let Some(s) = self.state.as_ref() {
@@ -3506,6 +3609,10 @@ impl App {
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
                         post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         let before_draw = state.renderer.prof;
+                        let trace_frame = self.frame_trace.as_mut().map(|out| {
+                            out.begin(&self.level.name, (state.config.width, state.config.height), state.renderer.graphics)
+                        });
+                        let gpu_marked = trace_frame.is_some_and(|id| state.renderer.gpu_timer.as_mut().is_some_and(|t| t.begin_frame(id)));
                         match (state.sim_job.take(), state.drive.as_mut()) {
                             (Some(job), Some(drive)) => {
                                 let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
@@ -3539,7 +3646,23 @@ impl App {
                         }
                         let present_started = Instant::now();
                         frame.present();
-                        self.surface_diag[2] += present_started.elapsed().as_secs_f64() * 1000.0;
+                        let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+                        self.surface_diag[2] += present_ms;
+                        if let (Some(out), Some(id)) = (self.frame_trace.as_mut(), trace_frame) {
+                            if let Some(before) = trace_before {
+                                before.record(out, id, &state.renderer, state.drive.as_ref());
+                            }
+                            out.values(id, "frame_ms", [("интервал от предыдущего кадра", interval.as_secs_f64() * 1000.0),
+                                ("работа CPU", work), ("обновление", game_ms), ("отрисовка с перекрытием", draw * 1000.0),
+                                ("получение поверхности", acquire_ms), ("показ", present_ms), ("чтение с диска", disk_ms)]);
+                            out.values(id, "cpu_update_ms", ["сеть", "шаги мира", "синхронизация", "звук", "меню и консоль"]
+                                .into_iter().zip(self.parts.into_iter().zip(parts_before).map(|(a, b)| (a - b) * 1000.0)));
+                            out.values(id, "count", [("GPU-метки запрошены", gpu_marked as u8 as f64), ("окно в фокусе", self.focused as u8 as f64)]);
+                            if let Some(t) = state.renderer.gpu_timer.as_mut() {
+                                let _ = state.renderer.device.poll(wgpu::Maintain::Poll);
+                                t.collect(|sample| out.gpu(&sample));
+                            }
+                        }
                     }
                     // Поверхность устарела (свёрнутое окно, смена режима) — пересоздать.
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {

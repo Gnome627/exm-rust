@@ -73,6 +73,25 @@ fn pack(c: Cell, b: &Bent) -> [u32; 4] {
     let snorm = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
     [snorm(d.x) | snorm(d.y) << 16, b.touched.to_bits(), b.ground.to_bits(), texel(c).2]
 }
+fn leaf_roots(vertices: usize, indices: &[u16]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut v: usize) -> usize {
+        while parent[v] != v {
+            parent[v] = parent[parent[v]];
+            v = parent[v];
+        }
+        v
+    }
+    let mut parent: Vec<usize> = (0..vertices).collect();
+    for t in indices.chunks(3) {
+        let a = root(&mut parent, usize::from(t[0]));
+        for &v in &t[1..] {
+            let b = root(&mut parent, usize::from(v));
+            parent[b] = a;
+        }
+    }
+    (0..vertices).map(|v| root(&mut parent, v)).collect()
+}
+
 /// Протяжённость листа травы для шейдера (№277). Кустик — 20–40 вертикальных листов-четырёхугольников по 2–4,6 м, а
 /// поле следа читается в вершине: лист, через середину которого прошла колея 0,5 м, с углами вне её стоял нетронутым
 /// («травинки по бокам»). Верхней вершине листа (y > 0; нижние уходят в землю и не гнутся) в `uv1` кладётся смещение
@@ -81,26 +100,12 @@ fn pack(c: Cell, b: &Bent) -> [u32; 4] {
 /// листа видят одну и ту же колею и гнутся вместе. `uv1` трава не читает — у неё свой путь цвета (`grass_color`).
 pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
     for mesh in &mut model.meshes {
-        let n = mesh.vertices.len();
-        let mut parent: Vec<usize> = (0..n).collect();
-        fn root(p: &mut [usize], mut x: usize) -> usize {
-            while p[x] != x { p[x] = p[p[x]]; x = p[x]; }
-            x
-        }
-        for t in mesh.indices.chunks(3) {
-            let a = root(&mut parent, t[0] as usize);
-            for &j in &t[1..] {
-                let b = root(&mut parent, j as usize);
-                parent[b] = a;
-            }
-        }
         let mut leaves: HashMap<usize, Vec<usize>> = HashMap::new();
-        for v in 0..n {
-            let r = root(&mut parent, v);
+        for (v, r) in leaf_roots(mesh.vertices.len(), &mesh.indices).into_iter().enumerate() {
             leaves.entry(r).or_default().push(v);
         }
         let at = |v: usize| Vec2::new(mesh.vertices[v].pos[0], mesh.vertices[v].pos[2]);
-        let mut spans = vec![[0.0_f32; 2]; n];
+        let mut spans = vec![[0.0_f32; 2]; mesh.vertices.len()];
         for leaf in leaves.values() {
             for &v in leaf.iter().filter(|&&v| mesh.vertices[v].pos[1] > 0.0) {
                 let farthest = |top: bool| leaf.iter().copied().filter(|&o| o != v && (!top || mesh.vertices[o].pos[1] > 0.0))
@@ -114,6 +119,53 @@ pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
             vertex.uv1 = span;
         }
     }
+}
+
+/// Убираем целые листы, сохраняя центры кустов и распределяя оставшиеся листы по площади.
+pub(super) fn thin_leaves(model: &mut crate::formats::gam::Model, density: u32) {
+    for mesh in &mut model.meshes {
+        mesh.indices = leaf_indices(mesh, density);
+    }
+}
+
+/// Подмножество исходных индексов. Более редкие варианты сохраняют те же листы, что и плотные.
+pub(super) fn leaf_indices(mesh: &crate::formats::gam::Mesh, density: u32) -> Vec<u16> {
+    let roots = leaf_roots(mesh.vertices.len(), &mesh.indices);
+    let mut used = vec![false; roots.len()];
+    for &index in &mesh.indices {
+        used[usize::from(index)] = true;
+    }
+    let mut centers = vec![(Vec2::ZERO, 0u32); roots.len()];
+    for ((vertex, root), used) in mesh.vertices.iter().zip(&roots).zip(used) {
+        if used {
+            centers[*root].0 += Vec2::new(vertex.pos[0], vertex.pos[2]);
+            centers[*root].1 += 1;
+        }
+    }
+    let leaves: Vec<_> = centers.into_iter().enumerate()
+        .filter(|(_, (_, count))| *count != 0)
+        .map(|(root, (sum, count))| (root, sum / count as f32))
+        .collect();
+    let keep = (leaves.len() * density as usize).div_ceil(100);
+    if keep >= leaves.len() {
+        return mesh.indices.clone();
+    }
+    let center = leaves.iter().map(|(_, p)| *p).sum::<Vec2>() / leaves.len() as f32;
+    let mut highest: Vec<_> = leaves.iter().map(|(_, p)| -p.distance_squared(center)).collect();
+    let mut selected = vec![false; roots.len()];
+    for step in 0..keep {
+        let Some((i, score)) = highest.iter().copied().enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+        debug_assert!(score.is_finite());
+        let (root, point) = leaves[i];
+        selected[root] = true;
+        highest[i] = f32::NEG_INFINITY;
+        for (score, (_, other)) in highest.iter_mut().zip(&leaves) {
+            let distance = other.distance_squared(point);
+            *score = if step == 0 && score.is_finite() { distance } else { score.min(distance) };
+        }
+    }
+    mesh.indices.iter().copied().filter(|&v| selected[roots[usize::from(v)]]).collect()
 }
 pub(super) fn layout() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::VERTEX,
@@ -253,5 +305,29 @@ mod tests {
             assert!((Vec2::from(other.uv1) + span).length() < 1e-4);
         }
         assert_eq!(tops, 74);
+    }
+
+    #[test]
+    fn lower_density_keeps_complete_leaves() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
+        let mesh = &model.meshes[0];
+        let roots = leaf_roots(mesh.vertices.len(), &mesh.indices);
+        let counts = |indices: &[u16]| {
+            let mut out = vec![0; roots.len()];
+            for &vertex in indices {
+                out[roots[usize::from(vertex)]] += 1;
+            }
+            out
+        };
+        let half = leaf_indices(mesh, 50);
+        let three_quarters = counts(&leaf_indices(mesh, 75));
+        assert!(counts(&half).into_iter().zip(three_quarters).all(|(sparse, dense)| sparse <= dense));
+        let old = counts(&mesh.indices);
+        thin_leaves(&mut model, 50);
+        assert_eq!(model.meshes[0].indices, half);
+        let new = counts(&model.meshes[0].indices);
+        assert_eq!(new.iter().filter(|&&n| n != 0).count(), 19);
+        assert!(new.into_iter().zip(old).all(|(a, b)| a == 0 || a == b));
     }
 }
