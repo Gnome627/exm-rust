@@ -4699,7 +4699,7 @@ impl Drive {
             self.hit_kinds[match hit {
                 physics::Hit::World(_) => 0,
                 physics::Hit::Placement(_) => 1,
-                physics::Hit::Breakable(_) => 2,
+                physics::Hit::Breakable(_) | physics::Hit::ScriptedBreakable(_) => 2,
                 physics::Hit::Car(_) => 3,
             }] += 1;
         }
@@ -4727,6 +4727,15 @@ impl Drive {
             physics::Hit::Breakable(index) => {
                 if !matches!(shot.who, Who::Turret(_)) {
                     self.breakable_wave(game, level, index);
+                }
+            }
+            physics::Hit::ScriptedBreakable(id) => {
+                if !matches!(shot.who, Who::Turret(_)) {
+                    if let Some((proto, at)) = self.scripted_breakable_at(id) {
+                        if let Some(blast) = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())) {
+                            self.waves.push(Wave { at, blast, attacker: None, gun: None });
+                        }
+                    }
                 }
             }
             physics::Hit::Car(collider) => {
@@ -4781,6 +4790,11 @@ impl Drive {
             physics::Hit::Car(_) => format!("ET_PS_{e}VEHICLEEXPLOSION"),
             physics::Hit::Breakable(index) => {
                 let t = game.prototype_attr(&level.placements[*index].prototype, "EffectType").unwrap_or("").trim();
+                format!("ET_PS_{e}{t}HIT")
+            }
+            physics::Hit::ScriptedBreakable(id) => {
+                let proto = self.scripted_breakable_at(*id).map(|(proto, _)| proto);
+                let t = proto.as_deref().and_then(|p| game.prototype_attr(p, "EffectType")).unwrap_or("").trim();
                 format!("ET_PS_{e}{t}HIT")
             }
         };
@@ -4862,6 +4876,13 @@ impl Drive {
                     let parts = level.targets[target].parts.len().max(1) as f32;
                     let dist = level.placements[index].pos.distance(at);
                     self.hurt_turret(level, target, blast.damage_at(dist) / parts, attacker, true);
+                }
+                physics::Hit::ScriptedBreakable(id) => {
+                    let Some((proto, pos)) = self.scripted_breakable_at(id) else { continue };
+                    let threshold = game.prototype_f32(&proto, "CriticalHitEnergy").unwrap_or(0.0);
+                    if blast.force_at(pos.distance(at)) > game.config_f32("ai_bo_activate_coeff", 0.01) * threshold {
+                        self.scripted_breaks.push((id, true));
+                    }
                 }
                 physics::Hit::World(_) => {}
             }
@@ -8271,7 +8292,7 @@ impl Drive {
                 // Пешеход (`PhysicUnit`) без физики (`DisablePhysics`): сквозь него проезжают, а задевают — гибнет; пули
                 // его находят.
                 if game.prototype_attr(&proto, "Class") == Some("BreakableObject") {
-                    let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
+                    let colliders = self.physics.add_scripted_breakable(game, id, &proto, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
                     self.scripted_breakables.insert(id, (model.clone(), colliders));
                 } else if !matches!(game.prototype_attr(&proto, "Class"), Some("PhysicUnit" | "Submarine")) {
                     let colliders = self.physics.add_switchable_solid(game, &model, Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, pos));
@@ -11038,7 +11059,7 @@ impl Drive {
                 }
                 if let Some((model, colliders)) = self.scripted_breakables.get_mut(&id) {
                     self.physics.remove_colliders(colliders);
-                    *colliders = self.physics.add_switchable_solid(game, model, at);
+                    *colliders = self.physics.add_scripted_breakable(game, id, &e.prototype, model, at);
                 }
                 // Твёрдая пустышка поехала: её геометрия переходит с неподвижного мира на своё кинематическое тело.
                 if let Some(&body) = self.moving_solids.get(&id) {
@@ -11390,6 +11411,12 @@ impl Drive {
             self.net_op_placement(ev.placement, ev.removed);
             self.set_breakable_state(game, level, renderer, ev);
         }
+        for id in self.physics.take_scripted_rams() {
+            if let Some((proto, _)) = self.scripted_breakable_at(id) {
+                let explosive = game.prototype_attr(&proto, "BlastWave").and_then(|b| game.blast(b.trim())).is_some();
+                self.scripted_breaks.push((id, explosive));
+            }
+        }
         for (id, destroyed) in std::mem::take(&mut self.scripted_breaks) {
             self.break_scripted(game, renderer, id, destroyed);
         }
@@ -11458,13 +11485,19 @@ impl Drive {
         }
     }
 
-    /// `SetEnabled`/`SetDestroyed` ломаемого объекта из скрипта (`CreateNewObject`: его твёрдая модель — не ломаемое
-    /// тело). Уничтожимый уходит из мира (`Remove`) и сменяется обломками — `BrokenModel` или `DestroyedModel`, с
+    fn scripted_breakable_at(&self, id: i32) -> Option<(String, Vec3)> {
+        let sh = self.script.as_ref()?.shared.borrow();
+        let e = sh.world.get(id).filter(|e| e.alive)?;
+        Some((e.prototype.clone(), e.pos))
+    }
+
+    /// Смена состояния ломаемого объекта из скрипта. Уничтожимый уходит из мира (`Remove`)
+    /// и сменяется обломками — `BrokenModel` или `DestroyedModel`, с
     /// `BreakEffect`, убранный — и со своей волной; неуничтожимый убранный просто уходит. Сорвать неуничтожимый объект из
     /// скрипта нельзя: таких в данных нет.
     fn break_scripted(&mut self, game: &Game, renderer: &mut Renderer, id: i32, destroyed: bool) {
         let Some(shared) = self.script.as_ref().map(|s| s.shared.clone()) else { return };
-        let Some((proto, pos, rot, scale)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.pos, e.rot, e.scale)) else { return };
+        let Some((proto, name, pos, rot, scale)) = shared.borrow().world.get(id).filter(|e| e.alive).map(|e| (e.prototype.clone(), e.name.clone(), e.pos, e.rot, e.scale)) else { return };
         let destroyable = game.prototype_f32(&proto, "Destroyable").unwrap_or(0.0) > 0.0;
         if !destroyed && !destroyable {
             return;
@@ -11477,6 +11510,7 @@ impl Drive {
             renderer.release_dynamic(h);
         }
         shared.borrow_mut().world.remove(id);
+        self.dead_names.push(name);
         if std::env::var_os("EXM_DEBUG_BREAK").is_some() {
             println!("ломаемый из скрипта {id} ({proto}): {} уничтожимый {destroyable}", if destroyed { "убран" } else { "сорван" });
         }

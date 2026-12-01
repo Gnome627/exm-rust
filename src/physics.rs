@@ -177,6 +177,7 @@ pub enum Surface {
 /// Во что попала пуля.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
+    ScriptedBreakable(i32),
     /// Рельеф, дорога, обстановка без владельца.
     World(Surface),
     /// Твёрдая расстановка уровня (например, часть турели): её номер.
@@ -339,6 +340,8 @@ pub struct Physics {
     /// Сорванные на последних шагах (номера расстановок), пока бой их не забрал.
     broken_now: Vec<(usize, bool)>,
     breakable_colliders: HashMap<ColliderHandle, usize>,
+    scripted_breakable_colliders: HashMap<ColliderHandle, (i32, f32, bool)>,
+    scripted_rams: Vec<i32>,
     /// Сорванные на шарнире у основания (№251): тело → ось шарнира в мире и радиус «стопы» вокруг неё (`Hooks::pivots`).
     breakable_pivots: HashMap<RigidBodyHandle, (Point3<f32>, f32)>,
     /// Коллайдеры твёрдой обстановки -> номер расстановки.
@@ -376,6 +379,15 @@ pub struct Physics {
 }
 
 /// Геомы модели (`GetCollisionInfoByServerHandle`) формами rapier в осях модели, с масштабом экземпляра.
+fn breakable_shapes(model: Option<&gam::Model>, scale: Vec3, half: Vec3) -> (Vec<(SharedShape, Isometry3<f32>)>, bool) {
+    let shapes = model.map_or_else(Vec::new, |m| geom_shapes(m, scale));
+    if shapes.is_empty() {
+        (vec![(SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0))], false)
+    } else {
+        (shapes, true)
+    }
+}
+
 fn geom_shapes(model: &gam::Model, scale: Vec3) -> Vec<(SharedShape, Isometry3<f32>)> {
     model
         .geoms
@@ -750,6 +762,8 @@ impl Physics {
             broken_now: Vec::new(),
             prof: [0.0; 3],
             breakable_colliders: HashMap::new(),
+            scripted_breakable_colliders: HashMap::new(),
+            scripted_rams: Vec::new(),
             breakable_pivots: HashMap::new(),
             solid_colliders: HashMap::new(),
             town_layers: HashMap::new(),
@@ -889,6 +903,26 @@ impl Physics {
         let before: std::collections::HashSet<ColliderHandle> = self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().collect()).unwrap_or_default();
         self.add_model_solid(&m, pos, rot, scale, None);
         self.bodies.get(self.world_body).map(|b| b.colliders().iter().copied().filter(|c| !before.contains(c)).collect()).unwrap_or_default()
+    }
+
+    pub fn add_scripted_breakable(&mut self, game: &Game, id: i32, proto: &str, model: &str, at: Mat4) -> Vec<ColliderHandle> {
+        let Some(b) = crate::level::breakable_of(game, proto) else { return Vec::new() };
+        let (scale, rot, pos) = at.to_scale_rotation_translation();
+        let model = game.model_file(model).and_then(|file| gam::Model::load(&file).ok());
+        let half = b.size * scale.abs() * 0.5;
+        let (shapes, _) = breakable_shapes(model.as_ref(), scale, half);
+        let place = iso(pos, rot);
+        shapes.into_iter().map(|(shape, local)| {
+            let handle = self.insert_breakable_shape(shape, place * local);
+            self.scripted_breakable_colliders.insert(handle, (id, b.critical_energy, b.destroyable));
+            handle
+        }).collect()
+    }
+
+    fn insert_breakable_shape(&mut self, shape: SharedShape, at: Isometry3<f32>) -> ColliderHandle {
+        let collider = ColliderBuilder::new(shape).position(at).friction(0.7).mass_properties(NO_MASS)
+            .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
+        self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies)
     }
 
     /// Часть дота из скрипта: луч и волна должны видеть тот же индекс, что у части из сцены.
@@ -1032,18 +1066,13 @@ impl Physics {
             let half_size = b.size * p.scale.abs() * 0.5;
             let half = Vector3::new(half_size.x, half_size.y, half_size.z);
             let model = models.entry(p.model.as_str()).or_insert_with(|| game.model_file(&p.model).and_then(|f| gam::Model::load(&f).ok()));
-            let mut shapes = model.as_ref().map_or(Vec::new(), |m| geom_shapes(m, p.scale));
-            let model_shapes = !shapes.is_empty();
-            if shapes.is_empty() {
-                shapes.push((SharedShape::cuboid(half.x, half.y, half.z), Isometry3::translation(0.0, half.y, 0.0)));
-            }
+            let (shapes, model_shapes) = breakable_shapes(model.as_ref(), p.scale, half_size);
             // `GetBounds` — полные размеры первой формы (коробки); половина большей из X и Z — высота шарнира.
             let hinge = shapes[0].0.as_cuboid().map_or(half.x.max(half.z), |c| c.half_extents.x.max(c.half_extents.z));
             let colliders: Vec<ColliderHandle> = shapes
                 .into_iter()
                 .map(|(shape, local)| {
-                    let collider = ColliderBuilder::new(shape).position(place * local).friction(0.7).mass_properties(NO_MASS).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::ALL));
-                    let handle = self.colliders.insert_with_parent(collider, self.world_body, &mut self.bodies);
+                    let handle = self.insert_breakable_shape(shape, place * local);
                     self.breakable_colliders.insert(handle, self.breakables.len());
                     handle
                 })
@@ -1262,6 +1291,8 @@ impl Physics {
         let (collider, distance) = self.q_cast_ray(&ray, max, true, filter)?;
         let hit = if let Some(&index) = self.breakable_colliders.get(&collider) {
             Hit::Breakable(self.breakables[index].placement)
+        } else if let Some(&(id, _, _)) = self.scripted_breakable_colliders.get(&collider) {
+            Hit::ScriptedBreakable(id)
         } else if let Some(&placement) = self.solid_colliders.get(&collider) {
             Hit::Placement(placement)
         } else if self.colliders[collider].parent().is_some_and(|b| !self.bodies[b].is_fixed()) {
@@ -1929,12 +1960,17 @@ impl Physics {
         // Рельеф, дороги и сетки построек волне не нужны, а точная проверка шара с ними дорогая (разрыв мины стоил
         // 11 мс): они отсеиваются до неё, по коробкам.
         let wanted = |collider: ColliderHandle, c: &Collider| {
-            self.breakable_colliders.contains_key(&collider) || self.solid_colliders.contains_key(&collider) || c.parent().is_some_and(|b| !self.bodies[b].is_fixed())
+            self.breakable_colliders.contains_key(&collider) || self.scripted_breakable_colliders.contains_key(&collider)
+                || self.solid_colliders.contains_key(&collider) || c.parent().is_some_and(|b| !self.bodies[b].is_fixed())
         };
         self.q_intersections_with_shape(&at, &Ball::new(radius), QueryFilter::default().predicate(&wanted), |collider| {
             if let Some(&index) = self.breakable_colliders.get(&collider) {
                 if !self.breakables[index].removed {
                     hits.push(Hit::Breakable(self.breakables[index].placement));
+                }
+            } else if let Some(&(id, _, _)) = self.scripted_breakable_colliders.get(&collider) {
+                if !hits.iter().any(|hit| matches!(hit, Hit::ScriptedBreakable(other) if *other == id)) {
+                    hits.push(Hit::ScriptedBreakable(id));
                 }
             } else if let Some(&placement) = self.solid_colliders.get(&collider) {
                 hits.push(Hit::Placement(placement));
@@ -2393,6 +2429,7 @@ impl Physics {
     /// Убрать коллайдеры с тела «мир» (твёрдая модель из скрипта, ставшая обломками).
     pub fn remove_colliders(&mut self, colliders: &[ColliderHandle]) {
         for &c in colliders {
+            self.scripted_breakable_colliders.remove(&c);
             self.colliders.remove(c, &mut self.islands, &mut self.bodies, true);
         }
     }
@@ -3305,7 +3342,21 @@ impl Physics {
                     continue;
                 }
                 let other = if pair.collider1 == own { pair.collider2 } else { pair.collider1 };
-                let Some(&index) = self.breakable_colliders.get(&other) else { continue };
+                let index = self.breakable_colliders.get(&other).copied();
+                let scripted = self.scripted_breakable_colliders.get(&other).copied();
+                if let Some((id, threshold, true)) = scripted {
+                    let (Some(manifold), Some(first)) = (pair.manifolds.iter().find(|m| !m.points.is_empty()), self.colliders.get(pair.collider1)) else { continue };
+                    let point = first.position() * manifold.points[0].local_p1;
+                    let speed = (ram.velocity + ram.spin.cross(&(point - com))).dot(&manifold.data.normal);
+                    if ram.mass * speed * speed > threshold {
+                        if !self.scripted_rams.contains(&id) {
+                            self.scripted_rams.push(id);
+                        }
+                        rammed = true;
+                    }
+                    continue;
+                }
+                let Some(index) = index else { continue };
                 let b = &self.breakables[index];
                 if b.broken || b.removed || hit.contains(&index) {
                     continue;
@@ -3415,6 +3466,10 @@ impl Physics {
     /// (`BreakableObject::SetState(ENABLED)`: обломки, эффект, провода).
     pub fn take_broken(&mut self) -> Vec<(usize, bool)> {
         std::mem::take(&mut self.broken_now)
+    }
+
+    pub fn take_scripted_rams(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.scripted_rams)
     }
 
     /// Где ломаемый объект расстановки (начало модели — на земле): сорванный — где его тело, убранный — где был убран.
