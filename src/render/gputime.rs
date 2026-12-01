@@ -1,119 +1,246 @@
-//! Замер видеокарты по частям кадра — метки времени wgpu (`TIMESTAMP_QUERY`). Только для стенда (`EXM_GPU_TIMES` с
-//! `EXM_BENCH`): каждая метка — конец части, время части — от прошлой метки. Видеокарта без меток внутри прохода
-//! (`TIMESTAMP_QUERY_INSIDE_PASSES`) отдаёт проход сцены одним куском.
+//! Метки GPU по частям кадра. Чтение отстаёт от записи на несколько кадров.
 
-use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const MAX_MARKS: u32 = 48;
+const READBACK_SLOTS: usize = 8;
 
 pub struct GpuTimer {
+    slots: [Slot; READBACK_SLOTS],
+    active: Option<(usize, u64)>,
+    labels: Vec<&'static str>,
+    period: f64,
+    pub inside_passes: bool,
+}
+
+struct Slot {
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
-    /// Наносекунд в такте метки.
-    period: f64,
-    pub inside_passes: bool,
     labels: Vec<&'static str>,
-    /// Миллисекунд по частям за все кадры и сколько кадров, в порядке первого появления части.
-    totals: Vec<(&'static str, f64)>,
-    frames: u64,
+    pending: Option<(u64, Receiver<Result<(), wgpu::BufferAsyncError>>)>,
+}
+
+pub struct Sample {
+    pub frame: u64,
+    pub total: f64,
+    pub parts: Vec<(&'static str, f64)>,
+    pub reordered: usize,
+}
+
+/// Индексы начала и концов каскадов зарезервированы до запуска потока теней.
+pub struct ShadowMarks {
+    set: wgpu::QuerySet,
+    next: u32,
+}
+
+impl ShadowMarks {
+    pub fn mark(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.write_timestamp(&self.set, self.next);
+        self.next += 1;
+    }
 }
 
 impl GpuTimer {
-    /// Фичи меток, которые умеет адаптер (их и просить у устройства).
-    pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-        adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    pub fn requested() -> bool {
+        std::env::var_os("EXM_GPU_TIMES").map_or_else(crate::frame_profile::requested, |v| v != "0")
     }
 
-    /// Замер, если он просим (`EXM_GPU_TIMES`) и видеокарта ставит метки между проходами.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<GpuTimer> {
-        let need = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        if std::env::var_os("EXM_GPU_TIMES").is_none() || !device.features().contains(need) {
+    pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
+        if !Self::requested() {
+            return wgpu::Features::empty();
+        }
+        adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    }
+
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let need =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let period = f64::from(queue.get_timestamp_period());
+        if !Self::requested() || !device.features().contains(need) || period <= 0.0 {
             return None;
         }
-        let size = MAX_MARKS as u64 * 8;
-        Some(GpuTimer {
-            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("gpu times"), ty: wgpu::QueryType::Timestamp, count: MAX_MARKS }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-            read: device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }),
-            period: queue.get_timestamp_period() as f64,
-            inside_passes: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
-            labels: Vec::new(),
-            totals: Vec::new(),
-            frames: 0,
+        let size = u64::from(MAX_MARKS) * 8;
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpu times"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Self {
+            slots: std::array::from_fn(|_| Slot {
+                set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("gpu times"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: MAX_MARKS,
+                }),
+                resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+                read: buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+                labels: Vec::with_capacity(MAX_MARKS as usize),
+                pending: None,
+            }),
+            active: None,
+            labels: Vec::with_capacity(MAX_MARKS as usize),
+            period,
+            inside_passes: device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
         })
     }
 
-    pub fn begin_frame(&mut self) {
-        self.labels.clear();
+    pub fn begin_frame(&mut self, frame: u64) -> bool {
+        let Some(slot) = self.slots.iter().position(|s| s.pending.is_none()) else {
+            return false;
+        };
+        self.active = Some((slot, frame));
+        true
     }
 
-    fn next(&mut self, label: &'static str) -> Option<u32> {
+    pub fn shadow_marks(&mut self, cascades: usize) -> Option<ShadowMarks> {
+        let (slot, _) = self.active?;
+        self.labels.push("начало");
+        self.labels.extend(std::iter::repeat_n("тени", cascades));
+        Some(ShadowMarks {
+            set: self.slots[slot].set.clone(),
+            next: 0,
+        })
+    }
+
+    fn next(&mut self, label: &'static str) -> Option<(&wgpu::QuerySet, u32)> {
+        let (slot, _) = self.active?;
         let i = self.labels.len() as u32;
-        (i < MAX_MARKS).then(|| {
-            self.labels.push(label);
-            i
-        })
+        // Последняя метка нужна для полного времени кадра.
+        if i == MAX_MARKS - 1 {
+            return None;
+        }
+        self.labels.push(label);
+        Some((&self.slots[slot].set, i))
     }
 
-    /// Метка между проходами: здесь кончилась часть `label`.
     pub fn mark(&mut self, encoder: &mut wgpu::CommandEncoder, label: &'static str) {
-        if let Some(i) = self.next(label) {
-            encoder.write_timestamp(&self.set, i);
+        if let Some((set, i)) = self.next(label) {
+            encoder.write_timestamp(set, i);
         }
     }
 
-    /// Метка внутри прохода (если видеокарта умеет).
     pub fn mark_pass(&mut self, pass: &mut wgpu::RenderPass, label: &'static str) {
-        if !self.inside_passes {
-            return;
-        }
-        if let Some(i) = self.next(label) {
-            pass.write_timestamp(&self.set, i);
-        }
-    }
-
-    /// Метки кадра — в буфер чтения (до отправки кодировщика).
-    pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        let n = self.labels.len() as u32;
-        if n == 0 {
-            return;
-        }
-        encoder.resolve_query_set(&self.set, 0..n, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, n as u64 * 8);
-    }
-
-    /// После кадра (видеокарта его дорисовала): времена частей — в итог.
-    pub fn collect(&mut self, device: &wgpu::Device) {
-        let n = self.labels.len();
-        if n < 2 {
-            return;
-        }
-        let slice = self.read.slice(..n as u64 * 8);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::Maintain::Wait);
-        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
-        self.read.unmap();
-        let mut by: HashMap<&str, f64> = HashMap::new();
-        for k in 1..n {
-            let ms = ticks[k].saturating_sub(ticks[k - 1]) as f64 * self.period / 1e6;
-            *by.entry(self.labels[k]).or_default() += ms;
-        }
-        for (label, ms) in by {
-            match self.totals.iter_mut().find(|t| t.0 == label) {
-                Some(t) => t.1 += ms,
-                None => self.totals.push((label, ms)),
+        if self.inside_passes {
+            if let Some((set, i)) = self.next(label) {
+                pass.write_timestamp(set, i);
             }
         }
-        // Порядок частей — как в кадре.
-        let order: Vec<&str> = self.labels.clone();
-        self.totals.sort_by_key(|t| order.iter().position(|l| *l == t.0).unwrap_or(usize::MAX));
-        self.frames += 1;
     }
 
-    /// Средние по частям за кадр, мс.
-    pub fn report(&self) -> Vec<(&'static str, f64)> {
-        let n = self.frames.max(1) as f64;
-        self.totals.iter().map(|&(l, ms)| (l, ms / n)).collect()
+    /// Пишется в набор команд после теней и всех проходов кадра.
+    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some((slot, _)) = self.active else { return };
+        let slot = &self.slots[slot];
+        encoder.write_timestamp(&slot.set, self.labels.len() as u32);
+        self.labels.push("интерфейс");
+        let n = self.labels.len() as u32;
+        encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, u64::from(n) * 8);
+    }
+
+    /// map_async только после submit набора команд, пишущего в этот буфер.
+    pub fn submitted(&mut self) {
+        let Some((index, frame)) = self.active.take() else {
+            return;
+        };
+        let slot = &mut self.slots[index];
+        let (send, recv) = mpsc::channel();
+        slot.read.slice(..self.labels.len() as u64 * 8).map_async(
+            wgpu::MapMode::Read,
+            move |result| {
+                let _ = send.send(result);
+            },
+        );
+        std::mem::swap(&mut self.labels, &mut slot.labels);
+        slot.pending = Some((frame, recv));
+    }
+
+    /// Готовые результаты приходят через callback wgpu. Пустой слот повторно
+    /// используется только после unmap. Ошибка чтения оставляет пустой GPU-замер.
+    pub fn collect(&mut self, mut record: impl FnMut(Sample)) {
+        for slot in &mut self.slots {
+            let Some((frame, ready)) = slot.pending.as_ref() else {
+                continue;
+            };
+            match ready.try_recv() {
+                Ok(Ok(())) => {
+                    let view = slot
+                        .read
+                        .slice(..slot.labels.len() as u64 * 8)
+                        .get_mapped_range();
+                    let ticks: &[u64] = bytemuck::cast_slice(&view);
+                    let sample = summarize(*frame, ticks, &slot.labels, self.period / 1e6);
+                    drop(view);
+                    slot.read.unmap();
+                    if let Some(sample) = sample {
+                        record(sample);
+                    }
+                }
+                Err(TryRecvError::Empty) => continue,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+            }
+            slot.pending = None;
+            slot.labels.clear();
+        }
+    }
+}
+
+fn summarize(
+    frame: u64,
+    ticks: &[u64],
+    labels: &[&'static str],
+    ms_per_tick: f64,
+) -> Option<Sample> {
+    let first = *ticks.first()?;
+    let total = ticks.last()?.checked_sub(first)? as f64 * ms_per_tick;
+    let mut parts: Vec<(&'static str, f64)> = Vec::with_capacity(labels.len() - 1);
+    let mut reordered = 0;
+    for (pair, &label) in ticks.windows(2).zip(&labels[1..]) {
+        let Some(elapsed) = pair[1].checked_sub(pair[0]) else {
+            // Проходы могут перекрываться. Такие интервалы нельзя отнести к одной части.
+            reordered += 1;
+            continue;
+        };
+        let ms = elapsed as f64 * ms_per_tick;
+        match parts.iter_mut().find(|part| part.0 == label) {
+            Some(part) => part.1 += ms,
+            None => parts.push((label, ms)),
+        }
+    }
+    Some(Sample {
+        frame,
+        total,
+        parts,
+        reordered,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize;
+
+    #[test]
+    fn gpu_total_uses_frame_boundaries_even_if_pass_timestamps_reorder() {
+        let sample = summarize(
+            9,
+            &[10, 14, 13, 18, 20],
+            &["начало", "тени", "пропуск", "тени", "интерфейс"],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(sample.frame, 9);
+        assert_eq!(sample.total, 5.0);
+        assert_eq!(sample.parts, [("тени", 4.5), ("интерфейс", 1.0)]);
+        assert_eq!(sample.reordered, 1);
+        assert!(summarize(9, &[20, 10], &["начало", "интерфейс"], 0.5).is_none());
     }
 }

@@ -64,10 +64,27 @@ const VOL_CLOUDS_DRIFT: f32 = 0.5;
 /// Радиус атмосферы из настроек движка: насколько купол неба загибается к краям.
 const ATMO_RADIUS: f32 = 20000.0;
 const SKY_GRID: usize = 20;
-/// Тени: три каскада по глубине от камеры, у каждого своя карта.
 /// Части `Renderer::render` для замера (`EXM_BENCH`), мс с начала работы.
-pub const RENDER_PARTS: usize = 8;
-pub const RENDER_NAMES: [&str; RENDER_PARTS] = ["частицы: построение", "частицы: следы, буфер, трассеры", "тени солнца", "модели сцены", "земля, дороги, вода, частицы", "интерфейс и отправка", "тени источников света", "отражение воды"];
+pub const RENDER_PARTS: usize = 17;
+pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
+    "загрузка экземпляров и построение частиц",
+    "следы, декали и буферы частиц",
+    "подготовка воды",
+    "подготовка солнечных теней",
+    "настройки проходов и погода",
+    "сбор и упаковка источников света",
+    "запуск потока солнечных теней и рябь",
+    "тени источников света",
+    "тени рельефа, туман и облака",
+    "куб окружения и сцена для лучей",
+    "отражение и волны воды",
+    "модели, трава, земля и небо",
+    "дороги, вода, частицы и AO",
+    "сумеречные лучи",
+    "постэффекты и интерфейс",
+    "ожидание потока солнечных теней",
+    "отправка команд",
+];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
 const SHADOW_SIZE: u32 = 2048;
@@ -4376,6 +4393,10 @@ impl Renderer {
     }
 
     pub fn render(&mut self, target: &wgpu::TextureView, camera: &Camera) {
+        self.render_frame(target, camera);
+    }
+
+    pub fn render_frame(&mut self, target: &wgpu::TextureView, camera: &Camera) -> wgpu::SubmissionIndex {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
         let fog_end = self.globals.params[3];
@@ -4434,6 +4455,7 @@ impl Renderer {
         if !tracer_vertices.is_empty() {
             self.queue.write_buffer(&self.tracer_buffer, 0, bytemuck::cast_slice(&tracer_vertices));
         }
+        lap(1, &mut self.prof);
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         // Улучшенная вода в кадре — проход сцены делится надвое, под воду снимается преломление (`refraction.rs`).
         let refract_on = self.graphics.water_improved() && self.water.has_surface();
@@ -4462,6 +4484,7 @@ impl Renderer {
             .map(|(i, (m, w))| (i, *w, m.bounds));
         self.water.ripple_frame(&self.queue, camera, bodies, refract);
         self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
+        lap(2, &mut self.prof);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
         self.globals.camera = camera.pos.extend(1.0).into();
         self.project_vehicle_sky(camera.pos);
@@ -4510,6 +4533,7 @@ impl Renderer {
             self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
         }
         self.shadows_drawn = self.shadows_on;
+        lap(3, &mut self.prof);
         // Солнца нет ночью (погода показывает звёзды, а свет «солнца» у неё — луна на горизонте; диск гаснет у горизонта
         // в `sky.wgsl`); в ненастье оно втрое тусклее — тучи текстуры неба закрывают его не везде.
         // Прежнее «гаснет, пока проявляются звёзды» убрано (issue #72): в переходе ночь ↔ утро солнце было полупрозрачным
@@ -4638,6 +4662,7 @@ impl Renderer {
         // С опцией узор купола привязан к миру (решение пользователя 05.11.2026) — и ночью, и в ненастье, чтобы небо не
         // прыгало при смене погоды (`clouds.w > 0`); без опции — как у оригинала, за камерой.
         self.globals.clouds[3] = cloud_edge;
+        lap(4, &mut self.prof);
         // Источники света (`lights.rs`). Сила прожектора — `1,3 − CI_SPECULAR/255` (`ProjectorsServer::RenderItem`:
         // младший байт цвета погоды): днём 0,3, ночью ~1.
         let sources = self.light_sources(ultra);
@@ -4656,20 +4681,14 @@ impl Renderer {
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
         let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
-        lap(1, &mut self.prof);
+        lap(5, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.water.ripples.encode(&mut encoder);
-        if let Some(t) = self.gpu_timer.as_mut() {
-            t.begin_frame();
-            t.mark(&mut encoder, "начало");
-        }
         // Сначала сцена со стороны солнца — в каждый каскад. Тени отбрасывают модели и обрывы;
         // тени рельефа уже нарисованы в лайтмапе, трава слишком мелкая. Без теней (ночь у погоды)
         // каскады не рисуются.
         // №266: каскады пишутся в потоке теней своим набором команд, пока этот поток пишет весь остальной кадр; набор
-        // теней уходит видеокарте первым (`submit` ниже), так что всё, что их читает, видит их готовыми. С замером
-        // видеокарты — в общем наборе, по-старому: метки замера идут одной очередью.
+        // теней уходит видеокарте первым (`submit` ниже), так что всё, что их читает, видит их готовыми.
         let mut shadow_caches = std::mem::take(&mut self.shadow_bundles);
         let shadow_work = ShadowWork {
             device: &self.device,
@@ -4687,26 +4706,32 @@ impl Renderer {
             identity: &self.identity,
         };
         let mut shadow_stats = None;
-        let shadows_pending = if self.gpu_timer.is_none() && redraw.iter().any(|&r| r) {
+        let cascade_count = redraw.iter().filter(|&&r| r).count();
+        let shadows_pending = if cascade_count > 0 {
             let (work, caches) = (&shadow_work, &mut shadow_caches);
+            let mut marks = self.gpu_timer.as_mut().and_then(|t| t.shadow_marks(cascade_count));
             // SAFETY: `shadows_pending` ждётся ниже (`join` до `submit`) в этой же функции и не утекает.
             Some(unsafe {
                 crate::worker::start(crate::worker::SHADOWS, move || {
                     let mut enc = work.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sun shadows") });
-                    let stats = encode_shadows(work, caches, &mut enc, None);
+                    if let Some(m) = marks.as_mut() { m.mark(&mut enc); }
+                    let stats = encode_shadows(work, caches, &mut enc, marks);
                     (enc.finish(), stats)
                 })
             })
         } else {
-            shadow_stats = Some(encode_shadows(&shadow_work, &mut shadow_caches, &mut encoder, self.gpu_timer.as_mut()));
+            if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "начало"); }
             None
         };
-        lap(2, &mut self.prof);
+        self.water.ripples.encode(&mut encoder);
+        if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "рябь воды"); }
+        lap(6, &mut self.prof);
         if !light_views.is_empty() {
             let terrain = (&self.terrain_vertices, &self.terrain_indices, self.terrain_chunks.as_slice());
             self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos, terrain);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
+        lap(7, &mut self.prof);
         // Горизонт рельефа (№233): только когда солнце ушло по азимуту, до всего, что читает тень солнца.
         if self.terrain_shadow.update(&self.device, &self.queue, &mut encoder, self.sun_dir) {
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени рельефа"); }
@@ -4724,7 +4749,7 @@ impl Renderer {
             self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light, sun, cover);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
-        lap(6, &mut self.prof);
+        lap(8, &mut self.prof);
         // Куб окружения (№208) — очередные грани до кадра; лучи (№209) — сцена кадра.
         if dynamic {
             self.env_cube.draw(self, &mut encoder, self.env_probe.map(|(_, g)| g));
@@ -4742,6 +4767,7 @@ impl Renderer {
             }
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "сцена для лучей"); }
         }
+        lap(9, &mut self.prof);
         if let Some(height) = water_plane {
             self.water_reflection.draw(self, &mut encoder, camera, height, refract_rect);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "отражение воды"); }
@@ -4751,7 +4777,7 @@ impl Renderer {
             self.water.ocean.compute(&mut encoder);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "волны"); }
         }
-        lap(7, &mut self.prof);
+        lap(10, &mut self.prof);
         // Силуэты обводимых узлов — до кадра, в маску: кайма потом рисуется только вне них.
         if !self.contours.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4838,6 +4864,9 @@ impl Renderer {
                     // Сохраняем границу проходов MSAA перед травой. Без этого перехода глубины с AO
                     // на проверенной камере Rustic 0.0.18.25 терялся почти весь цвет сцены.
                     drop(pass);
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, if t.inside_passes { "завершение прохода моделей" } else { "проход моделей" });
+                    }
                     self.ao.capture_models(&self.device, &mut encoder, &self.depth);
                     if let Some(t) = self.gpu_timer.as_mut() {
                         t.mark(&mut encoder, "глубина моделей для AO");
@@ -4921,7 +4950,7 @@ impl Renderer {
                 t.mark_pass(&mut pass, "небо");
             }
 
-            lap(3, &mut self.prof);
+            lap(11, &mut self.prof);
             // Обрывы — непрозрачные, полотно дорог — поверх ландшафта со смешиванием.
             pass.set_vertex_buffer(1, self.identity.slice(..));
             // Под полотном дорог земля рисуется заново — с тенью, лежащей на дороге.
@@ -4952,8 +4981,14 @@ impl Renderer {
             if let Some(rect) = refract_rect {
                 // Непрозрачное сведено в `out` — оно и глубина уходят под воду, потом сцена продолжается поверх.
                 drop(pass);
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark(&mut encoder, if t.inside_passes { "завершение непрозрачного прохода" } else { "непрозрачная сцена" });
+                }
                 let vp = camera.view_proj(aspect);
                 self.refraction.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward(), rect);
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark(&mut encoder, "преломление воды");
+                }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene over water"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4970,9 +5005,6 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
                 pass.set_bind_group(0, &self.globals_bind, &[]);
-                if let Some(t) = self.gpu_timer.as_mut() {
-                    t.mark_pass(&mut pass, "преломление воды");
-                }
             }
             self.water.draw(&mut pass);
             if let Some(t) = self.gpu_timer.as_mut() {
@@ -4983,8 +5015,14 @@ impl Renderer {
                 // (#70): они глубину не пишут, и в истории дым выхлопа стоял на глубине того, что за ним, — отражение
                 // на машинах мерцало с каждой новой частицей. Проход сцены делится, как у преломления воды.
                 drop(pass);
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark(&mut encoder, if t.inside_passes { "завершение прохода перед SSR" } else { "сцена до SSR" });
+                }
                 let vp = camera.view_proj(aspect);
                 self.ssr.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward());
+                if let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark(&mut encoder, "история SSR");
+                }
                 self.ssr_camera = Some((vp, camera.pos, camera.forward()));
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene after ssr"),
@@ -5002,9 +5040,6 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
                 pass.set_bind_group(0, &self.globals_bind, &[]);
-                if let Some(t) = self.gpu_timer.as_mut() {
-                    t.mark_pass(&mut pass, "история SSR");
-                }
             }
             if !tracer_vertices.is_empty() {
                 pass.set_pipeline(&self.tracer_pipeline);
@@ -5027,7 +5062,7 @@ impl Renderer {
             }
         }
         if let Some(t) = self.gpu_timer.as_mut() {
-            let label = if t.inside_passes { "сведение MSAA" } else { "сцена" };
+            let label = if t.inside_passes { "обводка и завершение сцены" } else { "сцена" };
             t.mark(&mut encoder, label);
         }
         if !ssr_on {
@@ -5041,6 +5076,7 @@ impl Renderer {
                 t.mark(&mut encoder, "затенение окружения");
             }
         }
+        lap(12, &mut self.prof);
         // Сумеречные лучи — после истории SSR (воздух между камерой и предметом не отражается), до постэффектов: блум
         // берёт и их. Без теней погоды (ночь, ненастье) каскадов нет — нет и лучей.
         let rays = self.god_rays_color(&camera, aspect);
@@ -5059,7 +5095,7 @@ impl Renderer {
                 t.mark(&mut encoder, "сумеречные лучи");
             }
         }
-        lap(4, &mut self.prof);
+        lap(13, &mut self.prof);
         if post_on {
             let out = if post_frame.film.is_some() {
                 &self.film.scene
@@ -5090,17 +5126,18 @@ impl Renderer {
         }
         self.ui.draw(&self.device, &self.queue, &mut encoder, target);
         if let Some(t) = self.gpu_timer.as_mut() {
-            t.mark(&mut encoder, "интерфейс");
             t.resolve(&mut encoder);
         }
         if let Some(o) = self.overdraw.as_ref() {
             o.resolve(&mut encoder);
         }
+        lap(14, &mut self.prof);
         let shadow_buffer = shadows_pending.map(|p| {
             let (buffer, stats) = p.join();
             shadow_stats = Some(stats);
             buffer
         });
+        lap(15, &mut self.prof);
         drop(shadow_work);
         self.shadow_bundles = shadow_caches;
         if let Some(s) = shadow_stats {
@@ -5112,8 +5149,10 @@ impl Renderer {
                 *sum += ms;
             }
         }
-        self.queue.submit(shadow_buffer.into_iter().chain(std::iter::once(encoder.finish())));
-        lap(5, &mut self.prof);
+        let submission = self.queue.submit(shadow_buffer.into_iter().chain(std::iter::once(encoder.finish())));
+        if let Some(t) = self.gpu_timer.as_mut() { t.submitted(); }
+        lap(16, &mut self.prof);
+        submission
     }
 }
 
@@ -5161,7 +5200,7 @@ struct ShadowStats {
 
 /// Сцена со стороны солнца — в каждый перерисовываемый каскад. Тени отбрасывают модели и обрывы; тени рельефа уже
 /// нарисованы в лайтмапе, трава слишком мелкая.
-fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wgpu::CommandEncoder, mut timer: Option<&mut gputime::GpuTimer>) -> ShadowStats {
+fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wgpu::CommandEncoder, mut marks: Option<gputime::ShadowMarks>) -> ShadowStats {
     let mut st = ShadowStats::default();
     for (ci, ((layer, bind), cascade)) in w.layers.iter().zip(w.binds).zip(w.cascades).enumerate() {
         if !w.redraw[ci] {
@@ -5214,8 +5253,8 @@ fn encode_shadows(w: &ShadowWork, caches: &mut [shadow::Cache], encoder: &mut wg
         }
         drop(pass);
         st.cascade_ms[ci] += cascade_clock.elapsed().as_secs_f64() * 1000.0;
-        if let Some(t) = timer.as_deref_mut() {
-            t.mark(encoder, "тени");
+        if let Some(m) = marks.as_mut() {
+            m.mark(encoder);
         }
     }
     st

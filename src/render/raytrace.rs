@@ -291,14 +291,15 @@ impl RayTrace {
     /// `true` — сменились буферы привязок: группу 0 собрать заново.
     pub fn update(&mut self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, eye: Vec3, radius: f32) -> bool {
         self.frame += 1;
+        let frame = self.frame;
         let t0 = std::time::Instant::now();
         let mut rebind = false;
         let mut budget = BUILD_TRIS;
         let mut builds: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
-        // Сначала — какие модели нужны и чьих BLAS нет. Экземпляр — номер ключа модели в `keys` и матрица.
+        // Сначала — какие модели нужны и чьих BLAS нет. Экземпляр — номер ключа модели и матрица.
         let near = |c: Vec3, rad: f32| c.distance(eye) <= radius + rad;
-        let mut keys: Vec<Key> = Vec::new();
         let mut key_of: HashMap<Key, usize> = HashMap::new();
+        let mut resolved = Vec::new();
         let mut instances: Vec<(usize, [f32; 12])> = Vec::new();
         let mut parts_of: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
         fn model_parts(m: &ModelGpu) -> Vec<Part<'_>> {
@@ -323,15 +324,20 @@ impl RayTrace {
                 .collect()
         }
         // Номер ключа и нужна ли ему сборка (новый в кадре и без готового BLAS).
-        let mut intern = |key: Key, entries: &HashMap<Key, Entry>| -> (usize, bool) {
-            if let Some(&i) = key_of.get(&key) {
-                return (i, false);
+        let mut intern = |key: Key, entries: &mut HashMap<Key, Entry>| -> (usize, bool) {
+            let i = key_of.len();
+            match key_of.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), false),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let ready = entries.get_mut(entry.key()).map(|e| {
+                        e.used = frame;
+                        (e.blas.handle().unwrap_or(0), e.base)
+                    });
+                    resolved.push(ready);
+                    entry.insert(i);
+                    (i, ready.is_none())
+                }
             }
-            let i = keys.len();
-            let build = !entries.contains_key(&key);
-            key_of.insert(key.clone(), i);
-            keys.push(key);
-            (i, build)
         };
         let model_key = |m: &ModelGpu| -> Key {
             let mut textures = Vec::new();
@@ -376,7 +382,7 @@ impl RayTrace {
         }
         for (i, list) in &self.statics {
             let Some(m) = r.models.get(*i) else { continue };
-            let (k, build) = intern(model_key(m), &self.entries);
+            let (k, build) = intern(model_key(m), &mut self.entries);
             if build {
                 parts_of.push((k, model_parts(m)));
             }
@@ -394,7 +400,7 @@ impl RayTrace {
             if a[0] * a[0] + a[1] * a[1] + a[2] * a[2] < 1e-8 {
                 continue;
             }
-            let (k, build) = intern(model_key(m), &self.entries);
+            let (k, build) = intern(model_key(m), &mut self.entries);
             if build {
                 parts_of.push((k, model_parts(m)));
             }
@@ -417,7 +423,7 @@ impl RayTrace {
                     kind: 0,
                 }]
             };
-            let (k, build) = intern((vec![batch.indices.clone()], vec![batch.bind_group.views[0].clone()]), &self.entries);
+            let (k, build) = intern((vec![batch.indices.clone()], vec![batch.bind_group.views[0].clone()]), &mut self.entries);
             if build {
                 parts_of.push((k, parts()));
             }
@@ -438,7 +444,7 @@ impl RayTrace {
                 kind: TERRAIN,
             }]
         };
-        let (terrain_key, build) = intern((vec![r.terrain_indices.clone()], Vec::new()), &self.entries);
+        let (terrain_key, build) = intern((vec![r.terrain_indices.clone()], Vec::new()), &mut self.entries);
         if build {
             parts_of.push((terrain_key, terrain()));
         }
@@ -564,15 +570,6 @@ impl RayTrace {
             self.records_uploaded = self.records_cpu.len();
         }
         // Экземпляры кадра: только модели с готовым BLAS (новые этого кадра — тоже, они собираются тем же вызовом).
-        let mut resolved: Vec<Option<(u64, u32)>> = keys
-            .iter()
-            .map(|k| {
-                self.entries.get_mut(k).map(|e| {
-                    e.used = self.frame;
-                    (e.blas.handle().unwrap_or(0), e.base)
-                })
-            })
-            .collect();
         for (k, blas, _, base) in &blas_jobs {
             resolved[*k] = Some((blas.handle().unwrap_or(0), *base));
         }
@@ -633,9 +630,16 @@ impl RayTrace {
         if std::env::var("EXM_DEBUG_RT").is_ok() && self.frame % 120 == 0 {
             println!("лучи: экземпляров {n}, моделей {}, rebind {rebind}, сбор {:.3} мс, TLAS {:.3} мс, сборка {:.3} мс", self.entries.len(), (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
         }
-        let frame = self.frame;
-        for (k, blas, _, base) in blas_jobs {
-            self.entries.insert(keys[k].clone(), Entry { blas, base, used: frame });
+        if !blas_jobs.is_empty() {
+            let mut built: Vec<_> = std::iter::repeat_with(|| None).take(key_of.len()).collect();
+            for (i, blas, _, base) in blas_jobs {
+                built[i] = Some(Entry { blas, base, used: frame });
+            }
+            for (key, i) in key_of {
+                if let Some(entry) = built[i].take() {
+                    self.entries.insert(key, entry);
+                }
+            }
         }
         // Давно не нужные отпускаются (их места в `tris` — нет: до переполнения).
         if self.frame % 120 == 0 {
