@@ -430,6 +430,8 @@ struct MaterialGpu {
     two_sided: bool,
     /// Альфа-тест (`flags.x` материала): в проходе теней — конвейером с выборкой текстуры, прочие — только глубиной.
     cutout: bool,
+    /// Качающаяся листва с одной диффузной текстурой.
+    foliage: bool,
     /// Дерево качается (`flags.z` = 1, №171): в проходе теней — конвейером с материалом, иначе тень не пойдёт за ним.
     sway: bool,
     /// Шейдер Skinned (`extra.y`): цвет — краска диффуза под картой деталей (`views[1]`); его берут и лучи (№229).
@@ -653,19 +655,32 @@ fn side_planes(m: Mat4) -> [glam::Vec4; 4] {
 fn group_commands<'a>(
     pipelines: [&'a wgpu::RenderPipeline; 2],
     opaque: Option<&'a wgpu::RenderPipeline>,
+    foliage: Option<&'a wgpu::RenderPipeline>,
+    cutout: Option<bool>,
     group: &'a [ModelGpu],
     visible: &'a [Vec<std::ops::Range<u32>>],
 ) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
     [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
         group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
-            model.meshes.iter().filter(move |mesh| model.materials[mesh.material].two_sided == two_sided).map(move |mesh| bundle::Cmd {
-                pipeline: opaque.filter(|_| !two_sided && !model.materials[mesh.material].cutout).unwrap_or(pipeline),
-                material: &model.materials[mesh.material].bind_group.group,
-                vertices: &mesh.vertices,
-                indices: &mesh.indices,
-                format: wgpu::IndexFormat::Uint16,
-                instances: Some((&model.instances, model.instance_offset)),
-                draws: bundle::Draws::Instances(mesh.index_count, ranges),
+            model.meshes.iter().filter_map(move |mesh| {
+                let material = &model.materials[mesh.material];
+                if material.two_sided != two_sided || cutout.is_some_and(|alpha| material.cutout != alpha) {
+                    return None;
+                }
+                let pipeline = if material.foliage && !two_sided {
+                    foliage.unwrap_or(pipeline)
+                } else {
+                    opaque.filter(|_| !two_sided && !material.cutout).unwrap_or(pipeline)
+                };
+                Some(bundle::Cmd {
+                    pipeline,
+                    material: &material.bind_group.group,
+                    vertices: &mesh.vertices,
+                    indices: &mesh.indices,
+                    format: wgpu::IndexFormat::Uint16,
+                    instances: Some((&model.instances, model.instance_offset)),
+                    draws: bundle::Draws::Instances(mesh.index_count, ranges),
+                })
             })
         })
     })
@@ -728,6 +743,8 @@ pub struct Renderer {
     shadow_bundles: Vec<shadow::Cache>,
     /// Команды прохода сцены (№197): статика, подвижные, трава, земля.
     scene_bundles: [bundle::Cache; 4],
+    /// Отдельные команды материалов с альфа-тестом для замеров статики.
+    static_profile: Option<bundle::Cache>,
     /// Время каждого каскада теней на процессоре с начала работы, мс (замер).
     pub cascade_prof: [f64; CASCADES],
     /// Номер кадра и где была камера (место, взгляд, солнце), когда каскад последний раз рисовался; тени рисовались
@@ -842,6 +859,7 @@ pub struct Renderer {
     model_pipeline: wgpu::RenderPipeline,
     model_pipeline_two_sided: wgpu::RenderPipeline,
     opaque_model: Option<wgpu::RenderPipeline>,
+    foliage_model: Option<wgpu::RenderPipeline>,
     grass_pipeline: wgpu::RenderPipeline,
     models: Vec<ModelGpu>,
     /// Модель, скин и конфигурация каждой статики.
@@ -1282,6 +1300,7 @@ enum ModelShader {
     General,
     Opaque,
     Grass,
+    Foliage,
 }
 
 fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, spec: PipelineSpec) -> wgpu::RenderPipeline {
@@ -1290,6 +1309,7 @@ fn pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, sp
     match spec.model_shader {
         ModelShader::Opaque => { constants.insert("OPAQUE_MODEL".into(), 1.0); }
         ModelShader::Grass => { constants.insert("GRASS_ONLY".into(), 1.0); }
+        ModelShader::Foliage => { constants.insert("FOLIAGE_ONLY".into(), 1.0); }
         ModelShader::General => {}
     }
     let color = [Some(wgpu::ColorTargetState {
@@ -1370,6 +1390,7 @@ struct ScenePipelines {
     model: wgpu::RenderPipeline,
     model_two_sided: wgpu::RenderPipeline,
     opaque_model: Option<wgpu::RenderPipeline>,
+    foliage_model: Option<wgpu::RenderPipeline>,
     grass: wgpu::RenderPipeline,
     road: wgpu::RenderPipeline,
     road_underlay: wgpu::RenderPipeline,
@@ -1406,6 +1427,14 @@ fn scene_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, samples: 
             pipeline(device, format, samples, PipelineSpec {
                 label: "opaque model",
                 model_shader: ModelShader::Opaque,
+                ..model_spec(true, false)
+            })
+        }),
+        foliage_model: (std::env::var_os("EXM_STATIC_FOLIAGE").is_none_or(|v| v != "0")
+            && std::env::var_os("EXM_DEBUG_MIRROR").is_none()).then(|| {
+            pipeline(device, format, samples, PipelineSpec {
+                label: "static foliage",
+                model_shader: ModelShader::Foliage,
                 ..model_spec(true, false)
             })
         }),
@@ -1640,6 +1669,7 @@ impl MaterialFactory<'_> {
                 bind_group: self.bind_layers(&view, &detail, &surface, &normal, &cube, false, MaterialUniform { diffuse: mat.diffuse, flags, extra, shade, light }),
                 two_sided,
                 cutout,
+                foliage: cutout && sway && shade == [0.0; 4] && light == [0.0; 4],
                 sway,
                 skinned,
             }
@@ -1987,7 +2017,7 @@ impl Renderer {
             });
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
-        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_model, grass: grass_pipeline, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
+        let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_model, foliage_model, grass: grass_pipeline, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
             scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
         let filtering = graphics.filtering;
@@ -2171,6 +2201,7 @@ impl Renderer {
         let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
         let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let god_rays = godrays::GodRays::new(&device, format, &globals_layout, samples);
+        let split_static = std::env::var_os("EXM_PROFILE_STATIC").is_some_and(|v| v == "1");
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
             shadow_draws: 0,
@@ -2179,6 +2210,7 @@ impl Renderer {
             shadow_packing_prof: 0.0,
             shadow_bundles: (0..CASCADES).map(|_| shadow::Cache::default()).collect(),
             scene_bundles: Default::default(),
+            static_profile: split_static.then(bundle::Cache::default),
             cascade_prof: [0.0; CASCADES],
             frame_no: 0,
             cascade_cam: [None; CASCADES],
@@ -2191,7 +2223,7 @@ impl Renderer {
             shadow_size,
             cascade_far: SHADOW_SPLITS.to_vec(),
             gpu_timer: gputime::GpuTimer::new(&device, &queue),
-            overdraw: overdraw::Overdraw::new(&device),
+            overdraw: overdraw::Overdraw::new(&device, split_static),
             grass_order,
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
@@ -2254,6 +2286,7 @@ impl Renderer {
             model_pipeline,
             model_pipeline_two_sided,
             opaque_model,
+            foliage_model,
             grass_pipeline,
             models,
             placement_slots,
@@ -2443,7 +2476,8 @@ impl Renderer {
 
     /// Пересборки и повторные использования команд прохода сцены и зеркала воды (`bundle.rs`) — для стенда.
     pub fn scene_bundle_stats(&self) -> [(u64, u64); 2] {
-        let scene = self.scene_bundles.iter().fold((0, 0), |(b, h), c| (b + c.builds, h + c.hits));
+        let scene = self.scene_bundles.iter().chain(self.static_profile.iter())
+            .fold((0, 0), |(b, h), c| (b + c.builds, h + c.hits));
         [scene, self.water_reflection.bundle_stats()]
     }
 
@@ -4219,6 +4253,7 @@ impl Renderer {
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         self.opaque_model = p.opaque_model;
+        self.foliage_model = p.foliage_model;
         self.grass_pipeline = p.grass;
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
@@ -4946,10 +4981,15 @@ impl Renderer {
                 }
                 let two_sided = if gi == 2 { &self.grass_pipeline } else { &self.model_pipeline_two_sided };
                 let pipelines = [&self.model_pipeline, two_sided];
+                let split_static = gi == 0 && self.static_profile.is_some();
+                let label = if split_static { "статика: непрозрачная" } else { label };
+                let opaque = self.opaque_model.as_ref().filter(|_| gi != 2);
+                let foliage = self.foliage_model.as_ref().filter(|_| gi == 0);
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
-                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, group_commands(pipelines, self.opaque_model.as_ref().filter(|_| gi != 2), group, &visible[first..]))
+                    let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..]);
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, commands)
                 };
                 if let Some(o) = self.overdraw.as_mut() {
                     o.begin(&mut pass, gi);
@@ -4960,6 +5000,21 @@ impl Renderer {
                 }
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark_pass(&mut pass, label);
+                }
+                if let Some(cache) = self.static_profile.as_mut().filter(|_| split_static) {
+                    let label = "статика: альфа-тест";
+                    let commands = group_commands(pipelines, opaque, foliage, Some(true), group, &visible[first..]);
+                    let bundle = cache.prepare(&self.device, label, target, &self.globals_bind, commands);
+                    if let Some(o) = self.overdraw.as_mut() {
+                        o.begin(&mut pass, overdraw::STATIC_CUTOUT);
+                    }
+                    pass.execute_bundles(std::iter::once(bundle));
+                    if let Some(o) = self.overdraw.as_ref() {
+                        o.end(&mut pass);
+                    }
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark_pass(&mut pass, label);
+                    }
                 }
             }
             // Земля — после непрозрачных моделей и травы: её шейдер (четыре тайла, лайтмап, тень 3×3) не тратится на
