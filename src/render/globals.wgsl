@@ -193,7 +193,7 @@ fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> vec2<f32>
     // Шина слегка пересекается с дорогой при ходе подвески.
     let above_ground = smoothstep(-0.20, 0.0, clearance);
     // Широкий переход внутрь пятна сохраняет мягкость без выхода за контур.
-    let shadow = smoothstep(0.0, 0.95, distance - max(clearance, 0.0)) * above_ground;
+    let shadow = smoothstep(0.0, 1.25, distance - max(clearance, 0.0)) * above_ground;
     return vec2<f32>(shadow, 1.0);
 }
 
@@ -233,13 +233,13 @@ fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>) -> vec3<
         return lit;
     }
     let raw_visibility = vehicle_sky_visibility(world);
-    // Сила контактной тени масштабируется прозрачностью теней в погоде.
-    let visibility = pow(raw_visibility, g.ao.x * g.sky.a * 3.0);
-    // Цвет купола передаёт оттенок неба. Освещённость земли задаёт лайтмап:
-    // тёмный цвет грозовых облаков сам по себе не означает, что рассеянного света нет.
-    let sky_tint = g.sky.rgb / max(max(g.sky.r, g.sky.g), max(g.sky.b, 1.0e-3));
-    let sky = min(baked, lit) * sky_tint;
-    return lit - sky * (1.0 - visibility);
+    // Ориентир для контраста — дневной дождь Rustic (20/128). Выше этого значения
+    // сила растёт медленнее, чтобы ясная погода давала такое же мягкое пятно.
+    let rain_strength = 20.0 / 128.0;
+    let strength = min(g.sky.a, rain_strength) + 0.15 * max(g.sky.a - rain_strength, 0.0);
+    let visibility = pow(raw_visibility, g.ao.x * strength * 3.0);
+    // Земля уже окрашена лайтмапом. Затемняем её без дополнительного цветного пятна от купола.
+    return lit - min(baked, lit) * (1.0 - visibility);
 }
 
 // Лайтмап в точке без производных — с прежним по доле `blend.x` (условие одно на кадр).
