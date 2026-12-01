@@ -675,22 +675,30 @@ fn fog_color_dir(dir: vec3<f32>) -> vec3<f32> {
 
 // rgb — накопленный свет, a — доля исходного света. Вне сетки и в «Высоком» работает интеграл по высоте.
 fn fog_sample(world: vec3<f32>) -> vec4<f32> {
-    let v = fog_volume_at(world);
+    return fog_sample_at(world, fog_volume_at(world));
+}
+
+fn fog_sample_at(world: vec3<f32>, volume: vec4<f32>) -> vec4<f32> {
     let fade = fog_far_fade(world);
     let tint = fog_color_dir(world - g.camera.xyz);
-    if (v.a >= 0.0) {
-        return mix(v, vec4<f32>(tint, 0.0), fade);
+    if (volume.a >= 0.0) {
+        return mix(volume, vec4<f32>(tint, 0.0), fade);
     }
     let through = fog_transmit(world) * (1.0 - fade);
     return vec4<f32>(tint * (1.0 - through), through);
 }
 
 fn fog_amount(world: vec3<f32>) -> f32 {
+    return fog_amount_at(world, fog_volume_at(world));
+}
+
+// У травы выборка сетки уже есть: она определяет, считать ли свет фонарей.
+fn fog_amount_at(world: vec3<f32>, volume: vec4<f32>) -> f32 {
     if (g.fog_opts.x < 0.5) {
         let depth = dot(world - g.camera.xyz, g.forward.xyz);
         return clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
     }
-    return 1.0 - fog_sample(world).a;
+    return 1.0 - fog_sample_at(world, volume).a;
 }
 
 // Цвет для смешивания с долей тумана. Трава передаёт сюда свет фонарей, посчитанный в вершинном шейдере.

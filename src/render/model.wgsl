@@ -150,7 +150,8 @@ fn vs(in: VsIn) -> VsOut {
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.glow = vec3<f32>(0.0);
     if (material.flags.z > 1.5 && g.weather.w < 0.5) {
-        if (fog_volume_at(world.xyz).a >= 0.0) {
+        let volume = fog_volume_at(world.xyz);
+        if (volume.a >= 0.0) {
             out.glow = air_glow(world.xyz);
         }
         let p = world.xyz;
@@ -159,7 +160,7 @@ fn vs(in: VsIn) -> VsOut {
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount(p), puddle_grass(p));
+        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount_at(p, volume), puddle_grass(p));
     }
     return out;
 }
