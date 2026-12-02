@@ -23,7 +23,7 @@
 /// Ячеек сетки: по ширине и высоте экрана и слоёв по глубине.
 pub const SIZE: (u32, u32, u32) = (160, 90, 64);
 /// Слои от камеры до дальнего края лучей фар, чаще у камеры. Совпадает с HEADLIGHT_VOLUME_SIZE.
-const HEADLIGHT_SIZE: (u32, u32, u32) = (240, 135, 24);
+const HEADLIGHT_SIZE: (u32, u32, u32) = (160, 90, 16);
 /// Ближний край сетки, м (как `FROXEL_NEAR` в `globals.wgsl`).
 pub const NEAR: f32 = 0.5;
 /// Размер клочьев шума, м, и сила шума (0 — ровный туман, 1 — от нуля до двойной плотности).
@@ -326,7 +326,7 @@ impl Froxel {
         let scatter = volume_texture(device, "froxel scatter", size, SCATTER_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
         // Последние слои держат свет фар без дополнительной текстурной привязки группы 0.
         let (size, copy) = if headlights {
-            ((HEADLIGHT_SIZE.0, HEADLIGHT_SIZE.1, SIZE.2 + HEADLIGHT_SIZE.2), wgpu::TextureUsages::COPY_DST)
+            ((SIZE.0, SIZE.1, SIZE.2 + HEADLIGHT_SIZE.2), wgpu::TextureUsages::COPY_DST)
         } else {
             (size, wgpu::TextureUsages::empty())
         };

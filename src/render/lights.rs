@@ -837,7 +837,9 @@ impl LightPass {
                 let (layer, vp) = v.faces[0];
                 let planes = side_planes(vp);
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, v.lens.is_none(), &mut matrices);
-                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                if v.lens.is_none() {
+                    statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                }
                 let ground = if v.lens.is_some() {
                     terrain.2.iter().filter(|c| c.center.distance(v.pos) <= c.radius + v.radius && touches(c, &planes))
                         .map(|c| c.range.clone()).collect()
