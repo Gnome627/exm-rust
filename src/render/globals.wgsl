@@ -10,7 +10,7 @@ struct VehicleSkyProjection {
 struct Globals {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
-    forward: vec4<f32>,
+    forward: vec4<f32>, // xyz — взгляд камеры, w — дальняя граница сетки фар, 0 без неё
     sun: vec4<f32>,
     ambient: vec4<f32>,
     diffuse: vec4<f32>,
@@ -108,6 +108,7 @@ struct LightFrame {
     sources: array<Light, 128>,
     grid: array<vec4<u32>, 1024>,
     air_grid: array<vec4<u32>, 384>,
+    air_headlights: vec4<u32>,
 };
 @group(0) @binding(6) var<storage, read> light_frame: LightFrame;
 @group(0) @binding(7) var<storage, read> light_faces: array<mat4x4<f32>>;
@@ -125,8 +126,10 @@ const LIGHT_TILES: i32 = 7;
 @group(0) @binding(14) var env_cube: texture_cube<f32>;
 // Второй куб (№250): кубы снимаются по очереди, и отражение за круг съёмки переходит со старого на новый (`probe_b.w`).
 @group(0) @binding(22) var env_cube_b: texture_cube<f32>;
-// Сетка воздуха тумана «Ультра» (№210, `froxel.rs`): rgb — свет воздуха от камеры до дальнего края слоя, a — доля,
-// что доходит сквозь него. Без опции — 1×1×1, и её не читают (`fog_opts.x` < 2).
+// Первые слои — свет воздуха (rgb) и пропускание (a), последующие — свет фар (r).
+// Размеры областей совпадают с SIZE и HEADLIGHT_SIZE в froxel.rs.
+const FOG_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 64.0);
+const HEADLIGHT_VOLUME_SIZE: vec3<f32> = vec3<f32>(240.0, 135.0, 24.0);
 @group(0) @binding(20) var fog_volume: texture_3d<f32>;
 // Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
 // расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
@@ -781,8 +784,7 @@ fn air_light_mask(ray: vec3<f32>) -> vec4<u32> {
 // фонаря зависел от того, что за ним, — на дальнем хребте у конца тумана гас, на небе не считался вовсе, и свет
 // обрывался по силуэту. Поэтому `apply_fog` кладёт его поверх края тумана, а не внутри смеси.
 fn air_glow(world: vec3<f32>) -> vec3<f32> {
-    let count = u32(g.lights.x);
-    if (count == 0u) {
+    if (g.lights.x < 0.5) {
         return vec3<f32>(0.0);
     }
     let ray = world - g.camera.xyz;
@@ -790,16 +792,36 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
     if (len < 1.0e-3) {
         return vec3<f32>(0.0);
     }
-    let mask = air_light_mask(ray);
+    var mask = air_light_mask(ray);
     if (all(mask == vec4<u32>(0u))) {
         return vec3<f32>(0.0);
     }
-    let dir = ray / len;
+    var cached = 0.0;
+    // forward.w — последняя глубина сетки фар, 0 в проходах без неё.
+    if (g.forward.w > 0.0 && any((mask & light_frame.air_headlights) != vec4<u32>(0u))) {
+        let clip = g.view_proj * vec4<f32>(ray, 0.0);
+        let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+        if (clip.w > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
+            let z = sqrt(min(len / g.forward.w, 1.0)) * (HEADLIGHT_VOLUME_SIZE.z - 1.0);
+            let coords = vec3<f32>(uv * HEADLIGHT_VOLUME_SIZE.xy, FOG_VOLUME_SIZE.z + z + 0.5);
+            cached = textureSampleLevel(fog_volume, lightmap_sampler, coords / vec3<f32>(textureDimensions(fog_volume)), 0.0).r;
+            mask = mask & ~light_frame.air_headlights;
+        }
+    }
+    let glow = air_glow_integral(ray / len, len, mask);
+    return glow.rgb + vec3<f32>(soft_headlight_limit(glow.a + cached, 0.08, 0.10));
+}
+
+// Фары складываются отдельно до общего ограничения пересвета.
+fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>) -> vec4<f32> {
+    if (all(mask == vec4<u32>(0u))) {
+        return vec4<f32>(0.0);
+    }
     let fade = g.lights.z;
     var sum = vec3<f32>(0.0);
     var headlights = 0.0;
     var bits = mask.x;
-    let words = (count + 31u) / 32u;
+    let words = (u32(g.lights.x) + 31u) / 32u;
     for (var word = 0u; word < words;) {
         if (bits == 0u) {
             word = word + 1u;
@@ -913,7 +935,7 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
             }
         }
     }
-    return sum * AIR_LIGHT + vec3<f32>(soft_headlight_limit(headlights * AIR_LIGHT, 0.08, 0.10));
+    return vec4<f32>(sum, headlights) * AIR_LIGHT;
 }
 
 // Отрезок луча `span` (от камеры, м), где расстояние до плоскости `a + b·t` неотрицательно: Лианг — Барски.
@@ -982,10 +1004,13 @@ fn fog_volume_at(world: vec3<f32>) -> vec4<f32> {
     }
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
     let far = max(g.fog.w, FROXEL_NEAR * 2.0);
-    let n = f32(textureDimensions(fog_volume).z);
+    let n = FOG_VOLUME_SIZE.z;
     // Слой `i` хранит воздух до дальнего края слоя: глубина на `s·n` слоёв — тексель `s·n − 1`.
     let s = log(max(depth, FROXEL_NEAR) / FROXEL_NEAR) / log(far / FROXEL_NEAR);
-    let value = textureSampleLevel(fog_volume, lightmap_sampler, vec3<f32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), (s * n - 0.5) / n), 0.0);
+    // Ограничиваем выборку центрами крайних ячеек обычного тумана: дальше в текстуре лежит сетка фар.
+    let xy = clamp(uv * FOG_VOLUME_SIZE.xy, vec2<f32>(0.5), FOG_VOLUME_SIZE.xy - 0.5);
+    let z = clamp(s * n - 0.5, 0.5, n - 0.5);
+    let value = textureSampleLevel(fog_volume, lightmap_sampler, vec3<f32>(xy, z) / vec3<f32>(textureDimensions(fog_volume)), 0.0);
     if (s * n < 1.0) {
         let first = FROXEL_NEAR * pow(far / FROXEL_NEAR, 1.0 / n);
         return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), value, clamp(depth / first, 0.0, 1.0));
