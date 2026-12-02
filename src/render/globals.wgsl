@@ -130,7 +130,7 @@ const LIGHT_TILES: i32 = 7;
 // Первые слои — свет воздуха (rgb) и пропускание (a), последующие — свет фар (r).
 // Размеры областей совпадают с SIZE и HEADLIGHT_SIZE в froxel.rs.
 const FOG_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 64.0);
-const HEADLIGHT_VOLUME_SIZE: vec3<f32> = vec3<f32>(240.0, 135.0, 24.0);
+const HEADLIGHT_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 16.0);
 @group(0) @binding(20) var fog_volume: texture_3d<f32>;
 // Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
 // расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
@@ -818,7 +818,9 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
 
 fn sample_air_headlights(uv: vec2<f32>, len: f32) -> f32 {
     let z = sqrt(min(len / g.forward.w, 1.0)) * (HEADLIGHT_VOLUME_SIZE.z - 1.0);
-    let coords = vec3<f32>(uv * HEADLIGHT_VOLUME_SIZE.xy, FOG_VOLUME_SIZE.z + z + 0.5);
+    // По краям экрана берём центры крайних ячеек.
+    let xy = clamp(uv * HEADLIGHT_VOLUME_SIZE.xy, vec2<f32>(0.5), HEADLIGHT_VOLUME_SIZE.xy - 0.5);
+    let coords = vec3<f32>(xy, FOG_VOLUME_SIZE.z + z + 0.5);
     return textureSampleLevel(fog_volume, lightmap_sampler, coords / vec3<f32>(textureDimensions(fog_volume)), 0.0).r;
 }
 
@@ -1090,9 +1092,8 @@ fn projector_color(i: u32, uv: vec2<f32>) -> vec3<f32> {
 
 // Доля света источника `i` в точке по его карте теней (1 — освещена, без карты — 1): у фонаря грань кубической карты —
 // по главной оси от него к точке (+X, −X, +Y, −Y, +Z, −Z, как `lights.rs`), у фары — её конус. Точка отодвинута по
-// нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния). Край — как у солнца: девять
-// выборок через тексель солнечного каскада на той же глубине (в текселях карты источника; не мельче её текселя), чтобы
-// тени фонарей и фар не были резче солнечных.
+// нормали на долю расстояния (тексель грани в 90° на 512 точек — ~0,4% расстояния). Фары используют одну выборку
+// с аппаратной линейной фильтрацией, фонари и прожекторы — девять через тексель солнечного каскада.
 fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     let info = light_frame.sources[i].info;
     if (info.x < 0.0) {
@@ -1121,6 +1122,9 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    if (headlight) {
+        return air_shadow_at(layer, uv, q.z);
+    }
     let atlas = vec2<f32>(textureDimensions(light_shadows));
     let tile = atlas.x / f32(LIGHT_TILES);
     let corner = vec2<f32>(f32(layer % LIGHT_TILES), f32(layer / LIGHT_TILES));
@@ -1134,7 +1138,7 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
         half_tan = 0.57735;
     }
     let light_texel = 2.0 * max(depth, 0.01) * half_tan / tile;
-    let step = select(max(sun_texel_at(world) / light_texel, 1.0), 1.0, headlight) / tile;
+    let step = max(sun_texel_at(world) / light_texel, 1.0) / tile;
     var sum = 0.0;
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
