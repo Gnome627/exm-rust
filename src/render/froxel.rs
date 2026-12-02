@@ -1,19 +1,18 @@
 //! Туман «Ультра» (опция «Качество тумана», №210, №211; решение пользователя 10.11.2026; у оригинала — только линейный туман по глубине).
 //!
 //! Сетка воздуха по пирамиде камеры (froxel): [`SIZE`] ячеек — по экрану и по глубине, слои глубины растут
-//! показательно от [`NEAR`] до дальности отрисовки (`fog.w`). Два вычислительных прохода каждый кадр, после теней
-//! (каскады солнца и атлас источников
-//! света уже нарисованы) и до сцены:
+//! показательно от [`NEAR`] до дальности отрисовки (`fog.w`). Вычислительные проходы идут после карт теней и до сцены.
 //!
 //! 1. **Набор** (`inject`) — средняя плотность обоих слоёв «Высокого» на отрезке ячейки (`fog_layer_mean`).
 //!    Низовую дымку модулирует шум, который сносит ветер ([`NOISE_SCALE`], [`DRIFT`]). Свет — цвет тумана погоды
 //!    и сияние к солнцу (`fog_color_dir`), которое гасят тени рельефа, каскадов и облаков. Пишет `rgb` — рассеяние × свет, `a` —
-//!    ослабление на метр. Свет фонарей и фар в воздухе — не здесь, а у каждой точки экрана до её глубины (`air_glow` в
-//!    `globals.wgsl`, №230): узкий ореол в толстых слоях сетки ложился на поверхность перед источником.
+//!    ослабление на метр. Ореол фонаря считается отдельно, до глубины точки экрана (`air_glow`, №230).
 //! 2. **Сложение** (`integrate`) — по каждому столбцу от камеры вглубь: в слое `i` — свет воздуха до дальнего края
 //!    слоя (`rgb`) и доля, что доходит сквозь него (`a`). Шейдеры читают его одной выборкой (`fog_volume_at` в
 //!    `globals.wgsl`, привязка 20 группы 0) — `fog_amount`, `fog_color`, `apply_fog` сами берут сетку, поэтому её
 //!    видят модели, земля, вода, трава и частицы без своих правок.
+//! 3. **Фары** (№407) — отдельная сетка. В каждом узле считается свет до его глубины по тому же интегралу и
+//!    теням, что у отдельных точек экрана. Дальняя граница следует за дальностью действующих фар.
 //!
 //! Без шума и теней сложение даёт ровно туман «Объёмный» (тот же интеграл плотности, тот же цвет), поэтому сетка — не
 //! другой туман, а тот же с тенью, клочьями и светом в нём. Накопления по кадрам нет (решение пользователя:
@@ -23,6 +22,8 @@
 
 /// Ячеек сетки: по ширине и высоте экрана и слоёв по глубине.
 pub const SIZE: (u32, u32, u32) = (160, 90, 64);
+/// Слои от камеры до дальнего края лучей фар, чаще у камеры. Совпадает с HEADLIGHT_VOLUME_SIZE.
+const HEADLIGHT_SIZE: (u32, u32, u32) = (240, 135, 24);
 /// Ближний край сетки, м (как `FROXEL_NEAR` в `globals.wgsl`).
 pub const NEAR: f32 = 0.5;
 /// Размер клочьев шума, м, и сила шума (0 — ровный туман, 1 — от нуля до двойной плотности).
@@ -153,15 +154,15 @@ const INTEGRATE: &str = r#"
 
 @compute @workgroup_size(8, 8, 1)
 fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = textureDimensions(volume_out);
-    if (id.x >= dims.x || id.y >= dims.y) {
+    let dims = vec2<u32>(FOG_WIDTH, FOG_HEIGHT);
+    if (any(id.xy >= dims)) {
         return;
     }
-    let cosf = max(dot(cell_dir(id.xy, dims.xy), fx.forward.xyz), 0.05);
+    let cosf = max(dot(cell_dir(id.xy, dims), fx.forward.xyz), 0.05);
     var light = vec3<f32>(0.0);
     var through = 1.0;
     var z0 = 0.0;
-    for (var z = 0u; z < dims.z; z = z + 1u) {
+    for (var z = 0u; z < u32(fx.volume.z); z = z + 1u) {
         let z1 = slice_depth(f32(z + 1u));
         let dt = (z1 - z0) / cosf;
         z0 = z1;
@@ -176,11 +177,38 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-fn volume_texture(device: &wgpu::Device, label: &str, size: (u32, u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
+const HEADLIGHTS: &str = r#"
+@group(1) @binding(0) var<uniform> fx: Froxel;
+@group(1) @binding(1) var headlight_out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 4, 2)
+fn headlights(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(headlight_out);
+    if (any(id >= dims)) {
+        return;
+    }
+    let dir = cell_dir(id.xy, dims.xy);
+    let mask = air_light_mask(dir) & light_frame.air_headlights;
+    let z = f32(id.z) / f32(dims.z - 1u);
+    let len = z * z * g.forward.w;
+    let light = air_glow_integral(dir, len, mask).a;
+    textureStore(headlight_out, id, vec4<f32>(light, 0.0, 0.0, 0.0));
+}
+"#;
+
+fn integrate_source() -> String {
+    format!("const FOG_WIDTH = {}u; const FOG_HEIGHT = {}u;\n{INTEGRATE}{COMMON}", SIZE.0, SIZE.1)
+}
+
+fn volume_extent(size: (u32, u32, u32)) -> wgpu::Extent3d {
+    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: size.2 }
+}
+
+fn volume_texture(device: &wgpu::Device, label: &str, size: (u32, u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: size.2 },
+            size: volume_extent(size),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
@@ -188,7 +216,6 @@ fn volume_texture(device: &wgpu::Device, label: &str, size: (u32, u32, u32), for
             usage,
             view_formats: &[],
         })
-        .create_view(&Default::default())
 }
 
 fn params_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -223,14 +250,19 @@ pub struct Froxel {
     /// Сетка сейчас в полный размер (опция включена), иначе 1×1×1 — память не держится.
     on: bool,
     scatter: wgpu::TextureView,
-    volume: wgpu::TextureView,
+    volume: wgpu::Texture,
+    volume_view: wgpu::TextureView,
+    headlights: Option<wgpu::Texture>,
     inject: wgpu::ComputePipeline,
     integrate: wgpu::ComputePipeline,
     inject_layout: wgpu::BindGroupLayout,
     integrate_layout: wgpu::BindGroupLayout,
+    headlight_pass: wgpu::ComputePipeline,
+    headlight_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     /// Группы проходов под нынешние текстуры.
     binds: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
+    headlight_bind: Option<wgpu::BindGroup>,
 }
 
 impl Froxel {
@@ -266,37 +298,56 @@ impl Froxel {
             })
         };
         let inject = pipeline("froxel inject", format!("{}\n{INJECT}{COMMON}", crate::render::wgsl::GLOBALS), "inject", &[globals_layout, &inject_layout]);
-        let integrate = pipeline("froxel integrate", format!("{INTEGRATE}{COMMON}"), "integrate", &[&integrate_layout]);
+        let integrate = pipeline("froxel integrate", integrate_source(), "integrate", &[&integrate_layout]);
+        let headlight_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("headlight volume output"),
+            entries: &[params_entry(0), storage_entry(1, VOLUME_FORMAT)],
+        });
+        let headlight_pass = pipeline("headlight volume", format!("{}\n{HEADLIGHTS}{COMMON}", crate::render::wgsl::GLOBALS),
+            "headlights", &[globals_layout, &headlight_layout]);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("froxel"),
             size: std::mem::size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (scatter, volume) = Self::textures(device, (1, 1, 1));
-        Froxel { on: false, scatter, volume, inject, integrate, inject_layout, integrate_layout, params, binds: None }
+        let (scatter, volume) = Self::textures(device, false, false);
+        let volume_view = volume.create_view(&Default::default());
+        Froxel { on: false, scatter, volume, volume_view, headlights: None, inject, integrate, inject_layout, integrate_layout,
+            headlight_pass, headlight_layout, params, binds: None, headlight_bind: None }
     }
 
-    fn textures(device: &wgpu::Device, size: (u32, u32, u32)) -> (wgpu::TextureView, wgpu::TextureView) {
+    fn textures(device: &wgpu::Device, on: bool, headlights: bool) -> (wgpu::TextureView, wgpu::Texture) {
+        let size = if on { SIZE } else { (1, 1, 1) };
         let scatter = volume_texture(device, "froxel scatter", size, SCATTER_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
-        // Сетка без опции — 1×1×1 с «тумана нет» (свет 0, доля 1) не нужна: шейдеры её тогда не читают.
-        let volume = volume_texture(device, "froxel volume", size, VOLUME_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
-        (scatter, volume)
+        // Последние слои держат свет фар без дополнительной текстурной привязки группы 0.
+        let (size, copy) = if headlights {
+            ((HEADLIGHT_SIZE.0, HEADLIGHT_SIZE.1, SIZE.2 + HEADLIGHT_SIZE.2), wgpu::TextureUsages::COPY_DST)
+        } else {
+            (size, wgpu::TextureUsages::empty())
+        };
+        let volume = volume_texture(device, "froxel volume", size, VOLUME_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | copy);
+        (scatter.create_view(&Default::default()), volume)
     }
 
     /// Сетка для привязки 20 группы 0.
     pub fn view(&self) -> &wgpu::TextureView {
-        &self.volume
+        &self.volume_view
     }
 
     /// Сетка в полный размер (`on`) или 1×1×1. Истина — текстура сменилась: группу 0 собрать заново.
-    pub fn ensure(&mut self, device: &wgpu::Device, on: bool) -> bool {
-        if on == self.on {
+    pub fn ensure(&mut self, device: &wgpu::Device, on: bool, ultra_lights: bool) -> bool {
+        let headlights = on && ultra_lights;
+        if on == self.on && headlights == self.headlights.is_some() {
             return false;
         }
         self.on = on;
-        (self.scatter, self.volume) = Self::textures(device, if on { SIZE } else { (1, 1, 1) });
+        (self.scatter, self.volume) = Self::textures(device, on, headlights);
+        self.volume_view = self.volume.create_view(&Default::default());
+        self.headlights = headlights.then(|| volume_texture(device, "headlight volume", HEADLIGHT_SIZE, VOLUME_FORMAT,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC));
         self.binds = None;
+        self.headlight_bind = None;
         true
     }
 
@@ -330,7 +381,7 @@ impl Froxel {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.scatter) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.volume) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.volume_view) },
                 ],
             });
             (inject, integrate)
@@ -347,14 +398,39 @@ impl Froxel {
         pass.set_bind_group(0, &*integrate_bind, &[]);
         pass.dispatch_workgroups(SIZE.0.div_ceil(8), SIZE.1.div_ceil(8), 1);
     }
+
+    pub(super) fn draw_headlights(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup) {
+        let Some(headlights) = &self.headlights else { return };
+        let output = self.headlight_bind.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("headlight volume output"),
+                layout: &self.headlight_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&headlights.create_view(&Default::default())) },
+                ],
+            })
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("headlight volume"), timestamp_writes: None });
+        pass.set_pipeline(&self.headlight_pass);
+        pass.set_bind_group(0, &*globals, &[]);
+        pass.set_bind_group(1, &*output, &[]);
+        pass.dispatch_workgroups(HEADLIGHT_SIZE.0.div_ceil(8), HEADLIGHT_SIZE.1.div_ceil(4), HEADLIGHT_SIZE.2.div_ceil(2));
+        drop(pass);
+        let mut destination = self.volume.as_image_copy();
+        destination.origin.z = SIZE.2;
+        encoder.copy_texture_to_texture(headlights.as_image_copy(), destination, volume_extent(HEADLIGHT_SIZE));
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Оба шейдера сетки разбираются и проверяются naga (как их соберёт wgpu).
+    /// Шейдеры сетки разбираются и проверяются naga (как их соберёт wgpu).
     #[test]
     fn froxel_shaders_validate() {
-        for source in [format!("{}{}{}", crate::render::wgsl::GLOBALS, super::INJECT, super::COMMON), format!("{}{}", super::INTEGRATE, super::COMMON)] {
+        for source in [format!("{}{}{}", crate::render::wgsl::GLOBALS, super::INJECT, super::COMMON),
+            super::integrate_source(),
+            format!("{}{}{}", crate::render::wgsl::GLOBALS, super::HEADLIGHTS, super::COMMON)] {
             let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all()).validate(&module).unwrap();
         }

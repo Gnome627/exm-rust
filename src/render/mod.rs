@@ -4707,7 +4707,7 @@ impl Renderer {
             crate::graphics::Fog::Volumetric => 1.0,
             crate::graphics::Fog::Froxel => 2.0,
         };
-        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
+        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel, ultra) {
             self.rebuild_globals_bind();
         }
         // Тени рельефа (№233) — только под переопределённое солнце: под солнце карты они уже в лайтмапе.
@@ -4760,7 +4760,8 @@ impl Renderer {
         let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
         let air = self.graphics.fog == crate::graphics::Fog::Froxel;
-        let (light_count, light_views) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
+        let (light_count, light_views, headlight_far) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
+        self.globals.forward[3] = headlight_far;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
@@ -4833,6 +4834,10 @@ impl Renderer {
             let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
+            if headlight_far > 0.0 {
+                self.froxel.draw_headlights(&self.device, &mut encoder, &self.globals_bind);
+                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "фары в тумане"); }
+            }
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
         if vol {
