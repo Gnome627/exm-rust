@@ -63,9 +63,12 @@ fn slice_depth(s: f32) -> f32 {
     return fx.volume.x * pow(fx.volume.y / fx.volume.x, s / fx.volume.z);
 }
 
-// Направление из камеры на середину ячейки `xy` экрана сетки размером `dims`.
-fn cell_dir(xy: vec2<u32>, dims: vec2<u32>) -> vec3<f32> {
-    let uv = (vec2<f32>(xy) + 0.5) / vec2<f32>(dims);
+fn cell_uv(xy: vec2<u32>, dims: vec2<u32>) -> vec2<f32> {
+    return (vec2<f32>(xy) + 0.5) / vec2<f32>(dims);
+}
+
+// Направление из камеры на середину ячейки сетки.
+fn cell_dir(uv: vec2<f32>) -> vec3<f32> {
     let p = fx.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
     return normalize(p.xyz / p.w - fx.camera.xyz);
 }
@@ -126,7 +129,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id >= dims)) {
         return;
     }
-    let dir = cell_dir(id.xy, dims.xy);
+    let dir = cell_dir(cell_uv(id.xy, dims.xy));
     let cosf = max(dot(dir, fx.forward.xyz), 0.05);
     let start = select(slice_depth(f32(id.z)), 0.0, id.z == 0u);
     let end = slice_depth(f32(id.z + 1u));
@@ -158,7 +161,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id.xy >= dims)) {
         return;
     }
-    let cosf = max(dot(cell_dir(id.xy, dims), fx.forward.xyz), 0.05);
+    let cosf = max(dot(cell_dir(cell_uv(id.xy, dims)), fx.forward.xyz), 0.05);
     var light = vec3<f32>(0.0);
     var through = 1.0;
     var z0 = 0.0;
@@ -187,11 +190,12 @@ fn headlights(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(id >= dims)) {
         return;
     }
-    let dir = cell_dir(id.xy, dims.xy);
+    let uv = cell_uv(id.xy, dims.xy);
+    let dir = cell_dir(uv);
     let mask = air_light_mask(dir) & light_frame.air_headlights;
     let z = f32(id.z) / f32(dims.z - 1u);
     let len = z * z * g.forward.w;
-    let light = air_glow_integral(dir, len, mask).a;
+    let light = air_glow_integral(dir, len, mask, uv).a;
     textureStore(headlight_out, id, vec4<f32>(light, 0.0, 0.0, 0.0));
 }
 "#;

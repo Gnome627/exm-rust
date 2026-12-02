@@ -78,9 +78,10 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // Вода целиком в тумане — цвет тумана (дно под ней тоже в тумане). Куски за концом тумана кадр под воду не копирует
     // (`WaterPass::screen_rect`): там пусто — чёрный цвет и глубина 0, и далёкая вода за краем карты с высоты ложилась
     // чёрной полосой без тумана (№123).
-    let haze = fog_amount(world);
+    let fog = fog_mix_params(world);
+    let haze = fog.a;
     if (haze >= 1.0) {
-        return fog_color(world);
+        return fog.rgb;
     }
     let size = vec2<f32>(textureDimensions(refraction_depth));
     let to = world - g.camera.xyz;
@@ -121,13 +122,15 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let keep = transmit * (1.0 - f);
     // Дно в кадре уже в тумане своей глубины — туман поверхности ложится только на свою долю.
     let rest = deep * (1.0 - transmit) * (1.0 - f) + env * f + spec * edge + glow * (1.0 - f) * edge;
-    var color = bottom * keep + rest * (1.0 - haze) + fog_color(world) * haze * (1.0 - keep);
+    var color = bottom * keep + rest * (1.0 - haze) + fog.rgb * haze * (1.0 - keep);
     // Пена у предметов в воде (машина, камни, опоры): толща мала, а под водой не рельеф.
     let object = smoothstep(0.35, 0.8, floor_pos.y - ground_at(floor_pos.xz));
     let ripple = textureSample(small_wave, wave_sampler, world.xz * 0.45 + vec2<f32>(t * 0.05, -t * 0.03)).rg;
     let foam = max(object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6, cap * edge);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
-    color = mix(color, apply_fog(light * 0.92, world), foam);
+    if (foam > 0.0) {
+        color = mix(color, apply_fog(light * 0.92, world), foam);
+    }
     return color;
 }
 

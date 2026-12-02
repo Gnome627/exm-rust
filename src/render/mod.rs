@@ -200,6 +200,8 @@ struct Globals {
     puddles: [f32; 4],
     /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
     puddle_tiles: [[u32; 4]; 2],
+    /// Сетка тумана: слоёв на октаву глубины, обратная глубина первого слоя и число источников воздуха, кроме фар.
+    fog_grid: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -1744,6 +1746,7 @@ impl Renderer {
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
+            fog_grid: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -4490,6 +4493,10 @@ impl Renderer {
             _ => (fog_end * 2.2).min(camera.far),
         };
         self.globals.fog[3] = draw_far;
+        let fog_octaves = (draw_far.max(froxel::NEAR * 2.0) / froxel::NEAR).log2();
+        let fog_layers = froxel::SIZE.2 as f32;
+        self.globals.fog_grid[0] = fog_layers / fog_octaves;
+        self.globals.fog_grid[1] = (froxel::NEAR * (fog_octaves / fog_layers).exp2()).recip();
         let mut clock = std::time::Instant::now();
         self.dynamic_instances.upload(&self.queue);
         self.grass_press.upload(&self.queue);
@@ -4760,8 +4767,9 @@ impl Renderer {
         let sources = self.light_sources(ultra);
         let strength = 1.3 - self.globals.specular[2];
         let air = self.graphics.fog == crate::graphics::Fog::Froxel;
-        let (light_count, light_views, headlight_far) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
+        let (light_count, light_views, headlight_far, headlight_count) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
         self.globals.forward[3] = headlight_far;
+        self.globals.fog_grid[2] = (light_count - headlight_count) as f32;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
