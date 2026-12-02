@@ -63,9 +63,8 @@ struct VsOut {
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
     // z — доля лужи под травой (`puddle_grass`, №319).
     @location(5) grass: vec3<f32>,
-    // Трава: свет фонарей и фар в воздухе до вершины (`air_glow`, №230) — по вершине по той же причине: в каждом
-    // слое травинок он стоил +1,5 мс видеокарты в 2K. Лист привязан к миру, поэтому от камеры он не «дышит».
-    @location(6) glow: vec3<f32>,
+    // Трава: цвет тумана «Ультра» из той же выборки, что и доля тумана, со светом фонарей и фар до вершины.
+    @location(6) fog_tint: vec3<f32>,
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) uv2: vec2<f32>,
     // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
@@ -155,19 +154,28 @@ fn vs(in: VsIn) -> VsOut {
     }
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
-    out.glow = vec3<f32>(0.0);
+    out.fog_tint = vec3<f32>(0.0);
     if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5) && g.weather.w < 0.5) {
-        let volume = fog_volume_at(world.xyz);
-        if (volume.a >= 0.0) {
-            out.glow = air_glow(world.xyz);
-        }
         let p = world.xyz;
+        var haze = 0.0;
+        if (g.fog_opts.x >= 1.5) {
+            let volume = fog_volume_at(p);
+            let fog = fog_sample_at(p, volume);
+            var glow = vec3<f32>(0.0);
+            if (volume.a >= 0.0) {
+                glow = air_glow(p);
+            }
+            haze = 1.0 - fog.a;
+            out.fog_tint = (fog.rgb + glow) / max(haze, 1.0e-4);
+        } else {
+            haze = fog_amount(p);
+        }
         let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
         var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
         if (g.blend.x < 1.0) {
             lit = mix(textureSampleLevel(lightmap_prev, lightmap_sampler, uv, 0.0).rgb, lit, g.blend.x);
         }
-        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), fog_amount_at(p, volume), puddle_grass(p));
+        out.grass = vec3<f32>(ground_visibility(p, p, lit * 2.0), haze, puddle_grass(p));
     }
     return out;
 }
@@ -230,7 +238,10 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
         ls = light_sum(in.world, n);
     }
     // `fog_and_lights` с долей тумана из вершины.
-    let fog = fog_color_glow(in.world, in.glow);
+    var fog = in.fog_tint;
+    if (g.fog_opts.x < 1.5) {
+        fog = fog_color_dir(in.world - g.camera.xyz);
+    }
     if (g.lights.y > 1.5) {
         return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y), out_a);
     }

@@ -54,7 +54,7 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     o.fog = vec4<f32>(0.0, 0.0, 0.0, -1.0);
     o.fog_alpha = 1.0;
     if (kind == 0 || kind == 1 || kind == 5 || kind == 6) {
-        o.fog = vec4<f32>(fog_color(pos), fog_amount(pos));
+        o.fog = fog_mix_params(pos);
         let depth = dot(pos - g.camera.xyz, g.forward.xyz);
         o.fog_alpha = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
     }

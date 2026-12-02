@@ -610,8 +610,8 @@ impl LightPass {
 
     /// Источники кадра — шейдерам: ближайшие к камере в её пирамиде и не дальше конца затухания. С тенями
     /// (`shadows`) — места в картах теней: фонарь держит своё, пока остаётся среди ближайших. `strength` — сила
-    /// прожектора (`1,3 − CI_SPECULAR/255`). Возвращает число источников, карты теней и глубину до конца света фар.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool, air: bool) -> (u32, Vec<View>, f32) {
+    /// прожектора (`1,3 − CI_SPECULAR/255`). Для воздуха возвращает также глубину до конца света фар и их число.
+    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool, air: bool) -> (u32, Vec<View>, f32, u32) {
         let mut near: Vec<(f32, Source)> = sources
             .iter()
             .filter_map(|s| {
@@ -728,6 +728,7 @@ impl LightPass {
             gpu.push(l);
         }
         let mut headlight_far: f32 = 0.0;
+        let mut headlight_count = 0;
         if !gpu.is_empty() {
             queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(&gpu));
             if ultra {
@@ -740,6 +741,7 @@ impl LightPass {
                 let mut headlights: LightMask = [0; MAX_LIGHTS / 32];
                 for (i, light) in gpu.iter().enumerate().filter(|(_, l)| l.info[1] < 0.0) {
                     headlights[i / 32] |= 1 << (i % 32);
+                    headlight_count += 1;
                     let pos = Vec4::from_array(light.pos).truncate();
                     // Дальше полной длины шара ни отрезок интеграла, ни точка ослабления не меняются.
                     headlight_far = headlight_far.max(pos.distance(eye) + light.pos[3]);
@@ -754,7 +756,7 @@ impl LightPass {
         } else {
             queue.write_buffer(&self.faces, 0, bytemuck::cast_slice(&faces));
         }
-        (gpu.len() as u32, views, headlight_far)
+        (gpu.len() as u32, views, headlight_far, headlight_count)
     }
 
     /// Кэш теней какого-то фонаря ещё набирается (`CACHE_FACES_PER_FRAME`).
