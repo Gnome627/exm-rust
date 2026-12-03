@@ -1102,6 +1102,49 @@ impl FadingList {
     }
 }
 
+#[cfg(test)]
+mod fading_message_tests {
+    use super::*;
+
+    #[test]
+    fn fading_message_opacity_applies_to_every_text_color() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut ui = Ui::new(&game, "r1m1", 1024.0, 768.0);
+        let parent = ui.clone_under(ui.root, "Wnd", ui.root);
+        ui.wnds[parent].bounds = Rect::new(0.0, 0.0, 350.0, 150.0);
+
+        for important in [false, true] {
+            let mut list = FadingList::new(&ui, parent, important);
+            list.add(&mut ui, "A @ffff0000B|C @8000ff00D".into());
+            let id = list.items[0].wnd;
+            let draw = |ui: &Ui| {
+                let wnd = &ui.wnds[id];
+                let mut glyphs = Vec::new();
+                ui.draw_wnd_text(wnd, &wnd.bounds, &wnd.bounds, &mut glyphs);
+                glyphs
+            };
+
+            let shown = draw(&ui);
+            assert!(shown.iter().any(|g| g.color == 0xFFFF_FFFF));
+            assert!(shown.iter().any(|g| g.color == 0x8000_FF00));
+            let red_rows: Vec<_> = shown.iter().filter(|g| g.color == 0xFFFF_0000).map(|g| g.rect.y).collect();
+            assert!(red_rows.iter().any(|&y| y > red_rows[0]));
+
+            list.tick(&mut ui, MSG_SHOW_MS);
+            list.tick(&mut ui, MSG_FADE_MS / 2.0);
+            let faded = draw(&ui);
+            assert_eq!(shown.len(), faded.len());
+            for (shown, faded) in shown.iter().zip(&faded) {
+                let alpha = (shown.color >> 24) * 127 / 255;
+                assert_eq!(faded.color, (alpha << 24) | (shown.color & 0xFF_FFFF), "important={important}");
+            }
+
+            list.tick(&mut ui, MSG_FADE_MS / 2.0);
+            assert!(list.items.is_empty());
+        }
+    }
+}
+
 /// Спидометр (`SpeedometerWnd`): стрелка и число км/ч, вперёд зелёное, назад красное.
 struct Speedometer {
     wnd: usize,

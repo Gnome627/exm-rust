@@ -1428,7 +1428,12 @@ impl Ui {
             return;
         }
         let Some(font) = self.fonts.get(w.font.max(0) as usize).or(self.fonts.first()) else { return };
-        let color = self.resolve(w.text_color);
+        let mut color = self.resolve(w.text_color);
+        // У всплывающих сообщений альфа окна действует на весь текст, включая цветовые теги.
+        let opacity = if w.class == "FadingMsgItem" { color >> 24 } else { 255 };
+        if opacity < 255 {
+            color |= 0xFF00_0000;
+        }
         let c = w.client();
         let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
         let wrap = w.attr("wrap").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
@@ -1453,6 +1458,7 @@ impl Ui {
         let clip = clipped.intersect(&client);
         // Цвет окна идёт разметкой перед текстом (`m_strTextColor` = «@aarrggbb»).
         let caption = format!("@{color:08x}{}", w.caption);
+        let first_glyph = out.len();
         if wrap != 0 {
             for l in text::wrap(font, &caption, client.x + ox, client.y + oy, c.w) {
                 text::draw_line(font, &l, w.format, &clip, out);
@@ -1460,6 +1466,12 @@ impl Ui {
         } else {
             let line = text::Line { x: client.x + ox, y: client.y + oy, text: caption, color: 0xFFFF_FFFF };
             text::draw_line(font, &line, w.format, &clip, out);
+        }
+        if opacity < 255 {
+            for glyph in &mut out[first_glyph..] {
+                let alpha = (glyph.color >> 24) * opacity / 255;
+                glyph.color = (alpha << 24) | (glyph.color & 0xFF_FFFF);
+            }
         }
     }
 
