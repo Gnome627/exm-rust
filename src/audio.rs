@@ -162,6 +162,9 @@ impl Audio {
         for key in self.nodes.keys().copied().collect::<Vec<_>>() {
             self.stop_node(key, true);
         }
+        if let Some(ch) = self.voice.take() {
+            self.sound.stop(ch);
+        }
         self.music.force_hacked(Hacked::Game);
         self.music.reset(&self.blocks);
     }

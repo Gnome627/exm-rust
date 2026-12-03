@@ -2886,17 +2886,28 @@ const TRANSIENT_CLASSES: &[&str] = &["ParticleSplinter", "VehicleSplinter", "Com
 
 impl Drive {
     pub fn new(game: &Game, level: &Level, renderer: &mut Renderer, place: Option<[f32; 3]>, outfit: &Outfit) -> Option<Self> {
-        let start = level.player.as_ref()?;
+        let start = level.player.as_ref();
+        let observer = start.is_none();
+        let (view, yaw, pitch) = level.camera.unwrap_or_else(|| {
+            let c = level.terrain.world_size() / 2.0;
+            (Vec3::new(c, level.terrain.height(c, c) + 60.0, c), 0.0, -15.0)
+        });
         let (start_pos, start_rot) = match place {
-            Some([x, z, yaw]) => (Vec3::new(x, f32::MIN, z), Quat::from_rotation_y(yaw.to_radians())),
-            None => (start.pos, start.rot),
+            Some([x, z, yaw]) if !observer => (Vec3::new(x, f32::MIN, z), Quat::from_rotation_y(yaw.to_radians())),
+            _ => start.map_or((view, Quat::IDENTITY), |s| (s.pos, s.rot)),
         };
-        let spec = match vehicle::build_with(game, outfit.vehicle.as_deref().unwrap_or(&start.prototype), &outfit.parts) {
-            Ok(spec) => spec,
-            Err(e) => {
-                eprintln!("машина игрока: {e:#}");
-                return None;
+        let spec = if let Some(start) = start {
+            match vehicle::build_with(game, outfit.vehicle.as_deref().unwrap_or(&start.prototype), &outfit.parts) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    eprintln!("машина игрока: {e:#}");
+                    return None;
+                }
             }
+        } else {
+            // При прямой загрузке r3m1/r4m1/r4m2 игрок есть, но машину ему обычно приносит переезд.
+            // Пустой слот боя держит положение камеры, пока скрипт не назначит машину.
+            vehicle::VehicleSpec { mass_size: Vec3::ONE, ..Default::default() }
         };
         let mut physics = physics::Physics::new(&level.terrain);
         physics.impact_min_speed = 1.0_f32.min(game.config_f32("ai_min_hit_velocity", 40.0) / 3.6);
@@ -2910,13 +2921,21 @@ impl Drive {
         }
         // Сцена хранит высоту машины приблизительно; ставим её над землёй, дальше сядет сама.
         let grounded = |pos: Vec3| Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
-        let mut player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.belong);
-        player.set_headlights(start.headlights);
-        player.load_anims(&start.anims);
-        player.load_groups(game, renderer, &start.groups);
-        // Ход из сейва (`LoadRuntimeValues`): машина едет дальше, как ехала.
-        if let Some(m) = start.motion.as_ref().filter(|_| place.is_none()) {
-            physics.set_saved_motion(&mut player.car, m);
+        let mut player = Unit::new(game, renderer, &mut physics, &spec, grounded(start_pos), start_rot, start.map_or(-1, |s| s.belong));
+        if let Some(start) = start {
+            player.set_headlights(start.headlights);
+            player.load_anims(&start.anims);
+            player.load_groups(game, renderer, &start.groups);
+            // Ход из сейва (`LoadRuntimeValues`): машина едет дальше, как ехала.
+            if let Some(m) = start.motion.as_ref().filter(|_| place.is_none()) {
+                physics.set_saved_motion(&mut player.car, m);
+            }
+        } else {
+            player.dead = true;
+            player.gone = true;
+            player.hidden = true;
+            player.car.dead = true;
+            physics.disable_car(&player.car);
         }
         let mut others = Vec::new();
         for other in &level.vehicles {
@@ -2936,7 +2955,7 @@ impl Drive {
         // Обломки машин из сейва (`vehicleSplinter`, №338).
         let loose_debris: Vec<LooseDebris> = level.debris.iter().map(|d| LooseDebris::spawn(game, renderer, &mut physics, d)).collect();
         // Прицеп встаёт за машиной игрока и цепляется к ней (`Vehicle::AttachTrailer`).
-        if let Some(name) = &outfit.trailer {
+        if let (Some(name), Some(start)) = (&outfit.trailer, start) {
             match vehicle::build(game, name) {
                 Ok(trailer) => {
                     let mut unit = Unit::new(game, renderer, &mut physics, &trailer, grounded(start_pos) - start_rot * Vec3::Z * 10.0, start_rot, start.belong);
@@ -2957,14 +2976,16 @@ impl Drive {
             .collect();
         let static_obstacles = pilot::load_static(&level.dir.join(level.keys.get("STATICOBSTACLES").map_or("static_obstacles.xml", |s| s.trim())));
         println!("твёрдых тел обстановки: {solids}, чужих машин: {}, препятствий для ИИ: {}", others.len(), static_obstacles.len());
-        println!(
-            "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
-            spec.prototype,
-            spec.parts.len(),
-            spec.wheels.len(),
-            spec.mass,
-            spec.max_speed
-        );
+        if !observer {
+            println!(
+                "машина {}: частей {}, колёс {}, масса {:.0}, предел {:.0} км/ч",
+                spec.prototype,
+                spec.parts.len(),
+                spec.wheels.len(),
+                spec.mass,
+                spec.max_speed
+            );
+        }
         for g in &spec.guns {
             println!(
                 "  орудие {}: сектор {:.0}..{:.0}°, подъём {:.0}..{:.0}°, дул {}, урон {:.0}, темп {:.0}/мин, обойма {}",
@@ -3079,9 +3100,9 @@ impl Drive {
             ai_shots: 0,
             chest_radius: game.prototype_f32(CHEST_PROTOTYPE, "IntersectionRadius").unwrap_or(0.0),
             nearby_chests: 0,
-            camera_mode: CameraMode::Follow,
+            camera_mode: if observer { CameraMode::Fly } else { CameraMode::Follow },
             bumper: None,
-            fly: (Vec3::ZERO, 0.0, 0.0),
+            fly: if observer { (view, yaw, pitch) } else { (Vec3::ZERO, 0.0, 0.0) },
             fly_move: Vec3::ZERO,
             towns: Vec::new(),
             near_town: None,
@@ -8481,7 +8502,8 @@ impl Drive {
         self.update_distance_physics(level);
         let input = self.player_input(self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
-        self.physics.step(&mut [(&mut self.player.car, input)], &mut parked);
+        let mut controlled = (!self.player.prototype.is_empty()).then_some((&mut self.player.car, input));
+        self.physics.step(controlled.as_mut_slice(), &mut parked);
         self.wheel_splashes(game, level);
         lap(1, &mut self.prof);
         self.tracers.retain_mut(|t| {
@@ -8946,7 +8968,7 @@ impl Drive {
         for p in std::mem::take(&mut self.hidden_placements) {
             renderer.set_placement(p, Mat4::from_scale(Vec3::ZERO));
         }
-        self.rebuild_player(game, renderer);
+        self.rebuild_player(game, level, renderer);
         self.rebuild_other_parts(game, renderer);
         self.sync_belongs(game, renderer);
         self.sync_arms(game, renderer);
@@ -12194,21 +12216,25 @@ impl Drive {
     /// мастерской): прототип — машины игрока в реестре, гнёзда — по объектам-частям, числа частей — по
     /// их свойствам (аффиксы), прочность частей и патроны — по объектам, здоровье и бак — по машине.
     /// Тело встаёт на прежнее место.
-    fn rebuild_player(&mut self, game: &Game, renderer: &mut Renderer) {
-        let (Some(script), Some(&Some(old))) = (self.script.as_ref(), self.entities.first()) else { return };
+    fn rebuild_player(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
+        let (Some(script), Some(&old)) = (self.script.as_ref(), self.entities.first()) else { return };
+        // Машина, заранее найденная `script_player` для главного меню, связывается в `spawn_scripted`.
+        let observer = self.player.prototype.is_empty();
+        if old.is_none() && !observer { return; }
         let shared = script.shared.clone();
         // Игрок сел в машину, которая уже ездит в бою (`g_Player:AddChild` брошенного Scout на r3m2): у оригинала это та
         // же машина с тем же телом (`Player::AddChild` лишь меняет `m_vehicleObjId`), прежняя остаётся стоять на своём
         // месте. Юниты меняются местами, а не собираются заново.
-        let taken = shared.borrow().world.player_vehicle().filter(|&v| v != old).and_then(|v| self.entities.iter().skip(1).position(|e| *e == Some(v)));
+        let taken = shared.borrow().world.player_vehicle().filter(|&v| Some(v) != old).and_then(|v| self.entities.iter().skip(1).position(|e| *e == Some(v)));
         if let Some(k) = taken {
             self.swap_player(k, &shared);
+            if observer { self.follow_first_vehicle(); }
             return;
         }
         let (v, parts) = {
             let mut sh = shared.borrow_mut();
-            let v = sh.world.player_vehicle().unwrap_or(old);
-            if !sh.world.parts_changed.remove(&v) && v == old {
+            let Some(v) = sh.world.player_vehicle().or(old) else { return };
+            if !sh.world.parts_changed.remove(&v) && Some(v) == old {
                 return;
             }
             (v, sh.world.parts_of(v))
@@ -12218,7 +12244,8 @@ impl Drive {
         let proto = w.get(v).map_or_else(|| self.player.prototype.clone(), |e| e.prototype.clone());
         // Новая машина от скрипта (`AddPlayerNewVehicle`: `CreateNewObject` + `g_Player:AddChild`) частей в реестре ещё не
         // имеет — у оригинала их заводит создание объекта по прототипу; собрать по прототипу и завести их в реестр.
-        let fresh = v != old && parts.is_empty();
+        let same = Some(v) == old;
+        let fresh = !same && parts.is_empty();
         let refit: Vec<(String, String)> = if fresh {
             Vec::new()
         } else {
@@ -12239,13 +12266,14 @@ impl Drive {
         // мире (`Player::AddChild` лишь меняет `m_vehicleObjId`, машина не едет под игрока): личная
         // машина гонок r4m1 ждёт на парковке, а не на месте снятой с гонки (issue #66). В мастерской
         // её мир уже поставили на место прежней (`change_player_vehicle_of`) — выходит то же место.
-        let parked = (v != old).then(|| w.get(v).map(|e| (e.pos, e.rot))).flatten();
-        let (pos, rot) = parked.unwrap_or_else(|| {
+        let parked = (!same).then(|| w.get(v)).flatten();
+        let (mut pos, rot) = parked.map(|e| (e.pos, e.rot)).unwrap_or_else(|| {
             let place = self.physics.car_transform(&self.player.car);
             let (_, rot, pos) = place.to_scale_rotation_translation();
             (pos, rot)
         });
-        let fuel = w.fuel.get(&v).map_or(self.player.car.fuel, |f| f.0);
+        if observer { pos.y = pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2); }
+        let fuel = w.fuel.get(&v).map_or(if observer { spec.engine.max_fuel } else { self.player.car.fuel }, |f| f.0);
         let health = w.get(v).and_then(|e| e.health);
         let motion = self.physics.motion(&self.player.car);
         self.physics.remove_car(&self.player.car);
@@ -12261,9 +12289,10 @@ impl Drive {
                 renderer.release_dynamic(h);
             }
         }
-        let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, self.player.belong);
+        let belong = if observer { parked.map_or(self.player.belong, |e| e.belong) } else { self.player.belong };
+        let mut unit = Unit::new(game, renderer, &mut self.physics, &spec, pos, rot, belong);
         // Ход (скорость, передача, обороты) переезжает только на ту же машину: новая стоит, где стояла.
-        if v == old {
+        if same {
             self.physics.set_motion(&mut unit.car, &motion, true);
         }
         unit.set_headlights(self.player.headlights());
@@ -12307,7 +12336,6 @@ impl Drive {
         let lack = |now: f32, max: f32| (max - now).max(0.0);
         let mended = |old: f32, new: f32| if new < old - 0.01 { new / old } else { 1.0 };
         let keep_health = mended(lack(self.player.health, self.player.max_health), lack(unit.health, unit.max_health));
-        let same = v == old;
         // Повреждения мешей — с той же части в том же гнезде той же машины (купленная машина — другие объекты);
         // выросшая прочность (ремонт) лечит каждую группу на прирост (`_OnDurabilityValueAfterChange`).
         for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty() && same) {
@@ -12351,11 +12379,12 @@ impl Drive {
         // на прилавок (`swap_player_trailers` ниже, №333: иначе он ехал за новой, а скрипт цеплял ей второй).
         let old_body = self.player.car.body();
         let on_tractor = spec.hitch_basket.or(spec.hitch_chassis).unwrap_or(Vec3::new(0.0, 1.0, -spec.size().z * 0.5));
-        for other in self.others.iter_mut().filter(|_| v == old) {
+        for other in self.others.iter_mut().filter(|_| same) {
             self.physics.retow(old_body, &unit.car, &mut other.car, on_tractor);
         }
         self.player = unit;
-        if v != old {
+        if observer { self.follow_first_vehicle(); }
+        if !same {
             // Новая машина игрока — первая в бою; прежняя стоит на прилавке мастерской.
             self.entities[0] = Some(v);
             println!("игрок пересел: {proto}");
@@ -12367,9 +12396,9 @@ impl Drive {
         }
         drop(sh);
         // Машина боя — первая (`Kind::Vehicle(Some(0))`): по ней её видят локации и прочее «кто где»; прежняя ушла из боя.
-        if v != old {
+        if !same {
             let mut sh = shared.borrow_mut();
-            if let Some(e) = sh.world.get_mut(old).filter(|e| e.kind == Kind::Vehicle(Some(0))) {
+            if let Some(e) = old.and_then(|id| sh.world.get_mut(id)).filter(|e| e.kind == Kind::Vehicle(Some(0))) {
                 e.kind = Kind::Vehicle(None);
             }
             if let Some(e) = sh.world.get_mut(v) {
@@ -12381,6 +12410,16 @@ impl Drive {
         if fresh {
             self.register_player_parts();
         }
+    }
+
+    fn follow_first_vehicle(&mut self) {
+        let forward = self.physics.car_transform(&self.player.car).z_axis;
+        let distance = CAMERA_DISTANCE.min(self.player.camera.1);
+        self.camera_mode = CameraMode::Follow;
+        self.orbit_yaw = forward.x.atan2(forward.z).to_degrees();
+        self.orbit_pitch = -12.0;
+        self.rho = distance;
+        self.desired = distance;
     }
 
     /// Ящики, которые задевает шар подбора машины игрока (`TakingRadius` прототипа против
@@ -12524,7 +12563,7 @@ impl Drive {
     /// Следующий режим камеры (`OnGameSwitchCamera`, если в `config.cfg` `g_switchCameraAllow`):
     /// за машиной → с бампера → свободная (смотрит на восток, `lookAt(origin + x)`) → за машиной.
     pub fn switch_camera(&mut self, game: &Game) {
-        if !game.config_str("g_switchCameraAllow").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")) {
+        if self.player.prototype.is_empty() || !game.config_str("g_switchCameraAllow").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")) {
             return;
         }
         self.camera_mode = match self.camera_mode {

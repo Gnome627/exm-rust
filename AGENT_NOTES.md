@@ -2394,6 +2394,11 @@ down --mouse 14.3 1878 38 up --mouse 14.6 1878 38 down --mouse 14.7 1878 38 up -
 (локация с `PassageAddress`), `CServer::Load` с `bContiniousMap`, `LoadVisitedMap`, `CMiracle3d::CleanLevel`, `LoadLevel`,
 `LoadMapFromConsole`, `QuestState::OnPlayerPassToMap`, `DynamicQuest::PassToAnotherMap`, `FadePanelBeforeNextMap`, `SplashWnd`,
 `MsgManager::ShowMsgBox`, `RunMsgBoxDlg`, `SetDirectionToObject`:
+- `/map` создаёт новую кампанию (`LoadMapFromConsole` с `isContinuousMap = false`). У r3m1, r4m1 и r4m2
+  в исходной сцене игрок без машины, как допускает `CMiracle3d::LoadLevel`. `Drive` запускает физику и Lua
+  со свободной камерой. Если скрипт назначит машину, она займёт слот игрока и включит камеру следования.
+  `start_level` держит новый рендер локально до сборки мира. Прогон `--con 1 '/map r4m1'` с r1m1 использует
+  тот же загрузчик и позволяет проверить замену мира во время вступления без окна (#168).
 - кто запускает: триггеры выезда карт (`GE_OBJECT_ENTERS_LOCATION` у `To<Карта>`): машина стоп, условие по квестам,
   `SpawnMessageBox("8801")` — «Вы желаете покинуть эту область?», «Да» — `PassToMap(карта, локация, курс)`, «Нет» — облёт
   и разворот (`RolikExitTo…`, `RotationPlayerByPoints`); катсцены зовут `PassToMap(…, курс, 1)` — сразу. Сами локации с
