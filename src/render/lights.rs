@@ -32,7 +32,8 @@ const AIR_GRID_FACES: usize = 6;
 type LightMask = [u32; MAX_LIGHTS / 32];
 const LIGHT_ARRAY_SIZE: usize = MAX_LIGHTS * std::mem::size_of::<GpuLight>();
 const AIR_GRID_OFFSET: usize = LIGHT_ARRAY_SIZE + GRID_SIDE * GRID_SIDE * std::mem::size_of::<LightMask>();
-pub(super) const LIGHT_FRAME_SIZE: usize = AIR_GRID_OFFSET + AIR_GRID_FACES * AIR_GRID_SIDE * AIR_GRID_SIDE * std::mem::size_of::<LightMask>();
+const AIR_HEADLIGHTS_OFFSET: usize = AIR_GRID_OFFSET + AIR_GRID_FACES * AIR_GRID_SIDE * AIR_GRID_SIDE * std::mem::size_of::<LightMask>();
+pub(super) const LIGHT_FRAME_SIZE: usize = AIR_HEADLIGHTS_OFFSET + std::mem::size_of::<LightMask>();
 /// Сторона карты теней источника.
 const SHADOW_SIZE: u32 = 512;
 /// Фонарей с тенями (по шесть слоёв) и фар с тенями (по слою).
@@ -609,8 +610,8 @@ impl LightPass {
 
     /// Источники кадра — шейдерам: ближайшие к камере в её пирамиде и не дальше конца затухания. С тенями
     /// (`shadows`) — места в картах теней: фонарь держит своё, пока остаётся среди ближайших. `strength` — сила
-    /// прожектора (`1,3 − CI_SPECULAR/255`). Возвращает число источников и карты теней, которые надо нарисовать.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool, air: bool) -> (u32, Vec<View>) {
+    /// прожектора (`1,3 − CI_SPECULAR/255`). Для воздуха возвращает также глубину до конца света фар и их число.
+    pub fn prepare(&mut self, queue: &wgpu::Queue, sources: &[Source], eye: Vec3, planes: &[Vec4; 4], strength: f32, shadows: bool, ultra: bool, air: bool) -> (u32, Vec<View>, f32, u32) {
         let mut near: Vec<(f32, Source)> = sources
             .iter()
             .filter_map(|s| {
@@ -726,6 +727,8 @@ impl LightPass {
             }
             gpu.push(l);
         }
+        let mut headlight_far: f32 = 0.0;
+        let mut headlight_count = 0;
         if !gpu.is_empty() {
             queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(&gpu));
             if ultra {
@@ -735,6 +738,17 @@ impl LightPass {
             if air {
                 let grid = air_light_grid(&gpu, eye);
                 queue.write_buffer(&self.lights, AIR_GRID_OFFSET as u64, bytemuck::cast_slice(&grid));
+                let mut headlights: LightMask = [0; MAX_LIGHTS / 32];
+                for (i, light) in gpu.iter().enumerate().filter(|(_, l)| l.info[1] < 0.0) {
+                    headlights[i / 32] |= 1 << (i % 32);
+                    headlight_count += 1;
+                    let pos = Vec4::from_array(light.pos).truncate();
+                    // Дальше полной длины шара ни отрезок интеграла, ни точка ослабления не меняются.
+                    headlight_far = headlight_far.max(pos.distance(eye) + light.pos[3]);
+                }
+                if headlight_far > 0.0 {
+                    queue.write_buffer(&self.lights, AIR_HEADLIGHTS_OFFSET as u64, bytemuck::bytes_of(&headlights));
+                }
             }
         }
         if views.is_empty() {
@@ -742,7 +756,7 @@ impl LightPass {
         } else {
             queue.write_buffer(&self.faces, 0, bytemuck::cast_slice(&faces));
         }
-        (gpu.len() as u32, views)
+        (gpu.len() as u32, views, headlight_far, headlight_count)
     }
 
     /// Кэш теней какого-то фонаря ещё набирается (`CACHE_FACES_PER_FRAME`).
@@ -823,7 +837,9 @@ impl LightPass {
                 let (layer, vp) = v.faces[0];
                 let planes = side_planes(vp);
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, v.lens.is_none(), &mut matrices);
-                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                if v.lens.is_none() {
+                    statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                }
                 let ground = if v.lens.is_some() {
                     terrain.2.iter().filter(|c| c.center.distance(v.pos) <= c.radius + v.radius && touches(c, &planes))
                         .map(|c| c.range.clone()).collect()

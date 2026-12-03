@@ -140,6 +140,8 @@ pub struct Graphics {
     pub bloom: u32,
     pub halo: bool,
     pub chromatic_aberration: bool,
+    pub motion_blur: bool,
+    pub motion_blur_power: u32,
     /// Яркость 0…1, середина — без изменений (`gammaGamma` из `config.cfg`).
     pub brightness: f32,
     /// Фильтрация текстур мира (issue #23): номер в [`FILTERING`] — билинейная, трилинейная, анизотропная 2×–16×.
@@ -197,6 +199,9 @@ pub const SHADOW_DIST_DEFAULT: u32 = 80;
 pub const GOD_RAYS_MIN: u32 = 10;
 pub const GOD_RAYS_MAX: u32 = 100;
 pub const GOD_RAYS_DEFAULT: u32 = 25;
+pub const MOTION_BLUR_MIN: u32 = 10;
+pub const MOTION_BLUR_MAX: u32 = 200;
+pub const MOTION_BLUR_DEFAULT: u32 = 100;
 
 /// Наименьший предел ограничителя кадров (issue #26); наибольший — частота монитора, а без вертикальной
 /// синхронизации — [`FPS_MAX_FREE`] (№146: предел выше монитора имеет смысл, только когда кадр его не ждёт).
@@ -213,7 +218,7 @@ impl Default for Graphics {
         // Туман «Ультра» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
         // Отражения Cubemap с трассировкой на поддерживаемой видеокарте — решение пользователя 02.12.2026 (№408).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 2, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, motion_blur: true, motion_blur_power: MOTION_BLUR_DEFAULT, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, cloud_shadows: 2, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -433,6 +438,11 @@ impl Graphics {
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
             "exm_halo" => { self.halo = n.unwrap_or(0) != 0; return true; }
             "exm_chromatic_aberration" => { self.chromatic_aberration = n.unwrap_or(0) != 0; return true; }
+            "exm_motion_blur" => { self.motion_blur = n.unwrap_or(0) != 0; return true; }
+            "exm_motion_blur_power" => {
+                self.motion_blur_power = n.unwrap_or(self.motion_blur_power).clamp(MOTION_BLUR_MIN, MOTION_BLUR_MAX);
+                return true;
+            }
             "exm_ao" => self.ao = n.unwrap_or(1) != 0,
             "exm_ao_power" => self.ao_power = n.unwrap_or(self.ao_power).clamp(AO_MIN, AO_MAX),
             _ => {}
@@ -462,6 +472,7 @@ impl Graphics {
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
         s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
         s += &format!("\n\texm_halo=\"{}\"\n\texm_chromatic_aberration=\"{}\"", self.halo as u8, self.chromatic_aberration as u8);
+        s += &format!("\n\texm_motion_blur=\"{}\"\n\texm_motion_blur_power=\"{}\"", self.motion_blur as u8, self.motion_blur_power);
         s += &format!("\n\texm_ao=\"{}\"\n\texm_ao_power=\"{}\"", self.ao as u8, self.ao_power);
         s
     }
@@ -627,7 +638,8 @@ mod tests {
         (g.lighting, g.lighting_power) = (Lighting::Enhanced, 180);
         (g.fog, g.shadow_distance) = (Fog::Volumetric, 80);
         assert!(g.halo && g.chromatic_aberration);
-        g.apply_str("halo=0,chromatic_aberration=0");
+        assert!(g.motion_blur && g.motion_blur_power == MOTION_BLUR_DEFAULT);
+        g.apply_str("halo=0,chromatic_aberration=0,motion_blur=0,motion_blur_power=145");
         for line in g.attrs().lines().filter(|l| l.contains('=')) {
             let (k, v) = line.trim().split_once('=').unwrap();
             back.apply_param(k, v.trim_matches('"'));
@@ -635,7 +647,8 @@ mod tests {
         assert_eq!((back.god_rays, back.god_rays_power), (true, 30));
         assert_eq!((back.lighting, back.lighting_power), (Lighting::Enhanced, 180));
         assert_eq!((back.fog, back.shadow_distance), (Fog::Volumetric, 80));
-        assert!(!back.halo && !back.chromatic_aberration);
+        assert!(!back.halo && !back.chromatic_aberration && !back.motion_blur);
+        assert_eq!(back.motion_blur_power, 145);
         // Дальность теней — в пределах и по шагу ползунка.
         assert_eq!((shadow_distance(0), shadow_distance(63), shadow_distance(66), shadow_distance(9000)), (40, 60, 70, 100));
     }

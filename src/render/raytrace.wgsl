@@ -151,7 +151,8 @@ fn rt_reflect_sample(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>, water: bool, lev
     // Шейдер воды сам добавляет туман перед поверхностью.
     let path = select(distance(g.camera.xyz, p), 0.0, water) + h.t;
     let fog_at = g.camera.xyz + normalize(at - g.camera.xyz) * path;
-    return mix(color * lit, fog_color(fog_at), fog_amount(fog_at));
+    let fog = fog_mix_params(fog_at);
+    return mix(color * lit, fog.rgb, fog.a);
 }
 
 fn rt_reflect(p: vec3<f32>, r: vec3<f32>, n: vec3<f32>) -> vec3<f32> {

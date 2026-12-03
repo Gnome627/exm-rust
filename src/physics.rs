@@ -2646,7 +2646,7 @@ impl Physics {
                 boxes.push((part, c, Vec3::new(half.x, (top - bottom) * 0.5, half.z)));
             }
         }
-        if boxes.is_empty() {
+        if boxes.is_empty() && !spec.prototype.is_empty() {
             boxes.push((0, Vec3::new(0.0, 1.0, 0.0), Vec3::new(s.x * 0.33, 0.5, s.z * 0.4)));
         }
         let mut colliders = Vec::new();
