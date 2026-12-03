@@ -3438,10 +3438,10 @@ impl Physics {
         let inverse = place.inverse();
         for &c in &self.breakables[index].colliders.clone() {
             let world = *self.colliders[c].position();
+            // Rapier при смене родителя сразу рассчитывает мировую позу и радиус CCD из локальной позы.
+            // У тела «мир» она в координатах карты. Переводим её в оси нового тела до смены родителя.
+            self.colliders[c].set_position_wrt_parent(inverse * world);
             self.colliders.set_parent(c, Some(body), &mut self.bodies);
-            if let Some(co) = self.colliders.get_mut(c) {
-                co.set_position_wrt_parent(inverse * world);
-            }
         }
         let b = &mut self.breakables[index];
         b.broken = true;
@@ -4663,8 +4663,16 @@ mod tests {
                 player = fresh.add_car(&crate::vehicle::build(&game, "Bug").unwrap(), level.placements[placement].pos + Vec3::new(300.0, 2.0, 300.0), Quat::IDENTITY);
                 physics = fresh;
             }
+            let tree = physics.breakables.iter().find(|b| b.placement == placement).unwrap();
+            let shapes: Vec<_> = tree.colliders.iter().map(|&c| (c, *physics.colliders[c].position())).collect();
             physics.break_placement(placement);
             let body = physics.breakable_body(placement).expect("тело");
+            for (c, before) in shapes {
+                let collider = &physics.colliders[c];
+                assert_eq!(collider.parent(), Some(body));
+                assert!((collider.position().translation.vector - before.translation.vector).norm() < 0.01,
+                    "при срыве форма дерева сместилась до шага физики");
+            }
             physics.bodies[body].set_angvel(dir * 0.8, true);
             let mut late_spin: f32 = 0.0;
             let mut highest: f32 = f32::MIN;
