@@ -152,27 +152,48 @@ impl Physics {
         let gravity = Vec3::new(self.gravity.x,self.gravity.y,self.gravity.z) * mass;
         let slope = gravity - up * gravity.dot(up);
         let reaction = (gravity-slope).length();
-        let braking = car.brake > car.engine.self_braking + 0.0001;
+        let service_brake = car.is_braking();
+        let (brake_grip, drive_share) = if service_brake {
+            (1.0, 0.0)
+        } else if car.brake_hold == BrakeHold::Handbrake {
+            // У материальной точки нет отдельных сил на колёсах: берём долю колёс без руления.
+            let wheels = car.wheels.iter().zip(&car.wheel_props).filter(|(_, props)| props.2);
+            let total = wheels.clone().count();
+            let fixed = wheels.filter(|((_, steering), _)| *steering == 0.0).count();
+            let fixed_share = fixed as f32 / total.max(1) as f32;
+            (HANDBRAKE * fixed_share, 1.0 - fixed_share)
+        } else {
+            (0.0, 1.0)
+        };
         let wheel = car.wheel_props.iter().find(|p| p.2);
         let radius = wheel.map_or(1.0, |p| p.0);
         let spin = if wheel.is_some() { velocity.dot(dir) / radius } else { 0.0 };
         car.gear = (0..GEAR_RATIOS.len()).find(|&g| GEAR_RATIOS[g]*car.engine.diff_ratio*1.8*spin*9.5492964 < car.engine.high_shift).unwrap_or(GEAR_RATIOS.len()-1);
         car.rpm = GEAR_RATIOS[car.gear]*car.engine.diff_ratio*1.8*spin*9.5492964;
         let mut pull = Vec3::ZERO;
-        let friction = if braking {
-            if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu }
-            else {
-                let f = -slope.normalize_or_zero() * reaction * mu;
-                if f.length_squared() > slope.length_squared() { -slope } else { f }
-            }
-        } else {
+        if drive_share > 0.0 {
             let mut torque = car.forced_torque.unwrap_or(car.engine.max_torque) * throttle;
             if spin.abs()*radius-car.cruise > 0.1 || car.rpm > car.engine.max_rpm || car.rpm < -4000.0 { torque = 0.0; }
-            pull = dir * (GEAR_RATIOS[car.gear]*car.engine.diff_ratio*1.8*torque/radius);
-            if pull.length() > reaction*mu { pull = pull.normalize_or_zero()*reaction*mu; }
-            let side = dir.cross(up);
+            pull = dir * (GEAR_RATIOS[car.gear]*car.engine.diff_ratio*1.8*torque/radius) * drive_share;
+            let grip = reaction * mu * drive_share;
+            if pull.length() > grip { pull = pull.normalize_or_zero() * grip; }
+        }
+        let side = dir.cross(up);
+        let friction = if brake_grip > 0.0 {
+            let braking = if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu * brake_grip }
+            else {
+                let f = -slope.normalize_or_zero() * reaction * mu * brake_grip;
+                if f.length_squared() > slope.length_squared() { -slope } else { f }
+            };
+            if service_brake {
+                braking
+            } else {
+                // Здесь brake_grip содержит только долю колёс под ручником.
+                braking - side * braking.dot(side) * (1.0 - HANDBRAKE_SIDE_GRIP)
+            }
+        } else {
             let slip = side * velocity.dot(side);
-            if slip.length_squared() > 0.1 { -slip.normalize()*reaction*mu*1.5 } else { Vec3::ZERO }
+            if slip.length_squared() > 0.1 { -slip.normalize()*reaction*mu } else { Vec3::ZERO }
         };
         let rolling = wheel.map_or(Vec3::ZERO, |w| -velocity * (resistance*car.wheels.len() as f32*w.1/w.0));
         let dv = (pull+slope+friction+rolling) / mass * STEP;
