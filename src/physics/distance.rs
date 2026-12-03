@@ -152,7 +152,8 @@ impl Physics {
         let gravity = Vec3::new(self.gravity.x,self.gravity.y,self.gravity.z) * mass;
         let slope = gravity - up * gravity.dot(up);
         let reaction = (gravity-slope).length();
-        let (brake_grip, drive_share) = if car.is_braking() {
+        let service_brake = car.is_braking();
+        let (brake_grip, drive_share) = if service_brake {
             (1.0, 0.0)
         } else if car.brake_hold == BrakeHold::Handbrake {
             // У материальной точки нет отдельных сил на колёсах: берём долю колёс без руления.
@@ -177,14 +178,20 @@ impl Physics {
             let grip = reaction * mu * drive_share;
             if pull.length() > grip { pull = pull.normalize_or_zero() * grip; }
         }
+        let side = dir.cross(up);
         let friction = if brake_grip > 0.0 {
-            if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu * brake_grip }
+            let braking = if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu * brake_grip }
             else {
                 let f = -slope.normalize_or_zero() * reaction * mu * brake_grip;
                 if f.length_squared() > slope.length_squared() { -slope } else { f }
+            };
+            if service_brake {
+                braking
+            } else {
+                // Здесь brake_grip содержит только долю колёс под ручником.
+                braking - side * braking.dot(side) * (1.0 - HANDBRAKE_SIDE_GRIP)
             }
         } else {
-            let side = dir.cross(up);
             let slip = side * velocity.dot(side);
             if slip.length_squared() > 0.1 { -slip.normalize()*reaction*mu } else { Vec3::ZERO }
         };

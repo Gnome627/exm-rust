@@ -20,6 +20,8 @@ const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 pub const FULL_STEER: f32 = 0.785_398_2;
 /// Решение пользователя 03.12.2026: ручник даёт четверть полного момента колёсам без руления.
 const HANDBRAKE: f32 = 0.25;
+/// Решение пользователя 04.12.2026: поперечное сцепление колеса под ручником снижается вдвое.
+const HANDBRAKE_SIDE_GRIP: f32 = 0.5;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -306,9 +308,8 @@ pub struct Physics {
     /// Оси колёс в мире на этом шаге — обработчику контакта колеса.
     wheel_axles: HashMap<ColliderHandle, Vector3<f32>>,
     wheel_owners: HashMap<ColliderHandle, RigidBodyHandle>,
-    /// Сцепление колёс не как у грунта на этом шаге: масло (`GetOnOilMode` — нет сцепления нигде) и множитель
-    /// турбоускорения на грунте рельефа. Колёса с обычным сцеплением здесь не лежат.
-    wheel_grip: HashMap<ColliderHandle, (bool, f32)>,
+    /// Масло, турбо и боковое сцепление под ручником. Колёса с обычным сцеплением здесь не лежат.
+    wheel_grip: HashMap<ColliderHandle, WheelGrip>,
     /// Пространство машины по телу (корпус, колёса, прицеп): внутри него столкновений нет.
     spaces: HashMap<RigidBodyHandle, RigidBodyHandle>,
     /// Тела, которые касаются только неподвижного мира (№286: остовы и ящики в сети — их места у игроков расходятся,
@@ -423,7 +424,7 @@ struct Hooks<'a> {
     passable: &'a HashSet<RigidBodyHandle>,
     /// Оси колёс в мире на этом шаге (`Wheel::GetDirection`) по коллайдеру колеса.
     wheel_axles: &'a HashMap<ColliderHandle, Vector3<f32>>,
-    wheel_grip: &'a HashMap<ColliderHandle, (bool, f32)>,
+    wheel_grip: &'a HashMap<ColliderHandle, WheelGrip>,
     terrain: Option<ColliderHandle>,
     soil: &'a [(f32, f32)],
     soil_side: usize,
@@ -521,19 +522,18 @@ impl PhysicsHooks for Hooks<'_> {
         // `CollideWheelAndLandscape`, `CollideWheelAndAsphalt`: в масле `mu = mu2 = 0` на любой опоре, турбо умножает
         // только сцепление с грунтом.
         let wheel = if self.wheel_axles.contains_key(&c.collider1) { c.collider1 } else { c.collider2 };
-        let (oil, turbo) = self.wheel_grip.get(&wheel).copied().unwrap_or((false, 1.0));
+        let grip = self.wheel_grip.get(&wheel).copied().unwrap_or(WheelGrip::NORMAL);
         for sc in c.solver_contacts.iter_mut() {
-            let mu = if oil {
+            let mu = if grip.oil {
                 0.0
             } else if on_land {
                 let (col, row) = ((sc.point.x / self.soil_cell + 0.5) as usize, (sc.point.z / self.soil_cell + 0.5) as usize);
-                self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).map_or(1.0, |s| s.0) * turbo
+                self.soil.get(row.min(self.soil_side - 1) * self.soil_side + col.min(self.soil_side - 1)).map_or(1.0, |s| s.0) * grip.turbo
             } else {
                 1.0
             };
             sc.friction = mu;
-            // Решение пользователя 04.12.2026: боковое и продольное сцепление равны.
-            sc.friction2 = mu;
+            sc.friction2 = mu * grip.side;
             sc.friction_dir = dir;
         }
     }
@@ -556,6 +556,17 @@ struct WheelBody {
     data: GenericJoint,
     /// Точка крепления и поворот модели колеса в осях машины (`m_initialPos`, `m_initialRot`).
     mount: Mat4,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WheelGrip {
+    oil: bool,
+    turbo: f32,
+    side: f32,
+}
+
+impl WheelGrip {
+    const NORMAL: Self = Self { oil: false, turbo: 1.0, side: 1.0 };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2520,6 +2531,9 @@ impl Physics {
         let wheels: Vec<(usize, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
         for (i, collider, joint, mount) in wheels {
             let steering = car.wheels[i].1;
+            if let Some(grip) = self.wheel_grip.get_mut(&collider) {
+                grip.side = 1.0;
+            }
             if let Some(j) = self.wheel_joint(joint) {
                 j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
                 j.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
@@ -3199,7 +3213,8 @@ impl Physics {
             let mount_pos = mount.w_axis.truncate();
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
             // Решение пользователя 04.12.2026: газ продолжает крутить колёса вне ручника.
-            let (wheel_torque, wheel_rpm) = if handbrake && steering == 0.0 {
+            let handbraked = handbrake && steering == 0.0;
+            let (wheel_torque, wheel_rpm) = if handbraked {
                 (handbrake_torque, 0.0)
             } else {
                 (torque, target_rpm)
@@ -3214,9 +3229,14 @@ impl Physics {
             // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
             self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
             // Сцепление турбо: значение, а больше 1 — его квадрат (порог времени `0.0000099999997` оригинала).
-            let grip = if car.turbo.0 > 0.000_01 { if car.turbo.1 <= 1.0 { car.turbo.1 } else { car.turbo.1 * car.turbo.1 } } else { 1.0 };
-            if car.on_oil || grip != 1.0 {
-                self.wheel_grip.insert(collider, (car.on_oil, grip));
+            let terrain_grip = if car.turbo.0 > 0.000_01 { if car.turbo.1 <= 1.0 { car.turbo.1 } else { car.turbo.1 * car.turbo.1 } } else { 1.0 };
+            let grip = WheelGrip {
+                oil: car.on_oil,
+                turbo: terrain_grip,
+                side: if handbraked { HANDBRAKE_SIDE_GRIP } else { 1.0 },
+            };
+            if grip != WheelGrip::NORMAL {
+                self.wheel_grip.insert(collider, grip);
             } else {
                 self.wheel_grip.remove(&collider);
             }
@@ -4553,36 +4573,39 @@ mod tests {
         let mut spec = crate::vehicle::build(&game, "r1m1_bug01").expect("машина");
         spec.wheels.iter_mut().find(|w| w.steering != 0.0).unwrap().steering = -1.0;
         let mut car = physics.add_car(&spec, Vec3::new(100.0, 50.0, 100.0), Quat::IDENTITY);
-        let wheels: Vec<_> = physics.car_wheels[&car.body].iter().flatten().map(|w| (w.body, w.joint)).collect();
+        let wheels: Vec<_> = physics.car_wheels[&car.body].iter().flatten().map(|w| (w.body, w.joint, w.collider)).collect();
         let motor = |physics: &mut Physics, joint| {
             *physics.wheel_joint(joint).unwrap().motor(JointAxis::AngX).unwrap()
         };
         for pedal in [-1.0, 1.0] {
             for steer in [-1.0, 0.0, 1.0] {
                 physics.bodies[car.body].set_linvel(Vector3::new(0.0, 0.0, pedal * 12.0), true);
-                for &(body, _) in &wheels {
+                for &(body, _, _) in &wheels {
                     physics.bodies[body].set_angvel(Vector3::new(pedal * 12.0, 0.0, 0.0), true);
                 }
                 let input = Input { throttle: pedal, steer, handbrake: false, auto_brake: false };
                 car.gear = 0;
                 physics.control(&mut car, Input { throttle: -pedal, ..input }, true);
                 assert!(car.is_braking(), "педаль тормоза включает стоп-сигналы");
-                let full: Vec<_> = wheels.iter().map(|&(_, joint)| motor(&mut physics, joint).max_force).collect();
+                let full: Vec<_> = wheels.iter().map(|&(_, joint, _)| motor(&mut physics, joint).max_force).collect();
                 car.gear = 0;
                 physics.control(&mut car, input, true);
-                let drive: Vec<_> = wheels.iter().map(|&(_, joint)| motor(&mut physics, joint)).collect();
+                let drive: Vec<_> = wheels.iter().map(|&(_, joint, _)| motor(&mut physics, joint)).collect();
                 car.gear = 0;
                 physics.control(&mut car, Input { handbrake: true, ..input }, true);
                 assert_eq!(car.brake_hold, BrakeHold::Handbrake);
                 assert!(!car.is_braking(), "ручник включает стоп-сигналы");
-                for (i, &(_, joint)) in wheels.iter().enumerate() {
+                for (i, &(_, joint, collider)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
+                    let side = physics.wheel_grip.get(&collider).map_or(1.0, |grip| grip.side);
                     if spec.wheels[i].steering == 0.0 {
+                        assert_eq!(side, 0.5);
                         let expected = full[i] * 0.25;
                         assert!(expected > 0.0);
                         assert_eq!(motor.target_vel, 0.0);
                         assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
                     } else {
+                        assert_eq!(side, 1.0);
                         assert!(drive[i].max_force > 0.0 && drive[i].target_vel * pedal > 0.0);
                         assert_eq!(motor.max_force, drive[i].max_force);
                         assert_eq!(motor.target_vel, drive[i].target_vel);
@@ -4591,8 +4614,9 @@ mod tests {
                 car.gear = 0;
                 physics.control(&mut car, Input { throttle: -pedal, handbrake: true, ..input }, true);
                 assert!(car.is_braking(), "педаль тормоза и ручник вместе включают стоп-сигналы");
-                for (i, &(_, joint)) in wheels.iter().enumerate() {
+                for (i, &(_, joint, collider)) in wheels.iter().enumerate() {
                     assert_eq!(motor(&mut physics, joint).max_force, full[i]);
+                    assert!(!physics.wheel_grip.contains_key(&collider));
                 }
                 physics.control(&mut car, input, true);
                 assert_eq!(car.brake_hold, BrakeHold::Off, "после отпускания ручника педаль возвращает полный привод");
@@ -4602,6 +4626,8 @@ mod tests {
         physics.control(&mut car, Input { handbrake: true, ..Input::default() }, true);
         physics.control(&mut car, Input::default(), true);
         assert_eq!(car.brake_hold, BrakeHold::Handbrake, "без педалей ручник остаётся включён, как в оригинале");
+        physics.control(&mut car, Input { throttle: 1.0, ..Input::default() }, true);
+        assert!(wheels.iter().all(|&(_, _, collider)| !physics.wheel_grip.contains_key(&collider)));
     }
 
     /// #78: прицеп на сцепке стоя на ручник не встаёт и не «тормозит на ходу» (решение пользователя); отцепленный —
