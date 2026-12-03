@@ -2122,7 +2122,7 @@ impl Renderer {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
-                        grasspress::mark_leaves(&mut model);
+                        grasspress::mark_leaves(&mut model, grass_order.lod_enabled);
                         let radius = model_radius(&model);
                         if let Some(density) = grass_density.filter(|&d| d < 100) {
                             grasspress::thin_leaves(&mut model, density);
