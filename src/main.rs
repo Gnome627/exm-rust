@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.19.13";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.19.14";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1323,7 +1323,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     drive.sync(game, &mut level, &mut renderer);
                     // Постэффекты идут каждый шаг (кадр рисуется только в конце), часы — время прогона.
                     renderer.graphics = menu.settings.graphics;
-                    post_frame(&mut renderer, &step_camera, Some(&mut drive), menu.film(), &mut post_watch, (now * 1000.0) as u32);
+                    post_frame(&mut renderer, &step_camera, Some(&mut drive), menu.film(), !paused && args.cam.is_none(), &mut post_watch, (now * 1000.0) as u32);
                     // Анимации моделей и частицы идут временем игры и в паузе стоят. Панель города модальная
                     // (`ShowWindow(IW_DLG_MOTHER_PANEL, …, pause)` → `Pause()`, масштаб времени 0): в городе стоят
                     // и они; идут только под катсценой города.
@@ -1515,7 +1515,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 let views = ui.model_views(&renderer.ui.sprites);
                 renderer.set_model_views(game, views);
                 renderer.graphics = menu.settings.graphics;
-                post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
+                let blur_view = args.cam.is_none() && !hud.inventory_open() && !hud.help_open();
+                post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), blur_view, &mut post_watch, ((steps + 1) as f32 * physics::STEP * 1000.0) as u32);
                 // `EXM_BENCH=сек`: фиксированная шкала симуляции, кадры без поверхности и синхронизации с монитором.
                 if let Some(bench) = std::env::var("EXM_BENCH").ok().and_then(|v| v.parse::<f32>().ok()) {
                     let view = target.create_view(&Default::default());
@@ -1614,7 +1615,8 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.look_at(target_at);
                         hud.update(&drive, game, &level);
                         renderer.ui.sprites = hud.sprites();
-                        post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
+                        let blur_view = !hud.inventory_open() && !hud.help_open();
+                        post_frame(&mut renderer, &camera, Some(&mut drive), menu.film(), blur_view, &mut post_watch, ((bench_clock + (k + 1) as f32 * dt) * 1000.0) as u32);
                         lap(3, &mut f);
                         let submission = if overlap {
                             // Как в окне (`render_with_sim`): кадр — в другом потоке, шаги мира — здесь же.
@@ -3607,7 +3609,8 @@ impl App {
                             state.renderer.graphics = m.settings.graphics;
                         }
                         let menu_film = self.menu.as_ref().is_some_and(|m| m.film());
-                        post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
+                        let blur_view = !state.free && !state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open());
+                        post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, blur_view, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         let before_draw = state.renderer.prof;
                         let trace_frame = self.frame_trace.as_mut().map(|out| {
                             out.begin(&self.level.name, (state.config.width, state.config.height), state.renderer.graphics)
@@ -4410,8 +4413,9 @@ struct PostWatch {
 
 /// Постэффекты кадра: просьбы боя (погода, город, гибель — в порядке вызовов), окна урона и меню игры
 /// (`OnChangeGameMenuMode`: `BWFadeIn`/`BWFadeOut`, после гибели — нет) — менеджеру, потом ход моделей к часам `now`, мс.
-fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive>, menu_film: bool, watch: &mut PostWatch, now: u32) {
+fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive>, menu_film: bool, blur_view: bool, watch: &mut PostWatch, now: u32) {
     renderer.shake.camera_origin = camera.pos;
+    renderer.driving_velocity = Vec3::ZERO;
     let mut asks = Vec::new();
     let mut dead = false;
     if let Some(d) = drive {
@@ -4419,6 +4423,11 @@ fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive
             renderer.shake.touch(at, radius, damage, now);
         }
         dead = d.game_over;
+        if blur_view && !menu_film && !dead && !d.paused && d.camera_mode != drive::CameraMode::Fly
+            && !d.in_cinematic() && d.in_town.is_none() && !d.modal()
+        {
+            renderer.driving_velocity = d.physics.car_velocity(&d.player.car);
+        }
         asks.append(&mut d.post_asks);
         watch.damage.frame(d.player_hits.iter().map(|h| (h.seq, h.kind, h.damage, h.from.is_some())), &mut asks);
     }

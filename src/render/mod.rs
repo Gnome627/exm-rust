@@ -27,6 +27,7 @@ mod planar;
 mod envcube;
 mod raytrace;
 mod refraction;
+mod motion_blur;
 mod ssr;
 mod ao;
 mod vehicle_sky;
@@ -955,6 +956,8 @@ pub struct Renderer {
     pub shake: crate::camerashake::Shake,
     post_frame: crate::posteffects::Frame,
     post_pass: post::PostPass,
+    motion_blur: Option<motion_blur::MotionBlur>,
+    pub driving_velocity: Vec3,
     film: film::FilmPass,
     /// Опции графики (`graphics.rs`): окно ставит их каждый кадр из настроек. Яркость — проход `grade`.
     pub graphics: crate::graphics::Graphics,
@@ -2361,6 +2364,8 @@ impl Renderer {
             shake: crate::camerashake::Shake::load(game),
             post_frame: Default::default(),
             post_pass: post::PostPass::new(&device, format, width, height),
+            motion_blur: None,
+            driving_velocity: Vec3::ZERO,
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
             graphics,
             grade: grade::GradePass::new(&device, format, width, height),
@@ -4197,6 +4202,7 @@ impl Renderer {
             self.color = (self.samples > 1).then(|| attachment(&self.device, self.format, width, height, self.samples));
             self.film.resize(&self.device, width, height);
             self.post_pass.resize(&self.device, width, height);
+            self.motion_blur = None;
             self.grade.resize(&self.device, width, height);
             self.contour.resize(&self.device, width, height);
         }
@@ -4250,6 +4256,7 @@ impl Renderer {
     fn set_samples(&mut self, samples: u32) {
         let (device, (width, height)) = (&self.device, self.size);
         self.samples = samples;
+        self.motion_blur = None;
         self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
         self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
         let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
@@ -4779,6 +4786,17 @@ impl Renderer {
         let post_frame = self.post_frame;
         let sun_flare = self.sun_flare(sun_dir, aspect);
         let post_on = post_frame.any() || sun_flare[2] > 0.0 || self.graphics.chromatic_aberration;
+        let blur_travel = if self.graphics.motion_blur {
+            motion_blur::travel(self.driving_velocity)
+        } else {
+            Vec3::ZERO
+        };
+        let blur_on = blur_travel != Vec3::ZERO;
+        if blur_on && self.motion_blur.is_none() {
+            self.motion_blur = Some(motion_blur::MotionBlur::new(
+                &self.device, self.format, self.size, self.samples, &self.depth, &self.globals_layout, &self.material_layout,
+            ));
+        }
         // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
         let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
@@ -4905,13 +4923,15 @@ impl Renderer {
         {
             // С постэффектами кадр сводится в текстуру их прохода, а в цель его рисует он. Без MSAA сводить нечего —
             // сцена рисуется туда сразу.
-            let out = if post_on {
+            let final_out = if post_on {
                 &self.post_pass.scene
             } else if grade_on {
                 &self.grade.scene
             } else {
                 target
             };
+            let blur = self.motion_blur.as_mut().filter(|_| blur_on);
+            let out = blur.as_ref().map_or(final_out, |blur| &blur.scene);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5136,25 +5156,38 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "вода");
             }
-            if ssr_on {
+            if ssr_on || blur_on {
                 // Сведённый кадр до плёнки и яркости — в историю следующего кадра, но до трассеров, частиц и обводки
                 // (#70): они глубину не пишут, и в истории дым выхлопа стоял на глубине того, что за ним, — отражение
                 // на машинах мерцало с каждой новой частицей. Проход сцены делится, как у преломления воды.
                 drop(pass);
                 if let Some(t) = self.gpu_timer.as_mut() {
-                    t.mark(&mut encoder, if t.inside_passes { "завершение прохода перед SSR" } else { "сцена до SSR" });
+                    t.mark(&mut encoder, if t.inside_passes { "завершение прохода воды" } else { "сцена до частиц" });
                 }
-                let vp = camera.view_proj(aspect);
-                self.ssr.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward());
-                if let Some(t) = self.gpu_timer.as_mut() {
-                    t.mark(&mut encoder, "история SSR");
+                if ssr_on {
+                    let vp = camera.view_proj(aspect);
+                    self.ssr.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, vp.inverse(), camera.pos, camera.forward());
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, "история SSR");
+                    }
+                    self.ssr_camera = Some((vp, camera.pos, camera.forward()));
                 }
-                self.ssr_camera = Some((vp, camera.pos, camera.forward()));
+                if let Some(blur) = blur {
+                    let dynamic = self.models.len()..self.models.len() + self.dynamic.len();
+                    blur.capture_mask(&self.device, &mut encoder, &self.depth, &self.globals_bind, &self.dynamic, &visible[dynamic]);
+                    blur.draw(
+                        &self.queue, &mut encoder, self.color.as_ref().unwrap_or(final_out),
+                        camera, self.size, blur_travel, self.graphics.motion_blur_power,
+                    );
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(&mut encoder, "размытие при езде");
+                    }
+                }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("scene after ssr"),
+                    label: Some("scene overlays"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: self.color.as_ref().unwrap_or(out),
-                        resolve_target: self.color.as_ref().map(|_| out),
+                        view: self.color.as_ref().unwrap_or(final_out),
+                        resolve_target: self.color.as_ref().map(|_| final_out),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

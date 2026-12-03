@@ -52,6 +52,7 @@
 	<string id="gfx.ambient" value="Ground Ambient" />
 	<string id="gfx.halo" value="Halo effect" />
 	<string id="gfx.chromatic_aberration" value="Chromatic aberration" />
+	<string id="gfx.motion_blur" value="Driving motion blur" />
 	<string id="gfx.god_rays" value="God rays" />
 	<string id="gfx.ambient_occlusion" value="Ambient Occlusion" />
 	<string id="gfx.ray_tracing" value="Ray-traced reflections" />
