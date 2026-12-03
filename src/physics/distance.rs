@@ -152,17 +152,27 @@ impl Physics {
         let gravity = Vec3::new(self.gravity.x,self.gravity.y,self.gravity.z) * mass;
         let slope = gravity - up * gravity.dot(up);
         let reaction = (gravity-slope).length();
-        let braking = car.brake > car.engine.self_braking + 0.0001;
+        let brake_grip = if car.is_braking() {
+            1.0
+        } else if car.brake_hold == BrakeHold::Handbrake {
+            // У материальной точки нет отдельных сил на колёсах: берём долю управляемых.
+            let wheels = car.wheels.iter().zip(&car.wheel_props).filter(|(_, props)| props.2);
+            let total = wheels.clone().count();
+            let steering = wheels.filter(|((_, steering), _)| *steering != 0.0).count();
+            HANDBRAKE * steering as f32 / total.max(1) as f32
+        } else {
+            0.0
+        };
         let wheel = car.wheel_props.iter().find(|p| p.2);
         let radius = wheel.map_or(1.0, |p| p.0);
         let spin = if wheel.is_some() { velocity.dot(dir) / radius } else { 0.0 };
         car.gear = (0..GEAR_RATIOS.len()).find(|&g| GEAR_RATIOS[g]*car.engine.diff_ratio*1.8*spin*9.5492964 < car.engine.high_shift).unwrap_or(GEAR_RATIOS.len()-1);
         car.rpm = GEAR_RATIOS[car.gear]*car.engine.diff_ratio*1.8*spin*9.5492964;
         let mut pull = Vec3::ZERO;
-        let friction = if braking {
-            if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu }
+        let friction = if brake_grip > 0.0 {
+            if velocity.length_squared() > 0.001 { -velocity.normalize() * reaction * mu * brake_grip }
             else {
-                let f = -slope.normalize_or_zero() * reaction * mu;
+                let f = -slope.normalize_or_zero() * reaction * mu * brake_grip;
                 if f.length_squared() > slope.length_squared() { -slope } else { f }
             }
         } else {
