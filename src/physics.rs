@@ -532,7 +532,8 @@ impl PhysicsHooks for Hooks<'_> {
                 1.0
             };
             sc.friction = mu;
-            sc.friction2 = mu * 1.5;
+            // Решение пользователя 04.12.2026: боковое и продольное сцепление равны.
+            sc.friction2 = mu;
             sc.friction_dir = dir;
         }
     }
@@ -3111,16 +3112,15 @@ impl Physics {
             car.brake_hold = BrakeHold::Parking;
         }
         match car.brake_hold {
-            BrakeHold::Off => {}
             BrakeHold::Parking => {
                 throttle = 0.0;
                 brake = 1.0;
             }
-            BrakeHold::Handbrake => {
-                throttle = 0.0;
-                // Решение пользователя 03.12.2026: LP_GLOW включается по общему тормозу.
+            BrakeHold::Handbrake if pedal == 0.0 => {
+                // LP_GLOW включается только от общего тормоза. Самоторможение здесь заменяет ручник.
                 brake = 0.0;
             }
+            BrakeHold::Off | BrakeHold::Handbrake => {}
         }
         car.brake = brake;
         let real_throttle = throttle - rough_sign(car.rpm) * brake * 10.0;
@@ -3186,11 +3186,8 @@ impl Physics {
         // качению по грунту (`CollideWheelAndLandscape`) — против хода колеса, по массе колеса на радиус; касания
         // колёс — для прижима и доворота (`m_numWheelsTouchingGround`).
         car.on_ground = 0;
-        let handbrake_torque = if car.brake_hold == BrakeHold::Handbrake {
-            engine_torque * (rough_sign(car.rpm).abs() * HANDBRAKE * 10.0) * turbo
-        } else {
-            0.0
-        };
+        let handbrake = car.brake_hold == BrakeHold::Handbrake && !car.is_braking();
+        let handbrake_torque = engine_torque * (HANDBRAKE * 10.0) * turbo;
         let mut drags = Vec::new();
         let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self
             .car_wheels
@@ -3201,9 +3198,14 @@ impl Physics {
             let steering = car.wheels[i].1;
             let mount_pos = mount.w_axis.truncate();
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
-            let wheel_torque = if steering == 0.0 { torque + handbrake_torque } else { torque };
+            // Решение пользователя 04.12.2026: газ продолжает крутить колёса вне ручника.
+            let (wheel_torque, wheel_rpm) = if handbrake && steering == 0.0 {
+                (handbrake_torque, 0.0)
+            } else {
+                (torque, target_rpm)
+            };
             let max_torque = gear_ratio * wheel_torque * 1.8 / (driven * etalon) * MASS_SCALE;
-            let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
+            let spin = wheel_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
             if let Some(j) = self.wheel_joint(joint) {
                 j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
                 j.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
@@ -4541,10 +4543,9 @@ mod tests {
         }
     }
 
-    /// Ручник при зажатых педалях и руле (`CMiracle3d::Controls`): после `SetThrottle` идёт
-    /// `SetHandBrake`. Проверяем момент колёс, действие стоп-сигналов и возврат тяги.
+    /// Ручник действует при зажатых педалях и сохраняет тягу на управляемых колёсах.
     #[test]
-    fn handbrake_overrides_held_pedals() {
+    fn handbrake_brakes_fixed_wheels_and_keeps_drive_torque() {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
@@ -4568,18 +4569,33 @@ mod tests {
                 assert!(car.is_braking(), "педаль тормоза включает стоп-сигналы");
                 let full: Vec<_> = wheels.iter().map(|&(_, joint)| motor(&mut physics, joint).max_force).collect();
                 car.gear = 0;
+                physics.control(&mut car, input, true);
+                let drive: Vec<_> = wheels.iter().map(|&(_, joint)| motor(&mut physics, joint)).collect();
+                car.gear = 0;
                 physics.control(&mut car, Input { handbrake: true, ..input }, true);
                 assert_eq!(car.brake_hold, BrakeHold::Handbrake);
                 assert!(!car.is_braking(), "ручник включает стоп-сигналы");
                 for (i, &(_, joint)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
-                    let expected = if spec.wheels[i].steering == 0.0 { full[i] * 0.25 } else { 0.0 };
-                    assert!(full[i] > 0.0);
-                    assert_eq!(motor.target_vel, 0.0);
-                    assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
+                    if spec.wheels[i].steering == 0.0 {
+                        let expected = full[i] * 0.25;
+                        assert!(expected > 0.0);
+                        assert_eq!(motor.target_vel, 0.0);
+                        assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
+                    } else {
+                        assert!(drive[i].max_force > 0.0 && drive[i].target_vel * pedal > 0.0);
+                        assert_eq!(motor.max_force, drive[i].max_force);
+                        assert_eq!(motor.target_vel, drive[i].target_vel);
+                    }
+                }
+                car.gear = 0;
+                physics.control(&mut car, Input { throttle: -pedal, handbrake: true, ..input }, true);
+                assert!(car.is_braking(), "педаль тормоза и ручник вместе включают стоп-сигналы");
+                for (i, &(_, joint)) in wheels.iter().enumerate() {
+                    assert_eq!(motor(&mut physics, joint).max_force, full[i]);
                 }
                 physics.control(&mut car, input, true);
-                assert_eq!(car.brake_hold, BrakeHold::Off, "после отпускания ручника педаль разрешает тягу");
+                assert_eq!(car.brake_hold, BrakeHold::Off, "после отпускания ручника педаль возвращает полный привод");
                 assert_eq!(car.brake, 0.0);
             }
         }
