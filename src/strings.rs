@@ -69,6 +69,7 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("gfx.ambient", "Ground Ambient"),
     ("gfx.halo", "Эффект гало"),
     ("gfx.chromatic_aberration", "Хроматическая аберрация"),
+    ("gfx.motion_blur", "Размытие при езде"),
     ("gfx.god_rays", "Сумеречные лучи"),
     ("gfx.ambient_occlusion", "Ambient Occlusion"),
     ("gfx.ray_tracing", "Трассировка отражений"),
