@@ -1051,6 +1051,22 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         for l in lines {
                             match console_run(&mut console, &l, None, Some(&mut drive)) {
                                 Some(ConsoleAct::Post(cmd)) => post_console(&mut console, &mut renderer, (now * 1000.0) as u32, cmd),
+                                Some(ConsoleAct::Map(name)) if console_map_exists(game, &mut console, &name) => {
+                                    match start_level(game, &mut renderer, &name, args.fog) {
+                                        Ok((next_level, next_drive)) => {
+                                            (level, drive) = (next_level, next_drive);
+                                            hud = ui::hud::Hud::new(game, &level.name);
+                                            menu.start_game();
+                                            console.set_open(false);
+                                            death_shown = false;
+                                            post_watch = PostWatch::default();
+                                            begin_network_campaign(&mut net);
+                                            announce_world(&mut net, &level.name, true);
+                                        }
+                                        Err(e) => console.print(&format!("загрузка карты {name}: {e:#}\n")),
+                                    }
+                                }
+                                Some(ConsoleAct::Map(_)) => {}
                                 Some(act) => println!("консоль: {act:?} — в прогоне не делается"),
                                 None => {}
                             }
@@ -1873,7 +1889,7 @@ struct State {
     /// Экран отемнел перед другой картой: следующий кадр — заставка и переезд.
     loading: Option<drive::Carry>,
     /// Меню велело загрузить карту заново (новая игра, главное меню): следующий кадр — заставка и карта.
-    restart: Option<String>,
+    restart: Option<Restart>,
     /// Меню или быстрая загрузка велели загрузить сейв: следующий кадр — заставка и игра из сейва.
     load_save: Option<std::path::PathBuf>,
     /// №266: шаги мира этого кадра, отложенные до отрисовки — они идут в главном потоке, пока кадр рисуется в другом.
@@ -1881,6 +1897,11 @@ struct State {
     /// Доля шага для рисования тел (`Physics::render_alpha`) от отложенных шагов: ставится перед синхронизацией
     /// следующего кадра, чтобы всё до неё (ввод, сеть) видело тела как прежде — без доли.
     sim_alpha: Option<f32>,
+}
+
+struct Restart {
+    name: String,
+    from_console: bool,
 }
 
 /// Что нужно шагам мира кадра (`run_sim`): педали, время кадра, держит ли мир модальное окно, открыто ли снаряжение.
@@ -2363,15 +2384,8 @@ impl App {
                 }
                 // `LoadMapFromConsole`: карта заново, скрипты заново.
                 ConsoleAct::Map(name) => {
-                    if !self.game.root.join("data/maps").join(&name).is_dir() {
-                        self.console.print(&format!("{}\n", strings::trf("console.no_map", &[("name", &name)])));
-                        continue;
-                    }
-                    if let Some(m) = self.menu.as_mut() {
-                        m.start_game();
-                    }
-                    if let Some(s) = self.state.as_mut() {
-                        s.restart = Some(name);
+                    if let Some(s) = self.state.as_mut().filter(|_| console_map_exists(&self.game, &mut self.console, &name)) {
+                        s.restart = Some(Restart { name, from_console: true });
                     }
                 }
                 // `LoadMap(…, isContinuousMap)`: переезд с машиной и делами, без локации — на старт карты.
@@ -2503,7 +2517,7 @@ impl App {
                         m.start_game();
                     }
                     if let Some(s) = self.state.as_mut() {
-                        s.restart = Some(first_level(&self.game));
+                        s.restart = Some(Restart { name: first_level(&self.game), from_console: false });
                     }
                 }
                 ui::menu::Act::Coop(c) => {
@@ -2525,7 +2539,7 @@ impl App {
                             }
                             if let Some(s) = self.state.as_mut() {
                                 match at {
-                                    CoopStartAt::Map(map) => s.restart = Some(map),
+                                    CoopStartAt::Map(name) => s.restart = Some(Restart { name, from_console: false }),
                                     CoopStartAt::Save(dir) => s.load_save = Some(dir),
                                 }
                             }
@@ -2564,7 +2578,7 @@ impl App {
                         m.open_main(&self.game);
                     }
                     if let Some(s) = self.state.as_mut() {
-                        s.restart = Some(main_menu_level(&self.game));
+                        s.restart = Some(Restart { name: main_menu_level(&self.game), from_console: false });
                     }
                 }
                 ui::menu::Act::Quit => event_loop.exit(),
@@ -3516,7 +3530,7 @@ impl App {
                     return;
                 }
                 // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
-                if let Some(name) = state.restart.take() {
+                if let Some(Restart { name, from_console }) = state.restart.take() {
                     let fog = self.args.fog;
                     match splash_load(&self.game, state, &name, LOAD_STAGES, |r| start_level(&self.game, r, &name, fog)) {
                         Ok((level, drive)) => {
@@ -3524,11 +3538,25 @@ impl App {
                             state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
                             state.drive = Some(drive);
                             state.free = false;
+                            state.loading = None;
+                            state.pending = 0.0;
+                            state.anim_ms = 0.0;
+                            state.sim_job = None;
+                            state.sim_alpha = None;
+                            self.post_watch = PostWatch::default();
                             self.death_shown = false;
+                            self.was_cinematic = false;
+                            if from_console {
+                                if let Some(menu) = self.menu.as_mut() { menu.start_game(); }
+                                self.console.set_open(false);
+                            }
                             begin_network_campaign(&mut self.net);
                             announce_world(&mut self.net, &self.level.name, true);
                         }
-                        Err(e) => eprintln!("загрузка карты: {e:#}"),
+                        Err(e) => {
+                            eprintln!("загрузка карты: {e:#}");
+                            if from_console { self.console.print(&format!("загрузка карты {name}: {e:#}\n")); }
+                        }
                     }
                     self.last = Instant::now();
                     state.window.request_redraw();
@@ -3898,18 +3926,28 @@ fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)
     let started = Instant::now();
     let mut level = Level::load(game, name).with_context(|| format!("карта {name}"))?;
     prepare_level(game, &mut level);
-    *renderer = renderer.for_level(game, &level, fog)?;
+    let mut next_renderer = renderer.for_level(game, &level, fog)?;
     stage_world();
-    let mut drive = Drive::new(game, &level, renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("на карте {name} нет машины игрока"))?;
+    let mut drive = Drive::new(game, &level, &mut next_renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("не удалось собрать машину игрока на карте {name}"))?;
     // Пустой список означает новую кампанию: локальный сейв гостя от прежней игры не подходит.
     // Отсутствующий список зарезервирован для совместимости со старыми сохранениями.
     drive.net_players = Some(netsave::PlayerStates::default());
     stage_init();
     drive.start_scripts(game, &level);
-    drive.sync(game, &mut level, renderer);
+    drive.sync(game, &mut level, &mut next_renderer);
+    *renderer = next_renderer;
     loading::put(100, "InitWorld");
     println!("карта {name} загружена за {:.2} с", started.elapsed().as_secs_f32());
     Ok((level, drive))
+}
+
+/// `LoadMap` проверяет файл карты. У миссий ARMADA каталог может быть общим.
+fn console_map_exists(game: &Game, console: &mut console::Console, name: &str) -> bool {
+    let exists = game.root.join("data/maps").join(format!("{name}.ssl")).is_file();
+    if !exists {
+        console.print(&format!("{}\n", strings::trf("console.no_map", &[("name", &name)])));
+    }
+    exists
 }
 
 /// Загрузить игру из сейва (`LoadSavedGame`): карта сейва со сценой из `currentmap.xml` вместо своей

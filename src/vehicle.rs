@@ -188,7 +188,7 @@ pub struct WheelSpec {
 }
 
 /// Двигатель и ходовая — числа прототипа машины, кабины и шасси (`Vehicle::_KeepGearBox`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Engine {
     /// Момент двигателя (`MaxTorque` кабины), главная передача, обороты.
     pub max_torque: f32,
@@ -208,6 +208,7 @@ pub struct Engine {
     pub fuel_consumption: f32,
 }
 
+#[derive(Default)]
 pub struct VehicleSpec {
     pub prototype: String,
     pub parts: Vec<Part>,
