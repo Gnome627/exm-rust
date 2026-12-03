@@ -98,8 +98,22 @@ fn leaf_roots(vertices: usize, indices: &[u16]) -> Vec<usize> {
 /// (x, z) в осях модели до самой дальней верхней вершины её листа (связной группы треугольников; нет такой — до самой
 /// дальней любой), и шейдер берёт наибольшую примятость вдоль этого отрезка (`grass_pressure_leaf`): обе вершины
 /// листа видят одну и ту же колею и гнутся вместе. `uv1` трава не читает — у неё свой путь цвета (`grass_color`).
-pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
+pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model, variable_density: bool) {
     for mesh in &mut model.meshes {
+        if variable_density {
+            // У травы альфа цвета вершины свободна: 0 оставляет лист на всех расстояниях,
+            // 1 — до перехода на 50%, 2 — до перехода на 75%. Те же метки режут буферы индексов.
+            let medium = leaf_indices(mesh, 75);
+            let sparse = leaf_indices(mesh, 50);
+            for vertex in &mut mesh.vertices {
+                vertex.color[3] = 2;
+            }
+            for (indices, level) in [(medium, 1), (sparse, 0)] {
+                for index in indices {
+                    mesh.vertices[usize::from(index)].color[3] = level;
+                }
+            }
+        }
         let mut leaves: HashMap<usize, Vec<usize>> = HashMap::new();
         for (v, r) in leaf_roots(mesh.vertices.len(), &mesh.indices).into_iter().enumerate() {
             leaves.entry(r).or_default().push(v);
@@ -117,6 +131,18 @@ pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
         }
         for (vertex, span) in mesh.vertices.iter_mut().zip(spans) {
             vertex.uv1 = span;
+        }
+        if variable_density {
+            // Лист сжимается вокруг своей середины у земли. Все его вершины сходятся в одну точку.
+            for leaf in leaves.values() {
+                let center = leaf.iter().map(|&v| {
+                    let [x, _, z] = mesh.vertices[v].pos;
+                    Vec2::new(x, z)
+                }).sum::<Vec2>() / leaf.len() as f32;
+                for &v in leaf {
+                    mesh.vertices[v].uv2 = center.to_array();
+                }
+            }
         }
     }
 }
@@ -287,7 +313,7 @@ mod tests {
     fn leaf_tops_span_the_whole_leaf() {
         let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
         let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
-        mark_leaves(&mut model);
+        mark_leaves(&mut model, true);
         let mesh = &model.meshes[0];
         let at = |v: &crate::formats::gam::Vertex| Vec2::new(v.pos[0], v.pos[2]);
         let mut tops = 0;
@@ -303,6 +329,8 @@ mod tests {
             let end = at(v) + span;
             let other = mesh.vertices.iter().find(|o| o.pos[1] > 0.0 && at(o).distance(end) < 1e-4).expect("конец отрезка — вершина листа");
             assert!((Vec2::from(other.uv1) + span).length() < 1e-4);
+            assert_eq!(v.uv2, other.uv2);
+            assert_eq!(v.color[3], other.color[3]);
         }
         assert_eq!(tops, 74);
     }
@@ -321,9 +349,15 @@ mod tests {
             out
         };
         let half = leaf_indices(mesh, 50);
-        let three_quarters = counts(&leaf_indices(mesh, 75));
-        assert!(counts(&half).into_iter().zip(three_quarters).all(|(sparse, dense)| sparse <= dense));
+        let three_quarters = leaf_indices(mesh, 75);
+        assert!(counts(&half).into_iter().zip(counts(&three_quarters)).all(|(sparse, dense)| sparse <= dense));
         let old = counts(&mesh.indices);
+        mark_leaves(&mut model, true);
+        let mesh = &model.meshes[0];
+        for (level, expected) in [(0, &half), (1, &three_quarters)] {
+            let marked: Vec<_> = mesh.indices.iter().copied().filter(|&v| mesh.vertices[usize::from(v)].color[3] <= level).collect();
+            assert_eq!(&marked, expected);
+        }
         thin_leaves(&mut model, 50);
         assert_eq!(model.meshes[0].indices, half);
         let new = counts(&model.meshes[0].indices);

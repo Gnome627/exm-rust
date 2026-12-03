@@ -6,14 +6,20 @@
 //! та же при одинаковой плотности. Средняя и дальняя трава читают сокращённые наборы индексов тех же мешей.
 //! Буфер `ModelGpu::instances` травы не меняется — его читают тени источников света.
 
-use super::{bundle, grasspress, index_buffer, MeshGpu, ModelGpu};
+use super::{bundle, index_buffer, MeshGpu, ModelGpu};
 use glam::{Vec3, Vec4};
 use std::ops::Range;
 
 /// Границы полос удаления, м: в полосе вызовы по видам травы, полосы — от ближней.
 const BANDS: [f32; 5] = [12.0, 25.0, 50.0, 100.0, f32::INFINITY];
-const LOD_DENSITIES: [u32; 2] = [75, 50];
 const LOD_BY_BAND: [Option<usize>; BANDS.len()] = [None, None, Some(0), Some(1), Some(1)];
+const LOD_FADES: [f32; 2] = [BANDS[1], BANDS[2]];
+const LOD_LEVELS: [u8; 2] = [1, 0];
+
+fn fade_to(distance: f32, edge: f32) -> f32 {
+    let t = ((distance - (edge - 8.0)) / 8.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 struct Kind {
     buffer: Option<wgpu::Buffer>,
@@ -24,7 +30,7 @@ struct Kind {
 
 pub struct GrassOrder {
     kinds: Vec<Kind>,
-    lod_meshes: Vec<[Vec<MeshGpu>; LOD_DENSITIES.len()]>,
+    lod_meshes: Vec<[Vec<MeshGpu>; LOD_LEVELS.len()]>,
     /// Камера (место, пирамида) и видимые клетки прошлой раскладки: не сдвинулись — буфер прежний.
     last: Option<([f32; 3], [Vec4; 4], Vec<Vec<Range<u32>>>)>,
     scratch: Vec<(f32, u32)>,
@@ -44,9 +50,12 @@ impl GrassOrder {
             return;
         }
         // Материалы и буфер вершин общие с ближним вариантом. У вариантов свои буферы индексов.
-        self.lod_meshes.push(LOD_DENSITIES.map(|density| {
+        self.lod_meshes.push(LOD_LEVELS.map(|level| {
             meshes.iter().map(|mesh| {
-                let indices = grasspress::leaf_indices(&model.meshes[mesh.source], density);
+                let source = &model.meshes[mesh.source];
+                let indices: Vec<_> = source.indices.iter().copied()
+                    .filter(|&v| source.vertices[usize::from(v)].color[3] <= level)
+                    .collect();
                 let mut result = mesh.clone();
                 if indices.len() < mesh.index_count as usize {
                     result.indices = index_buffer(device, &indices);
@@ -81,11 +90,12 @@ impl GrassOrder {
                     if distance > far || !planes.iter().all(|p| p.truncate().dot(at) + p.w >= -radius) {
                         continue;
                     }
-                    // Сдвигаем порог плотности каждого куста до 10 м. При движении листья меняются по одному
-                    // кусту, а не по всей границе полосы. До 25 м сохраняется полная плотность.
-                    let order = if self.lod_enabled && distance >= BANDS[1] {
+                    // Пороги соседних кустов разнесены до 10 м. Сдвиг набирается плавно между
+                    // полосами, чтобы использовать то же расстояние для морфинга и смены индексов.
+                    let order = if self.lod_enabled {
                         let jitter = (i.wrapping_mul(0x9e37_79b9).rotate_left(13) >> 24) as f32;
-                        distance - jitter * (10.0 / 255.0)
+                        let weight = ((distance - BANDS[0]) / (BANDS[1] - BANDS[0])).clamp(0.0, 1.0);
+                        distance - jitter * (10.0 / 255.0) * weight
                     } else {
                         distance
                     };
@@ -94,7 +104,15 @@ impl GrassOrder {
             }
             self.scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             self.data.clear();
-            self.data.extend(self.scratch.iter().map(|&(_, i)| model.cpu[i as usize]));
+            self.data.extend(self.scratch.iter().map(|&(distance, i)| {
+                let mut instance = model.cpu[i as usize];
+                if self.lod_enabled {
+                    // Свободные w у осей аффинной матрицы в буфере основного прохода травы.
+                    instance[3] = fade_to(distance, LOD_FADES[0]);
+                    instance[7] = fade_to(distance, LOD_FADES[1]);
+                }
+                instance
+            }));
             let mut start = 0usize;
             for (b, edge) in BANDS.iter().enumerate() {
                 let end = start + self.scratch[start..].partition_point(|s| s.0 < *edge);
