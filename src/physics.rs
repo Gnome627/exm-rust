@@ -18,7 +18,7 @@ mod unstuck;
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 /// Руль игрока выворачивается на 45° (`view32.cpp`).
 pub const FULL_STEER: f32 = 0.785_398_2;
-/// Решение пользователя 03.12.2026: ручник даёт половину прежнего момента управляемым колёсам.
+/// Решение пользователя 03.12.2026: ручник даёт половину прежнего момента колёсам без руления.
 const HANDBRAKE: f32 = 0.5;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
@@ -1750,7 +1750,7 @@ impl Physics {
             let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
             out.push(WheelTouch {
                 wheel: i,
-                braking: car.is_braking() || (car.brake_hold == BrakeHold::Handbrake && car.wheels[i].1 != 0.0),
+                braking: car.is_braking() || (car.brake_hold == BrakeHold::Handbrake && car.wheels[i].1 == 0.0),
                 effect_type: car.wheel_effects.get(i).cloned().unwrap_or_else(|| "BIG".into()),
                 point,
                 normal,
@@ -3201,7 +3201,7 @@ impl Physics {
             let steering = car.wheels[i].1;
             let mount_pos = mount.w_axis.truncate();
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
-            let wheel_torque = if steering != 0.0 { torque + handbrake_torque } else { torque };
+            let wheel_torque = if steering == 0.0 { torque + handbrake_torque } else { torque };
             let max_torque = gear_ratio * wheel_torque * 1.8 / (driven * etalon) * MASS_SCALE;
             let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
             if let Some(j) = self.wheel_joint(joint) {
@@ -4573,7 +4573,7 @@ mod tests {
                 assert!(!car.is_braking(), "ручник включает стоп-сигналы");
                 for (i, &(_, joint)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
-                    let expected = if spec.wheels[i].steering != 0.0 { full[i] * 0.5 } else { 0.0 };
+                    let expected = if spec.wheels[i].steering == 0.0 { full[i] * 0.5 } else { 0.0 };
                     assert!(full[i] > 0.0);
                     assert_eq!(motor.target_vel, 0.0);
                     assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);

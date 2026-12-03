@@ -155,11 +155,11 @@ impl Physics {
         let brake_grip = if car.is_braking() {
             1.0
         } else if car.brake_hold == BrakeHold::Handbrake {
-            // У материальной точки нет отдельных сил на колёсах: берём долю управляемых.
+            // У материальной точки нет отдельных сил на колёсах: берём долю колёс без руления.
             let wheels = car.wheels.iter().zip(&car.wheel_props).filter(|(_, props)| props.2);
             let total = wheels.clone().count();
-            let steering = wheels.filter(|((_, steering), _)| *steering != 0.0).count();
-            HANDBRAKE * steering as f32 / total.max(1) as f32
+            let fixed = wheels.filter(|((_, steering), _)| *steering == 0.0).count();
+            HANDBRAKE * fixed as f32 / total.max(1) as f32
         } else {
             0.0
         };
