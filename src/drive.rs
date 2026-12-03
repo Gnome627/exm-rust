@@ -4467,7 +4467,7 @@ impl Drive {
     fn player_input(&mut self, keys: physics::Input) -> physics::Input {
         // Сеть: катсцена хоста — гость стоит.
         if self.net_cine_on() {
-            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
+            return physics::Input { auto_brake: true, ..Default::default() };
         }
         let cinematic = self.cinematic_mode();
         if !cinematic {
@@ -4481,7 +4481,7 @@ impl Drive {
         }
         // Сеть: в разговоре — как в городе (в одиночной игре разговор держит мир). Решение пользователя 27.10.2026.
         if self.in_town.is_some() || (self.talk_stop && self.net.is_some()) {
-            return physics::Input { throttle: 0.0, steer: 0.0, handbrake: true, auto_brake: false };
+            return physics::Input { auto_brake: true, ..Default::default() };
         }
         if cinematic { self.held } else { keys }
     }
@@ -4921,8 +4921,9 @@ impl Drive {
     /// Брызги колёс за шаг (`MakeSplash` из `CollideWheelAndAsphalt`/`CollideWheelAndLandscape`, `Wheel::Update`): колесо,
     /// чей обод крутится быстрее или медленнее хода больше `skidDeltaSpeed`, держит эффект поверхности под собой —
     /// дорога `ET_PS_<тип колеса>ROADSMOKE`, грунт `ET_PS_<тип колеса><брызги тайла>SPLASH`, у тормозящей машины
-    /// (`bIsBraking`: тормоз сильнее самоторможения) — с `_BRAKE`: свист шин; сменилась поверхность — прежний эффект
-    /// отпускается. Колесо, ударившее землю быстрее 2 м/с, — `ET_PS_WHEEL_HIT` (не чаще раза в 0,1 с). Не скользит —
+    /// (`bIsBraking`: тормоз сильнее самоторможения) или колеса под ручником — с `_BRAKE`: свист шин. При смене
+    /// поверхности или режима торможения прежний эффект отпускается. Удар о землю быстрее 2 м/с — `ET_PS_WHEEL_HIT`
+    /// (не чаще раза в 0,1 с). Колесо не скользит —
     /// эффект отпускается доиграть.
     ///
     /// Скользящее колесо оставляет и след (`TraceSkid`): на первом шаге скольжения полоса заводится, дальше каждый шаг —
@@ -4938,10 +4939,10 @@ impl Drive {
         for s in self.splashes.values_mut() {
             s.made = false;
         }
-        let cars: Vec<(physics::RigidBodyHandle, bool, Vec<physics::WheelTouch>)> = std::iter::once(&self.player)
+        let cars: Vec<_> = std::iter::once(&self.player)
             .chain(self.others.iter())
             .filter(|u| !u.dead && !u.hidden)
-            .map(|u| (u.car.body(), u.car.is_braking(), self.physics.wheel_touches(&u.car)))
+            .map(|u| (u.car.body(), self.physics.wheel_touches(&u.car)))
             .collect();
         let wet = self.water_splashes(level);
         // Лужи в дождь (№319, у оригинала нет): колесо, катящееся по луже, брызжет водой, как в воде, — вместо
@@ -4949,7 +4950,7 @@ impl Drive {
         let puddle_wet = self.weather.as_ref().map_or(0.0, |w| w.wet());
         let dust_on = crate::dust::enabled();
         self.dust.begin();
-        for (body, braking, touches) in cars {
+        for (body, touches) in cars {
             for t in touches {
                 let id = (body, t.wheel);
                 if puddle_wet > 0.0
@@ -4974,7 +4975,7 @@ impl Drive {
                         let at = t.point + t.normal * (t.radius * 0.1).min(0.1);
                         self.traces.add(at, t.axle, t.width, owner, t.soil, true, self.trace_step, min_dist, opaque);
                     }
-                    let brake = if braking { "_BRAKE" } else { "" };
+                    let brake = if t.braking { "_BRAKE" } else { "" };
                     let (surface, effect) = if t.road {
                         (None, format!("ET_PS_{}ROADSMOKE{brake}", t.effect_type))
                     } else {
@@ -4986,7 +4987,7 @@ impl Drive {
                     if wet.contains(&id) {
                         continue;
                     }
-                    if self.splashes.get(&id).is_some_and(|s| s.surface != surface) {
+                    if self.splashes.get(&id).is_some_and(|s| s.surface != surface || s.effect != effect) {
                         if let Some(key) = self.splashes.remove(&id).and_then(|s| s.key) {
                             self.splash_free.push(key);
                         }

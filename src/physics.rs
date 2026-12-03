@@ -18,6 +18,8 @@ mod unstuck;
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 /// Руль игрока выворачивается на 45° (`view32.cpp`).
 pub const FULL_STEER: f32 = 0.785_398_2;
+/// Решение пользователя 03.12.2026: ручник даёт половину прежнего момента управляемым колёсам.
+const HANDBRAKE: f32 = 0.5;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -84,6 +86,7 @@ struct BreakableBody {
 /// Касание колеса с рельефом или дорогой на этом шаге (`CollideWheelAndLandscape`, `CollideWheelAndAsphalt`).
 pub struct WheelTouch {
     pub wheel: usize,
+    pub braking: bool,
     /// Тип колеса для брызг (`EffectType`).
     pub effect_type: String,
     pub point: Vec3,
@@ -554,6 +557,13 @@ struct WheelBody {
     mount: Mat4,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BrakeHold {
+    Off,
+    Parking,
+    Handbrake,
+}
+
 pub struct Car {
     body: RigidBodyHandle,
     /// Коробки корпуса: коллайдер и номер части машины, которую он изображает.
@@ -588,8 +598,8 @@ pub struct Car {
     /// сколько щелчков накопилось с прошлого `take_gear_shifts`.
     heard_gear: (f32, usize),
     gear_shifts: u32,
-    handbrake: bool,
-    /// Тормоз последнего хода (`m_brake` после `_KeepThrottle`): по нему кабина и кузов берут действие езды.
+    brake_hold: BrakeHold,
+    /// Общий тормоз последнего хода: по нему кабина и кузов берут действие езды.
     pub brake: f32,
     on_ground: usize,
     /// Топливо в баке; кончилось — машина игрока ползёт.
@@ -1740,6 +1750,7 @@ impl Physics {
             let radius = car.wheel_props.get(i).map_or(0.5, |p| p.0);
             out.push(WheelTouch {
                 wheel: i,
+                braking: car.is_braking() || (car.brake_hold == BrakeHold::Handbrake && car.wheels[i].1 != 0.0),
                 effect_type: car.wheel_effects.get(i).cloned().unwrap_or_else(|| "BIG".into()),
                 point,
                 normal,
@@ -2742,7 +2753,7 @@ impl Physics {
             avg_rpm: 0.0,
             heard_gear: (0.0, 0),
             gear_shifts: 0,
-            handbrake: false,
+            brake_hold: BrakeHold::Off,
             brake: 0.0,
             on_ground: 0,
             fuel: spec.engine.max_fuel,
@@ -3072,13 +3083,13 @@ impl Physics {
         } else {
             (0.0, e.self_braking, false)
         };
-        if throttle.abs() > 0.001 {
-            car.handbrake = false;
+        if throttle.abs() > 0.001 || (input.auto_brake && car.brake_hold == BrakeHold::Handbrake) {
+            car.brake_hold = BrakeHold::Off;
         }
         // `CMiracle3d::Controls`: SetHandBrake идёт после SetThrottle, поэтому ручник
         // действует и при зажатой педали; отпущенный ручник следующая педаль снимает.
         if live && input.handbrake {
-            car.handbrake = true;
+            car.brake_hold = BrakeHold::Handbrake;
         }
         // `_KeepThrottle`: педаль против хода — это тормоз; стоя без газа — ручник.
         if auto_brake {
@@ -3095,19 +3106,28 @@ impl Physics {
         // `SetThrottle(0)` прицепа его не снимает), и прицеп всю дорогу «тормозит на ходу» — стоп-сигналы и дым
         // `_BRAKE` (`AT_MOVE2`); момента у него нет, так что ручник ничего не держит. Решение пользователя 03.11.2026, #78.
         if towed {
-            car.handbrake = false;
-        } else if rough_sign(throttle) == 0.0 && velocity.norm() < 0.5 {
-            car.handbrake = true;
+            car.brake_hold = BrakeHold::Off;
+        } else if car.brake_hold == BrakeHold::Off && rough_sign(throttle) == 0.0 && velocity.norm() < 0.5 {
+            car.brake_hold = BrakeHold::Parking;
         }
-        if car.handbrake {
-            throttle = 0.0;
-            brake = 1.0;
+        match car.brake_hold {
+            BrakeHold::Off => {}
+            BrakeHold::Parking => {
+                throttle = 0.0;
+                brake = 1.0;
+            }
+            BrakeHold::Handbrake => {
+                throttle = 0.0;
+                // Решение пользователя 03.12.2026: LP_GLOW включается по общему тормозу.
+                brake = 0.0;
+            }
         }
         car.brake = brake;
         let real_throttle = throttle - rough_sign(car.rpm) * brake * 10.0;
 
         // `_KeepGearBox`: момент по педали, отсечка на предельной скорости, автомат по оборотам.
-        let mut torque = car.forced_torque.unwrap_or(e.max_torque) * real_throttle.abs();
+        let engine_torque = car.forced_torque.unwrap_or(e.max_torque);
+        let mut torque = engine_torque * real_throttle.abs();
         car.turbo.0 = (car.turbo.0 - STEP).max(0.0);
         let turbo = if car.turbo.0 > 0.0 { car.turbo.1 } else { 1.0 };
         torque *= turbo;
@@ -3166,6 +3186,11 @@ impl Physics {
         // качению по грунту (`CollideWheelAndLandscape`) — против хода колеса, по массе колеса на радиус; касания
         // колёс — для прижима и доворота (`m_numWheelsTouchingGround`).
         car.on_ground = 0;
+        let handbrake_torque = if car.brake_hold == BrakeHold::Handbrake {
+            engine_torque * (rough_sign(car.rpm).abs() * HANDBRAKE * 10.0) * turbo
+        } else {
+            0.0
+        };
         let mut drags = Vec::new();
         let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self
             .car_wheels
@@ -3176,7 +3201,8 @@ impl Physics {
             let steering = car.wheels[i].1;
             let mount_pos = mount.w_axis.truncate();
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
-            let max_torque = gear_ratio * torque * 1.8 / (driven * etalon) * MASS_SCALE;
+            let wheel_torque = if steering != 0.0 { torque + handbrake_torque } else { torque };
+            let max_torque = gear_ratio * wheel_torque * 1.8 / (driven * etalon) * MASS_SCALE;
             let spin = target_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
             if let Some(j) = self.wheel_joint(joint) {
                 j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
@@ -4516,35 +4542,50 @@ mod tests {
     }
 
     /// Ручник при зажатых педалях и руле (`CMiracle3d::Controls`): после `SetThrottle` идёт
-    /// `SetHandBrake`. Отпускание ручника при зажатой педали снова разрешает тягу.
+    /// `SetHandBrake`. Проверяем момент колёс, действие стоп-сигналов и возврат тяги.
     #[test]
     fn handbrake_overrides_held_pedals() {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");
-        let level = Level::load(&game, "r1m1").expect("карта");
-        let mut physics = Physics::new(&level.terrain);
-        let spec = crate::vehicle::build(&game, "Bug").expect("машина");
-        let at = Vec3::new(3000.0, level.terrain.height(3000.0, 1400.0) + 50.0, 1400.0);
-        let mut car = physics.add_car(&spec, at, Quat::IDENTITY);
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut physics = Physics::new(&terrain);
+        let mut spec = crate::vehicle::build(&game, "r1m1_bug01").expect("машина");
+        spec.wheels.iter_mut().find(|w| w.steering != 0.0).unwrap().steering = -1.0;
+        let mut car = physics.add_car(&spec, Vec3::new(100.0, 50.0, 100.0), Quat::IDENTITY);
+        let wheels: Vec<_> = physics.car_wheels[&car.body].iter().flatten().map(|w| (w.body, w.joint)).collect();
+        let motor = |physics: &mut Physics, joint| {
+            *physics.wheel_joint(joint).unwrap().motor(JointAxis::AngX).unwrap()
+        };
         for pedal in [-1.0, 1.0] {
             for steer in [-1.0, 0.0, 1.0] {
                 physics.bodies[car.body].set_linvel(Vector3::new(0.0, 0.0, pedal * 12.0), true);
+                for &(body, _) in &wheels {
+                    physics.bodies[body].set_angvel(Vector3::new(pedal * 12.0, 0.0, 0.0), true);
+                }
                 let input = Input { throttle: pedal, steer, handbrake: false, auto_brake: false };
-                physics.control(&mut car, input, true);
-                assert!(!car.handbrake, "педаль снимает прежний ручник");
-                for _ in 0..3 {
-                    physics.control(&mut car, Input { handbrake: true, ..input }, true);
-                    assert!(car.handbrake, "ручник при педали {pedal}, руле {steer}");
-                    assert_eq!(car.brake, 1.0, "полный тормоз при ручнике");
+                car.gear = 0;
+                physics.control(&mut car, Input { throttle: -pedal, ..input }, true);
+                assert!(car.is_braking(), "педаль тормоза включает стоп-сигналы");
+                let full: Vec<_> = wheels.iter().map(|&(_, joint)| motor(&mut physics, joint).max_force).collect();
+                car.gear = 0;
+                physics.control(&mut car, Input { handbrake: true, ..input }, true);
+                assert_eq!(car.brake_hold, BrakeHold::Handbrake);
+                assert!(!car.is_braking(), "ручник включает стоп-сигналы");
+                for (i, &(_, joint)) in wheels.iter().enumerate() {
+                    let motor = motor(&mut physics, joint);
+                    let expected = if spec.wheels[i].steering != 0.0 { full[i] * 0.5 } else { 0.0 };
+                    assert!(full[i] > 0.0);
+                    assert_eq!(motor.target_vel, 0.0);
+                    assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
                 }
                 physics.control(&mut car, input, true);
-                assert!(!car.handbrake, "после отпускания ручника педаль разрешает тягу");
+                assert_eq!(car.brake_hold, BrakeHold::Off, "после отпускания ручника педаль разрешает тягу");
                 assert_eq!(car.brake, 0.0);
             }
         }
         physics.control(&mut car, Input { handbrake: true, ..Input::default() }, true);
         physics.control(&mut car, Input::default(), true);
-        assert!(car.handbrake, "без педалей ручник остаётся включён, как в оригинале");
+        assert_eq!(car.brake_hold, BrakeHold::Handbrake, "без педалей ручник остаётся включён, как в оригинале");
     }
 
     /// #78: прицеп на сцепке стоя на ручник не встаёт и не «тормозит на ходу» (решение пользователя); отцепленный —
@@ -4563,11 +4604,13 @@ mod tests {
         physics.attach_trailer(&tractor, &mut trailer, tractor_spec.hitch_basket.unwrap_or(Vec3::ZERO), trailer_spec.hitch_chassis.unwrap_or(Vec3::ZERO), true);
         for _ in 0..3 {
             physics.control(&mut trailer, Input::default(), false);
-            assert!(!trailer.handbrake && trailer.brake == 0.0, "прицеп на сцепке на ручнике");
+            assert_eq!(trailer.brake_hold, BrakeHold::Off, "прицеп на сцепке заторможен");
+            assert_eq!(trailer.brake, 0.0);
         }
         physics.detach_trailer(&mut trailer);
         physics.control(&mut trailer, Input::default(), false);
-        assert!(trailer.handbrake, "отцепленный прицеп стоя встаёт на ручник");
+        assert_eq!(trailer.brake_hold, BrakeHold::Parking, "отцепленный прицеп удерживается на месте");
+        assert_eq!(trailer.brake, 1.0);
     }
 
     /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`
