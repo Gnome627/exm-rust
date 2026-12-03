@@ -18,8 +18,8 @@ mod unstuck;
 const GEAR_RATIOS: [f32; 5] = [4.0, 2.5, 1.5, 1.0, 0.7];
 /// Руль игрока выворачивается на 45° (`view32.cpp`).
 pub const FULL_STEER: f32 = 0.785_398_2;
-/// Решение пользователя 03.12.2026: ручник даёт половину прежнего момента колёсам без руления.
-const HANDBRAKE: f32 = 0.5;
+/// Решение пользователя 03.12.2026: ручник даёт четверть полного момента колёсам без руления.
+const HANDBRAKE: f32 = 0.25;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -4573,7 +4573,7 @@ mod tests {
                 assert!(!car.is_braking(), "ручник включает стоп-сигналы");
                 for (i, &(_, joint)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
-                    let expected = if spec.wheels[i].steering == 0.0 { full[i] * 0.5 } else { 0.0 };
+                    let expected = if spec.wheels[i].steering == 0.0 { full[i] * 0.25 } else { 0.0 };
                     assert!(full[i] > 0.0);
                     assert_eq!(motor.target_vel, 0.0);
                     assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
