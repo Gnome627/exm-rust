@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use crate::vehicle::{Engine, VehicleSpec};
 #[path = "physics/distance.rs"]
 mod distance;
+mod pilot;
 #[path = "physics/unstuck.rs"]
 mod unstuck;
 
@@ -3615,14 +3616,11 @@ impl Physics {
         })
     }
 
-    /// Ломаемые объекты, которые ИИ объезжает: место, скорость и радиус.
-    pub fn breakable_obstacles(&self) -> impl Iterator<Item = (Vec3, Vec3, f32)> + '_ {
+    /// Место и радиус ломаемых объектов для поиска свободной позиции.
+    pub fn breakable_obstacles(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
         self.breakables.iter().filter(|b| !b.removed && b.radius > 0.01).map(|b| {
-            let (t, v) = match b.body {
-                Some(body) => (self.bodies[body].translation().clone(), *self.bodies[body].linvel()),
-                None => (b.place.translation.vector, Vector3::zeros()),
-            };
-            (Vec3::new(t.x, t.y, t.z), Vec3::new(v.x, v.y, v.z), b.radius)
+            let t = b.body.map_or(&b.place.translation.vector, |body| self.bodies[body].translation());
+            (Vec3::new(t.x, t.y, t.z), b.radius)
         })
     }
 
