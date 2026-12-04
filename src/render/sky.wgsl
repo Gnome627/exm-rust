@@ -18,7 +18,7 @@ struct VsOut {
 @vertex
 fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alpha: f32) -> VsOut {
     var out: VsOut;
-    out.clip = g.view_proj * vec4<f32>(pos + g.camera.xyz, 1.0);
+    out.clip = project_relative(pos);
     // Небо всегда позади всего остального.
     out.clip.z = out.clip.w;
     // Облака плывут (`m_cloudsOffset` в первом наборе координат).
@@ -151,7 +151,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_stars(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) alpha: f32) -> VsOut {
     var out: VsOut;
-    out.clip = g.view_proj * vec4<f32>(pos + g.camera.xyz, 1.0);
+    out.clip = project_relative(pos);
     out.clip.z = out.clip.w;
     out.uv = uv;
     out.alpha = alpha;

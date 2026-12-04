@@ -93,7 +93,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     // Смещение дна по наклону поверхности: растёт с толщей (у кромки дно на месте), до 4 м. Рябь от объектов
     // гнёт дно и на мелком: волны от колёс на броде видны сквозь тонкий слой.
     let bend = vec3<f32>(normal.x, 0.0, normal.z) * min(base, 4.0) * 0.5 - vec3<f32>(wake.y, 0.0, wake.z) * 0.6 * smoothstep(0.0, 0.15, base);
-    let moved = g.view_proj * vec4<f32>(world + bend, 1.0);
+    let moved = project_position(world + bend);
     var at = (moved.xy / moved.w * vec2<f32>(0.5, -0.5) + 0.5) * size;
     var depth = scene_depth(at);
     // Смещение попало на то, что над водой (корпус, столб) — без смещения, иначе оно «затекает» в воду.
@@ -194,7 +194,7 @@ fn reflected(world: vec3<f32>, level: f32, view: vec3<f32>, normal: vec3<f32>, s
     if (g.options.z > 1.5) {
         let planar = w.heights.z > 0.5 && abs(level - w.heights.w) < 0.65;
         if (planar) {
-            let clip = g.view_proj * vec4<f32>(world, 1.0);
+            let clip = project_position(world);
             let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
             // Плавное ограничение искажения у края: отражение сцены продолжается до рамки кадра.
             let edge = smoothstep(0.0, 0.04, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
@@ -227,7 +227,7 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
         let fade = smoothstep(0.0, 16.0, edge) * smoothstep(0.0, 3.0, water_depth(pos));
         if (w.motion.z > 0.5) {
             world = pos + sea_vertex(pos, fade);
-            out.clip = g.view_proj * vec4<f32>(world, 1.0);
+            out.clip = project_position(world);
             out.world = world;
             return out;
         }
@@ -241,7 +241,7 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
         let strength = smoothstep(0.0, 0.8, w.motion.y);
         world.y += fade * strength * (0.27 * a + 0.14 * b + 0.16 * c + 0.10 * d);
     }
-    out.clip = g.view_proj * vec4<f32>(world, 1.0);
+    out.clip = project_position(world);
     out.world = world;
     return out;
 }

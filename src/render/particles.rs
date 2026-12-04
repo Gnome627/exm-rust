@@ -83,6 +83,7 @@ mod tests {
         })).collect::<Vec<_>>() });
         let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
+        globals.clip_origin = [0.0, 0.0, 0.0, 1.0];
         globals.ambient = [1.0; 4];
         globals.params[2] = 100.0;
         globals.params[3] = 200.0;

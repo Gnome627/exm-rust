@@ -24,7 +24,7 @@ struct Out {
 @vertex
 fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv: vec2<f32>, @location(3) shader: f32) -> Out {
     var o: Out;
-    o.pos = g.view_proj * vec4<f32>(pos, 1.0);
+    o.pos = project_position(pos);
     o.uv = uv;
     o.world = pos;
     var c = bgra.zyxw;

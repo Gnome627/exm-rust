@@ -42,7 +42,11 @@ impl Camera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = Mat4::look_to_lh(self.pos, self.forward(), self.forward().cross(self.right()));
-        Mat4::perspective_lh(self.fov_y().to_radians(), aspect, 1.0, self.far) * view
+        self.projection(aspect) * view
+    }
+
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_lh(self.fov_y().to_radians(), aspect, 1.0, self.far)
     }
 
     /// Направить камеру из её позиции в точку.
