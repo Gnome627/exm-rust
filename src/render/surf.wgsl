@@ -8,7 +8,7 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>
 @vertex fn vs(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) along: f32) -> VsOut {
     var o: VsOut;
     o.world = pos + vec3<f32>(0.0, 0.025, 0.0);
-    o.clip = g.view_proj * vec4<f32>(o.world, 1.0);
+    o.clip = project_position(o.world);
     // Поперёк полосы — как у оригинала и в улучшенном режиме: сужение полосы вдвое (29.10.2026) сжимало рисунок
     // в её половину и обрезало край жгутом (решение пользователя 02.11.2026 — вернуть ширину).
     let edge = uv.y;

@@ -23,7 +23,8 @@ struct VsIn {
 
 @vertex
 fn vs_mask(in: VsIn) -> @builtin(position) vec4<f32> {
-    return g.view_proj * mat4x4<f32>(in.m0, in.m1, in.m2, in.m3) * vec4<f32>(in.pos, 1.0);
+    let world = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3) * vec4<f32>(in.pos, 1.0);
+    return project_position(world.xyz);
 }
 
 @fragment
@@ -35,7 +36,7 @@ fn fs_mask() -> @location(0) vec4<f32> {
 // направление этого выноса на экране, умноженное на глубину и ширину, и есть сдвиг.
 @vertex
 fn vs(in: VsIn) -> @builtin(position) vec4<f32> {
-    let mvp = g.view_proj * mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    let model = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var n = in.normal;
     if (length(in.pos) > 1e-6) {
         let dir_out = normalize(in.pos);
@@ -43,8 +44,8 @@ fn vs(in: VsIn) -> @builtin(position) vec4<f32> {
             n = normalize(dir_out * 4.0 + in.normal);
         }
     }
-    let shifted = mvp * vec4<f32>(in.pos + n, 1.0);
-    let pos = mvp * vec4<f32>(in.pos, 1.0);
+    let shifted = project_position((model * vec4<f32>(in.pos + n, 1.0)).xyz);
+    let pos = project_position((model * vec4<f32>(in.pos, 1.0)).xyz);
     let d = shifted - pos;
     var dir = vec2<f32>(0.0);
     if (length(d) > 0.0) {
