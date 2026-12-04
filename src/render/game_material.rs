@@ -111,7 +111,12 @@ impl Program {
             vertex: VertexState { module: &self.vertex, entry_point: None, buffers: &buffers, compilation_options: Default::default() },
             fragment: Some(FragmentState { module: &self.pixel, entry_point: None, compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })] }),
-            primitive: PrimitiveState { cull_mode: Some(Face::Back), ..Default::default() },
+            primitive: PrimitiveState {
+                // Тот же обход граней GAM, что и в основном проходе моделей.
+                front_face: FrontFace::Cw,
+                cull_mode: Some(Face::Back),
+                ..Default::default()
+            },
             depth_stencil: Some(DepthStencilState { format: super::DEPTH_FORMAT, depth_write_enabled: true,
                 depth_compare: CompareFunction::LessEqual, stencil: Default::default(), bias: Default::default() }),
             multisample: MultisampleState { count: samples, ..Default::default() }, multiview: None, cache: None,
