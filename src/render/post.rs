@@ -37,7 +37,7 @@ struct Ghost {
 };
 
 struct Params {
-    // x — альфа размытия движения, y — блум (0/1), z — лист (0/1), w — сепия (0/1).
+    // x — альфа размытия движения, y — доля встроенного блума, z — лист (0/1), w — сепия (0/1).
     on: vec4<f32>,
     // Блум: Orig, Blur, Intensity, порог.
     bloom: vec4<f32>,
@@ -48,7 +48,7 @@ struct Params {
     step: vec4<f32>,
     // UV солнца, сила гало, соотношение сторон.
     sun_flare: vec4<f32>,
-    // Масштаб проекции из угловых координат в кадр (x).
+    // x — масштаб проекции солнца, y — доля исходного кадра поверх игрового блума.
     sun_optics: vec4<f32>,
     ghosts: array<Ghost, 3>,
 };
@@ -194,7 +194,10 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         var r = r11(b.rgb * params.bloom.y);
         r = r11(c * params.bloom.x + r);
         let glow = r11(vec3<f32>(2.0 * params.bloom.z * b.a));
-        c = sat(r + glow);
+        c = mix(c, sat(r + glow), params.on.y);
+    }
+    if (params.sun_optics.y > 0.0) {
+        c = mix(c, textureSample(history, lin, in.uv).rgb, params.sun_optics.y);
     }
     if (params.sun_flare.z > 0.0) {
         let flux = lens_flare(in.uv);
@@ -355,7 +358,9 @@ impl PostPass {
             for history in &s.history {
                 binds.push(self.bind(device, &self.halo, history, &s.bloom[0], 8));
             }
-            binds.push(self.bind_scene(device, &game_bloom.output, &self.halo, &s.history[0], &s.bloom[0], 0));
+            for original in [&self.scene, &game_bloom.input] {
+                binds.push(self.bind_scene(device, &game_bloom.output, &self.halo, original, &s.bloom[0], 0));
+            }
         }
         if let Some(game_bloom) = &mut self.game_bloom {
             game_bloom.rebind(device, &self.scene, &s.bloom[0], &self.sampler, &self.params);
@@ -417,7 +422,7 @@ impl PostPass {
         }
         let blur_alpha = if self.fresh { frame.blur_alpha } else { 0.0 };
         let (bloom_on, b) = match frame.bloom {
-            Some(b) => (1.0, [b.orig, b.blur, b.intensity, b.threshold]),
+            Some(b) => (b.weight, [b.orig, b.blur, b.intensity, b.threshold]),
             None => (0.0, [0.0; 4]),
         };
         let mask = frame.mask.unwrap_or_default();
@@ -445,6 +450,7 @@ impl PostPass {
             slots[0][0][0] = 0.0;
             slots[0][0][1] = 0.0;
             slots[0][4][3] = 0.0;
+            slots[0][6][1] = 1.0 - bloom_on;
             shader.constants([b[0], b[1], b[2], 0.0], &mut slots[9]);
         }
         if sun_flare[2] > 0.0 {
@@ -468,7 +474,7 @@ impl PostPass {
                 Self::quad(encoder, "post precompose", &game_bloom.input, &self.compose, &self.binds[10 + prev]);
             }
             game_bloom.draw(encoder, precompose);
-            &self.binds[12]
+            &self.binds[12 + precompose as usize]
         } else {
             &self.binds[5 + prev]
         };
