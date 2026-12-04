@@ -3281,7 +3281,7 @@ impl Drive {
             u.car.set_top_speed(max);
             u.car.set_max_torque(torque);
             u.car.forced_torque = sp.forced_torque;
-            u.cruising = sp.cruising.unwrap_or(if team { max.min(13.888_889) } else { max });
+            u.cruising = sp.cruising.map_or_else(|| if team { max.min(13.888_889) } else { max }, |speed| speed.clamp(0.0, max));
             // Машина игрока без топлива ползёт (`m_maxSpeedWithNoFuel`) — если предел не снят ограничением.
             let shown = if n == 0 && sp.limit.is_none() && u.car.fuel <= 0.0 && u.car.max_fuel() > 0.0 { max.min(physics::NO_FUEL_SPEED) } else { max };
             now.insert(id, (shown, u.cruising, sp.forced_torque.unwrap_or(torque)));
@@ -4135,16 +4135,17 @@ impl Drive {
         let id = self.entity_of(who)?;
         let unit = self.unit(who)?;
         let place = self.physics.car_transform(&unit.car);
-        let (pos, size) = (place.w_axis.truncate(), unit.size);
-        let speed_sq = self.physics.car_velocity(&unit.car).with_y(0.0).length_squared();
+        let (pos, size, cruise) = (place.w_axis.truncate(), unit.size, unit.cruising);
+        let speed = self.physics.car_velocity(&unit.car).with_y(0.0).length();
         let path = self.ext_paths.get_mut(&id)?;
         while path.next < path.points.len() {
             let point = path.points[path.next];
+            let previous = path.next.checked_sub(1).map(|i| path.points[i]);
             let reached = if let Some(after) = path.points.get(path.next + 1) {
-                pilot::passed_point(pos, size, point, *after, false)
+                pilot::passed_path_point(pos, size, previous, point, *after)
             } else {
                 let tolerance = pilot::stop_radius(size);
-                (point - pos).with_y(0.0).length_squared() <= tolerance * tolerance && speed_sq <= 1.2 * 1.2
+                (point - pos).with_y(0.0).length_squared() <= tolerance * tolerance && speed <= 1.2
             };
             if !reached {
                 break;
@@ -4157,7 +4158,8 @@ impl Drive {
         }
         let point = path.points[path.next];
         let next = path.points.get(path.next + 1).copied();
-        let target = pilot::Target { point, next, bias: Vec3::ZERO, stop: next.is_none() };
+        let path_aim = next.map(|_| pilot::path_aim(pos, speed, size, &path.points, path.next));
+        let target = pilot::Target { point, path_aim, bias: Vec3::ZERO, stop: next.is_none(), cruise };
         let (unit, key) = match who {
             Who::Player => (&mut self.player, 0),
             Who::Other(i) => (self.others.get_mut(i)?, i + 1),
@@ -6817,7 +6819,11 @@ impl Drive {
                 } else {
                     Vec3::ZERO
                 };
-                let target = pilot::Target { point, next: None, bias, stop: !formation_moving };
+                // Явная скорость скрипта действует и в бою. Без неё бой позволяет
+                // догнать цель на пределе шасси, а движущийся строй держит свою скорость.
+                let assigned = sh.world.speeds.get(&id).is_some_and(|s| s.cruising.is_some());
+                let cruise = if attacking && !assigned { unit.max_speed } else { unit.cruising };
+                let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n);
                 unit.car.pilot = Some(input);
                 if debug_ai() && tick % 30 == 0 {
@@ -6828,8 +6834,7 @@ impl Drive {
                         pos.x, pos.z, point.x, point.z, input.throttle, input.steer, velocity.length() * 3.6,
                     );
                 }
-                // В бою машина ИИ гонит до своего предела, иначе — не быстрее команды (`_KeepGearBox`).
-                unit.car.cruise = if attacking { unit.max_speed } else { unit.cruising };
+                unit.car.cruise = cruise;
             }
         }
         // Машины на внешних путях (`MOVE_MOVING_ALONG_PATH`) и на своём управлении с газом скрипта.

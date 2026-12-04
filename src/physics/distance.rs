@@ -101,12 +101,38 @@ mod tests {
         let mut pilot = crate::pilot::Pilot::default();
         let target = Vec3::new(300.0,0.0,300.0);
         for tick in 0..600 {
-            let goal = crate::pilot::Target { point: target, next: None, bias: Vec3::ZERO, stop: true };
+            let goal = crate::pilot::Target { point: target, path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise };
             car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
             p.step(&mut [],&mut [&mut car]);
         }
         let at = p.car_transform(&car).w_axis.truncate();
         assert!(at.x > 210.0 && at.distance(target)<130.0,"машина не поворачивает к цели: {at}; оси {} / {}",car.wheels.first().unwrap().0.w_axis.z,car.wheels.last().unwrap().0.w_axis.z);
+    }
+
+    #[test]
+    fn point_vehicle_holds_requested_cruise_on_a_clear_straight() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 256, heights: vec![0.0; 256 * 256] };
+        level.water.levels.fill(0);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        for cruise in [8.5, 22.0] {
+            let mut p = Physics::new(&level.terrain);
+            let mut car = p.add_car(&spec, Vec3::new(256.0, 2.0, 256.0), Quat::IDENTITY);
+            p.refresh_queries(true);
+            p.set_body_updating(car.body, false);
+            car.cruise = cruise;
+            let mut pilot = crate::pilot::Pilot::default();
+            for tick in 0..900 {
+                let goal = crate::pilot::Target {
+                    point: Vec3::new(256.0, 0.0, 1600.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise,
+                };
+                car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
+                p.step(&mut [], &mut [&mut car]);
+            }
+            let speed = p.car_velocity(&car).length();
+            assert!((cruise - 0.8..=cruise + 0.8).contains(&speed), "{speed:.2} м/с при цели {cruise:.2}");
+        }
     }
 
     #[test]
