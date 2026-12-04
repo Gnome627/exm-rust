@@ -101,7 +101,7 @@ mod tests {
         let mut pilot = crate::pilot::Pilot::default();
         let target = Vec3::new(300.0,0.0,300.0);
         for tick in 0..600 {
-            let goal = crate::pilot::Target { point: target, next: None, bias: Vec3::ZERO, stop: true };
+            let goal = crate::pilot::Target { point: target, path_aim: None, bias: Vec3::ZERO, stop: true };
             car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
             p.step(&mut [],&mut [&mut car]);
         }

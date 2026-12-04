@@ -12,6 +12,7 @@ use crate::vehicle::{Engine, VehicleSpec};
 #[path = "physics/distance.rs"]
 mod distance;
 mod pilot;
+pub(crate) use pilot::PilotVehicle;
 #[path = "physics/unstuck.rs"]
 mod unstuck;
 
