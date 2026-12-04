@@ -1,6 +1,6 @@
 //! Запросы водителя к тем же коллайдерам, по которым катятся колёса и с которыми сталкивается корпус.
 use super::*;
-use rapier3d::parry::{query::ShapeCastOptions, shape::Cuboid};
+use rapier3d::parry::{bounding_volume::BoundingVolume, query::ShapeCastOptions, shape::Cuboid};
 
 pub(crate) struct PilotGround {
     pub height: f32,
@@ -17,7 +17,56 @@ pub(crate) struct PilotVehicle {
     pub forward: Vec3,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PilotHull {
+    pub center: Vec3,
+    pub half: Vec3,
+}
+
 impl Physics {
+    /// Габариты коллайдеров в осях тягача. У сцепки учитываем и хвост прицепа.
+    pub(crate) fn pilot_hull(&self, car: &Car, size: Vec3) -> PilotHull {
+        let mut bounds = self.pilot_body_bounds(car.body, Isometry3::identity());
+        if let Some(&trailer) = self.tows.get(&car.body) {
+            let local = self.bodies[car.body].position().inverse() * self.bodies[trailer].position();
+            if let Some(tow_bounds) = self.pilot_body_bounds(trailer, local) {
+                bounds = Some(bounds.map_or(tow_bounds, |b| b.merged(&tow_bounds)));
+            }
+        }
+        bounds.map_or(PilotHull { center: Vec3::ZERO, half: size * 0.5 }, |b| {
+            let center = b.center();
+            let half = b.half_extents();
+            PilotHull { center: Vec3::new(center.x, center.y, center.z), half: Vec3::new(half.x, half.y, half.z) }
+        })
+    }
+
+    fn pilot_body_bounds(&self, body: RigidBodyHandle, relative: Isometry3<f32>) -> Option<Aabb> {
+        let hull = self.bodies[body].colliders().iter().filter_map(|&h| {
+            let c = self.colliders.get(h)?;
+            if !c.is_enabled() || !self.pilot_solid(h, c) {
+                return None;
+            }
+            let local = relative * c.position_wrt_parent()?;
+            Some(c.shape().compute_aabb(&local))
+        }).reduce(|a, b| a.merged(&b))?;
+        // Колёса БелАЗа и некоторых грузовиков выступают за кузов. Берём
+        // их габарит по земле, сохраняя высоту кузова для проверки сводов.
+        let inverse = self.bodies[body].position().inverse();
+        let mut bounds = hull;
+        if let Some(wheels) = self.car_wheels.get(&body) {
+            for wheel in wheels.iter().flatten() {
+                let Some(c) = self.colliders.get(wheel.collider).filter(|c| c.is_enabled()) else { continue };
+                let at = relative * inverse * c.position();
+                let footprint = c.shape().compute_aabb(&at);
+                bounds.mins.x = bounds.mins.x.min(footprint.mins.x);
+                bounds.mins.z = bounds.mins.z.min(footprint.mins.z);
+                bounds.maxs.x = bounds.maxs.x.max(footprint.maxs.x);
+                bounds.maxs.z = bounds.maxs.z.max(footprint.maxs.z);
+            }
+        }
+        Some(bounds)
+    }
+
     /// Кузова машин в пределах обзора, включая дальние кинематические машины и прицепы.
     pub(crate) fn pilot_vehicles(&self, car: &Car, pos: Vec3, reach: f32, vehicles: &mut Vec<PilotVehicle>) {
         vehicles.clear();
@@ -34,28 +83,14 @@ impl Physics {
             }
             let body_ref = &self.bodies[body];
             // Собираем габариты кузова по всем его формам в локальных осях.
-            let mut low = Vec3::splat(f32::INFINITY);
-            let mut high = Vec3::splat(f32::NEG_INFINITY);
-            for &h in body_ref.colliders() {
-                let c = &self.colliders[h];
-                if !c.is_enabled() || !self.pilot_solid(h, c) {
-                    continue;
-                }
-                let Some(local) = c.position_wrt_parent() else { continue };
-                let aabb = c.shape().compute_aabb(local);
-                low = low.min(Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z));
-                high = high.max(Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z));
-            }
-            if !low.is_finite() || !high.is_finite() {
-                return true;
-            }
-            let local = (low + high) * 0.5;
-            let center = body_ref.position().transform_point(&Point3::new(local.x, local.y, local.z));
+            let Some(bounds) = self.pilot_body_bounds(body, Isometry3::identity()) else { return true };
+            let center = body_ref.position().transform_point(&bounds.center());
+            let half = bounds.half_extents();
             let f = body_ref.rotation() * Vector3::z();
             vehicles.push(PilotVehicle {
                 body,
                 center: Vec3::new(center.x, center.y, center.z),
-                half: (high - low) * 0.5,
+                half: Vec3::new(half.x, half.y, half.z),
                 velocity: self.body_velocity(body),
                 forward: Vec3::new(f.x, 0.0, f.z).normalize_or_zero(),
             });
@@ -103,16 +138,18 @@ impl Physics {
     }
 
     /// Коридор корпуса над найденной опорой. Рельеф проверяется по опоре и её уклону.
-    pub(crate) fn pilot_clearance(&self, car: &Car, from: Vec3, to: Vec3, size: Vec3) -> f32 {
+    pub(crate) fn pilot_clearance(&self, car: &Car, from: Vec3, to: Vec3, hull: PilotHull, reverse: bool) -> f32 {
         let travel = to - from;
         let direction = travel.normalize_or_zero();
         let side = Vec3::Y.cross(direction).normalize_or_zero();
         let up = direction.cross(side);
         let rot = Quat::from_mat3(&glam::Mat3::from_cols(side, up, direction));
         let bottom = 0.38;
-        let half_height = ((size.y - bottom) * 0.5).max(0.25);
-        let pose = iso(from + up * (bottom + half_height), rot);
-        let shape = Cuboid::new(Vector3::new(size.x * 0.5 + 0.12, half_height, size.z * 0.42));
+        let half_height = (hull.half.y - bottom * 0.5).max(0.25);
+        let sign = if reverse { -1.0 } else { 1.0 };
+        let center = side * (hull.center.x * sign) + direction * (hull.center.z * sign);
+        let pose = iso(from + center + up * (bottom + half_height), rot);
+        let shape = Cuboid::new(Vector3::new(hull.half.x + 0.25, half_height, hull.half.z + 0.20));
         let velocity = Vector3::new(travel.x, travel.y, travel.z);
         let my_passable = self.passable.contains(&car.body);
         let solid = |h: ColliderHandle, c: &Collider| {
@@ -168,7 +205,7 @@ mod tests {
         let mut world = Physics::new(&terrain);
         let spec = VehicleSpec { mass_size: Vec3::ONE, ..Default::default() };
         let car = world.add_car(&spec, Vec3::new(64.0, 1.0, 64.0), Quat::IDENTITY);
-        let size = Vec3::new(2.0, 2.0, 4.0);
+        let hull = PilotHull { center: Vec3::ZERO, half: Vec3::new(1.0, 1.0, 2.0) };
         let from = Vec3::new(64.0, 0.0, 64.0);
         let to = from + Vec3::Z * 10.0;
         let wall = world.colliders.insert_with_parent(
@@ -176,16 +213,16 @@ mod tests {
             world.world_body, &mut world.bodies,
         );
         world.refresh_queries(true);
-        assert!(world.pilot_clearance(&car, from, to, size) < 0.5);
-        assert_eq!(world.pilot_clearance(&car, from - Vec3::X * 3.0, to - Vec3::X * 3.0, size), 1.0);
+        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.5);
+        assert_eq!(world.pilot_clearance(&car, from - Vec3::X * 3.0, to - Vec3::X * 3.0, hull, false), 1.0);
         world.colliders.remove(wall, &mut world.islands, &mut world.bodies, true);
         let other = world.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(64.0, 1.0, 69.0)));
         world.colliders.insert_with_parent(ColliderBuilder::cuboid(0.8, 0.8, 0.8), other, &mut world.bodies);
         world.refresh_queries(true);
-        assert!(world.pilot_clearance(&car, from, to, size) < 0.5);
+        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.5);
         world.set_passable(other);
         world.refresh_queries(false);
-        assert_eq!(world.pilot_clearance(&car, from, to, size), 1.0);
+        assert_eq!(world.pilot_clearance(&car, from, to, hull, false), 1.0);
     }
 
     #[test]
@@ -210,5 +247,32 @@ mod tests {
         world.refresh_queries(true);
         world.pilot_vehicles(&car, origin, 20.0, &mut traffic);
         assert!(traffic.is_empty(), "проходимый сетевой остов не должен задерживать движение");
+    }
+
+    #[test]
+    fn pilot_passes_crosswise_truck_without_hull_contact() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        level.water.levels.fill(0);
+        let mut world = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let block_spec = crate::vehicle::build(&game, "Molokovoz01").unwrap();
+        let mut car = world.add_car(&spec, Vec3::new(200.0, 1.2, 180.0), Quat::IDENTITY);
+        let mut blocker = world.add_car(&block_spec, Vec3::new(200.0, 1.8, 222.0), Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        world.refresh_queries(true);
+        world.set_car_velocity(car.body, 13.0);
+        let mut pilot = crate::pilot::Pilot::default();
+        car.cruise = 16.0;
+        for tick in 0..600 {
+            let goal = crate::pilot::Target {
+                point: Vec3::new(200.0, 0.0, 380.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise,
+            };
+            car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), goal, tick, 1));
+            world.step(&mut [], &mut [&mut car, &mut blocker]);
+            assert!(world.impacts.iter().all(|hit| !matches!(hit.obstacle, Obstacle::Car(_))), "удар на шаге {tick}");
+        }
+        let at = world.car_transform(&car).w_axis.truncate();
+        assert!(at.z > 240.0, "машина не прошла препятствие: {at}");
     }
 }

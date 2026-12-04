@@ -7,6 +7,9 @@ use crate::level::Level;
 use glam::{Quat, Vec3};
 use std::path::Path;
 
+mod bypass;
+use bypass::Bypass;
+
 const PLAN_STEPS: u64 = 8;
 const BRAKE_DECEL: f32 = 3.0;
 const LATERAL_ACCEL: f32 = 2.6;
@@ -19,6 +22,8 @@ pub struct Pilot {
     reverse_until: u64,
     vehicles: Vec<physics::PilotVehicle>,
     imminent: Option<Traffic>,
+    bypass_stop: Option<f32>,
+    bypass: Option<Bypass>,
 }
 
 pub struct Target {
@@ -123,33 +128,42 @@ struct Route {
 struct Traffic {
     gap: f32,
     speed: f32,
+    index: usize,
+    parked: bool,
 }
 
-fn traffic_ahead(vehicles: &[physics::PilotVehicle], pos: Vec3, direction: Vec3, size: Vec3, speed: f32, horizon: f32) -> Option<Traffic> {
+fn projected_half(half: Vec3, forward: Vec3, axis: Vec3) -> f32 {
+    half.z * forward.dot(axis).abs() + half.x * forward.cross(axis).y.abs()
+}
+
+fn traffic_ahead(vehicles: &[physics::PilotVehicle], pos: Vec3, direction: Vec3, hull: physics::PilotHull, reverse: bool, speed: f32, horizon: f32) -> Option<Traffic> {
     let side = Vec3::Y.cross(direction);
-    vehicles.iter().filter_map(|car| {
-        let offset = car.center - pos;
-        if offset.y.abs() > car.half.y + size.y * 0.75 + 0.5 {
+    let sign = if reverse { -1.0 } else { 1.0 };
+    let center = pos + side * (hull.center.x * sign) + direction * (hull.center.z * sign) + Vec3::Y * hull.center.y;
+    vehicles.iter().enumerate().filter_map(|(index, car)| {
+        let offset = car.center - center;
+        if offset.y.abs() > car.half.y + hull.half.y + 1.0 {
             return None;
         }
-        let longitudinal = car.forward.dot(direction).abs();
-        let lateral = car.forward.dot(side).abs();
-        let length = car.half.z * longitudinal + car.half.x * lateral;
-        let width = car.half.x * longitudinal + car.half.z * lateral;
+        let length = projected_half(car.half, car.forward, direction);
+        let width = projected_half(car.half, car.forward, side);
         let ahead = offset.dot(direction);
-        if ahead < 0.05 || ahead > horizon + length + size.z {
+        if ahead < 0.05 || ahead > horizon + length + hull.half.z {
             return None;
         }
         let other_speed = car.velocity.dot(direction);
-        let gap = ahead - length - size.z * 0.52;
+        let gap = ahead - length - hull.half.z;
         let t = (gap / (speed - other_speed).max(4.0)).clamp(0.0, 1.6);
         let across = offset.dot(side);
         let future_across = across + car.velocity.dot(side) * t;
-        let lane = width + size.x * 0.5 + 0.27;
+        let lane = width + hull.half.x + 0.55;
         if across.abs().min(future_across.abs()) >= lane && across * future_across > 0.0 {
             return None;
         }
-        Some(Traffic { gap: gap + other_speed.min(0.0) * t.min(0.8), speed: other_speed.max(0.0) })
+        Some(Traffic {
+            gap: gap + other_speed.min(0.0) * t.min(0.8), speed: other_speed.max(0.0), index,
+            parked: flat(car.velocity).length_squared() < 2.25,
+        })
     }).min_by(|a, b| (a.gap + a.speed * 1.3).total_cmp(&(b.gap + b.speed * 1.3)))
 }
 
@@ -174,17 +188,22 @@ struct Probe<'a> {
     level: &'a Level,
     car: &'a physics::Car,
     size: Vec3,
+    hull: physics::PilotHull,
     origin: Vec3,
     ground: f32,
     player: bool,
 }
 
 impl Probe<'_> {
-    fn trace(&self, direction: Vec3, horizon: f32, reverse: bool) -> Route {
-        let mut route = Route {
+    fn start(&self, direction: Vec3, reverse: bool) -> Route {
+        Route {
             origin: self.origin, direction, distance: 0.0, clear: false, reverse, road: 0.0, grade: 0.0, traffic: None, tick: 0,
             ground: self.origin.with_y(self.ground),
-        };
+        }
+    }
+
+    fn trace(&self, direction: Vec3, horizon: f32, reverse: bool) -> Route {
+        let mut route = self.start(direction, reverse);
         let n = (horizon / 7.0).ceil().clamp(1.0, 6.0) as u32;
         self.extend(&mut route, horizon / n as f32, n);
         route
@@ -233,7 +252,7 @@ impl Probe<'_> {
             if self.player && crate::drive::Drive::pass_wall_hit(self.level, to, self.size.x * 0.6) {
                 return;
             }
-            let fraction = self.world.pilot_clearance(self.car, from, to, self.size);
+            let fraction = self.world.pilot_clearance(self.car, from, to, self.hull, route.reverse);
             route.distance += step * fraction;
             if fraction < 1.0 {
                 return;
@@ -253,6 +272,8 @@ impl Pilot {
         self.progress = None;
         self.reverse_until = 0;
         self.imminent = None;
+        self.bypass_stop = None;
+        self.bypass = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -271,6 +292,10 @@ impl Pilot {
             return input;
         }
 
+        if self.bypass.is_some_and(|path| path.finished(pos)) {
+            self.bypass = None;
+            self.plan = None;
+        }
         if self.plan.is_none_or(|p| flat(pos - p.origin).length_squared() > 64.0)
             || tick % PLAN_STEPS == key as u64 % PLAN_STEPS
         {
@@ -278,7 +303,7 @@ impl Pilot {
             let recovery = self.reverse_until > tick;
             let close_behind = distance < size.z * 2.2 && forward.dot(aim) < -0.38;
             let reversing = self.plan.is_some_and(|p| p.reverse) && velocity.dot(forward) < -0.8;
-            let reverse = recovery || (close_behind && (speed < 2.0 || reversing));
+            let reverse = self.bypass.is_none() && (recovery || (close_behind && (speed < 2.0 || reversing)));
             let nose = if reverse { -forward } else { forward };
             let sector = if speed > 7.0 { 0.58 } else { 1.15 };
             let yaw_error = angle(nose, aim);
@@ -296,22 +321,38 @@ impl Pilot {
                 self.plan = None;
                 return input;
             };
-            world.pilot_vehicles(car, pos, horizon + size.z + 10.0, &mut self.vehicles);
-            let probe = Probe { world, level, car, size, origin: pos, ground: ground.height, player: key == 0 };
+            let hull = world.pilot_hull(car, size);
+            let traffic_range = if reverse { horizon } else { horizon.max(34.0) };
+            world.pilot_vehicles(car, pos, traffic_range + hull.half.z * 2.0 + 14.0, &mut self.vehicles);
+            let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: key == 0 };
             let trace = |yaw| {
                 let direction = Quat::from_rotation_y(yaw) * nose;
                 let mut route = probe.trace(direction, local, reverse);
-                route.traffic = traffic_ahead(&self.vehicles, pos, direction, size, speed, local);
+                route.traffic = traffic_ahead(&self.vehicles, pos, direction, hull, reverse, speed, traffic_range);
                 route.tick = tick;
                 route
             };
-            let direct = trace(direct_angle);
+            let trace_bypass = |path: Bypass| {
+                let mut route = path.trace(&probe, &self.vehicles, speed, horizon.clamp(18.0, LOCAL_LOOK));
+                route.tick = tick;
+                route
+            };
+            let direct = self.bypass.map_or_else(|| trace(direct_angle), trace_bypass);
             let mut best = direct;
+            let parked = direct.traffic.filter(|t| t.parked && t.gap < 64.0).map(|t| t.index);
+            if self.bypass.is_none() && !reverse && yaw_error.abs() < 0.35 {
+                if let Some(index) = parked {
+                    self.bypass = Bypass::choose(&probe, direct.direction, &self.vehicles[index], &self.vehicles, speed);
+                    if let Some(path) = self.bypass {
+                        best = trace_bypass(path);
+                    }
+                }
+            }
             // На свободной дороге оставляем прямое направление. В поле проверяем ближайшие
             // альтернативы, при препятствии добавляем более широкие углы объезда.
-            let detour = !direct.clear || direct.traffic.is_some_and(|t| t.speed < 2.0 && t.gap < local - 1.0);
+            let detour = !direct.clear && parked.is_none();
             let try_road = target.path_aim.is_none() && direct.road < local * 0.60 && direct.traffic.is_none();
-            if (detour || try_road) && local >= 5.0 {
+            if self.bypass.is_none() && (detour || try_road) && local >= 5.0 {
                 let score = |r: Route| {
                     let course = if recovery { nose } else { aim };
                     let continuity = self.plan.filter(|p| p.reverse == reverse).map_or(0.0, |p| p.direction.dot(r.direction));
@@ -334,19 +375,24 @@ impl Pilot {
                     }
                 }
             }
-            if best.clear && horizon > local + 0.1 {
+            if self.bypass.is_none() && best.clear && horizon > local + 0.1 {
                 // За пределами ближнего обзора проверяем только выбранный курс, а не весь веер.
                 // Дороги, опоры и коллизии впереди дают дистанцию начала торможения.
                 let far = horizon - local;
                 let sections = (far / 22.0).ceil().clamp(1.0, 9.0) as u32;
                 probe.extend(&mut best, far / sections as f32, sections);
-                best.traffic = traffic_ahead(&self.vehicles, pos, best.direction, size, speed, horizon);
+                best.traffic = traffic_ahead(&self.vehicles, pos, best.direction, hull, reverse, speed, traffic_range);
             }
             // Пока корпус доворачивает на объезд, машина ещё движется по старому
             // курсу. Срочное торможение проверяем и по этому направлению.
-            self.imminent = if speed > 2.0 && best.direction.dot(velocity) < speed * 0.98 {
-                traffic_ahead(&self.vehicles, pos, velocity / speed, size, speed, horizon)
-                    .filter(|t| t.gap < (speed - t.speed).max(0.0) * 0.75 + 1.0)
+            self.bypass_stop = if self.bypass.is_some() && speed > 0.8 {
+                bypass::collision_distance(&probe, &self.vehicles, forward, velocity)
+            } else {
+                None
+            };
+            self.imminent = if self.bypass.is_none() && speed > 2.0 && best.direction.dot(velocity) < speed * 0.98 {
+                traffic_ahead(&self.vehicles, pos, velocity / speed, hull, reverse, speed, traffic_range)
+                    .filter(|t| t.gap < (speed - t.speed).max(0.0) * 0.75 + 0.65)
             } else {
                 None
             };
@@ -357,7 +403,9 @@ impl Pilot {
         let nose = if plan.reverse { -forward } else { forward };
         let wheelbase = (size.z * 0.65).max(1.0);
         let slip = if speed > 2.0 && nose.dot(velocity) > 0.0 { angle(nose, velocity).clamp(-0.65, 0.65) } else { 0.0 };
-        let error = angle(nose, plan.direction);
+        let look = (wheelbase + speed * 0.40).clamp(4.0, 16.0);
+        let direction = self.bypass.map_or(plan.direction, |path| path.aim(pos, look));
+        let error = angle(nose, direction);
         let curvature = 2.0 * (error - 0.70 * slip).sin() / (wheelbase + speed * 0.45);
         let limited = LATERAL_ACCEL / speed.max(1.0).powi(2);
         let steer = (wheelbase * curvature.clamp(-limited, limited)).atan() / physics::FULL_STEER;
@@ -365,9 +413,13 @@ impl Pilot {
 
         let turn_speed = (LATERAL_ACCEL / curvature.abs()).sqrt();
         let mut cap = turn_speed.min(target.cruise / (1.0 + 1.1 * slip.abs()));
-        let heading_error = angle(nose, heading).abs();
-        if heading_error > 0.85 {
-            cap = cap.min((LATERAL_ACCEL * wheelbase / heading_error).sqrt().max(2.8));
+        if let Some(path) = self.bypass {
+            cap = cap.min(path.speed_limit(pos, look));
+        } else {
+            let heading_error = angle(nose, heading).abs();
+            if heading_error > 0.85 {
+                cap = cap.min((LATERAL_ACCEL * wheelbase / heading_error).sqrt().max(2.8));
+            }
         }
         if let Some(aim) = target.path_aim {
             cap = cap.min(aim.future_cap);
@@ -391,6 +443,10 @@ impl Pilot {
         if let Some(traffic) = self.imminent {
             cap = cap.min(brake_speed(traffic.gap - 1.1 - speed * 0.40, traffic.speed));
         }
+        if let Some(gap) = self.bypass_stop {
+            let traveled = flat(pos - plan.origin).length();
+            cap = cap.min(brake_speed(gap - traveled - 0.70, 0.0));
+        }
         if plan.reverse {
             cap = cap.min(3.2);
         }
@@ -404,13 +460,15 @@ impl Pilot {
             ((cap - speed) * 0.5).clamp(0.06, 1.0)
         };
         input.throttle = if plan.reverse { -pedal } else { pedal };
-        if !plan.reverse && plan.traffic.is_none() {
+        let room_to_recover = plan.traffic.is_none_or(|t| t.parked && t.gap < wheelbase);
+        if !plan.reverse && room_to_recover {
             let (start, since) = *self.progress.get_or_insert((pos, tick));
             if flat(pos - start).length_squared() > 1.2 {
                 self.progress = Some((pos, tick));
             } else if tick.saturating_sub(since) >= if pedal > 0.18 { 84 } else { 144 } {
-                self.reverse_until = tick + 72;
+                self.reverse_until = tick + if plan.traffic.is_some() { 96 } else { 72 };
                 self.plan = None;
+                self.bypass = None;
                 self.progress = None;
             }
         } else {
