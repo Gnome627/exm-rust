@@ -221,7 +221,14 @@ impl Probe<'_> {
             let to = probe.with_y(support.height);
             let grade = (to.y - from.y).abs() / step;
             route.grade = route.grade.max(grade);
-            if support.normal.y < 0.86 || grade > 0.53
+            // Короткий скос рельса над опорным грунтом не задаёт уклон всего проезда.
+            let low_road = support.road && to.y - self.level.terrain.surface(to.x, to.z) <= self.hull.road_step;
+            let normal = if low_road && support.normal.y < 0.86 {
+                self.world.pilot_terrain_normal(to)
+            } else {
+                support.normal
+            };
+            if normal.y < 0.86 || grade > 0.53
                 || self.level.water.level_at(to.x, to.z) > to.y + self.size.y * 0.65
             {
                 return;
@@ -240,8 +247,7 @@ impl Probe<'_> {
                 }
             }
             // У настила или скалы проверяем опору под обеими колеями, включая ничем не ограждённый край.
-            let raised = !support.landscape
-                && (!support.road || to.y > self.level.terrain.surface(to.x, to.z) + 0.65);
+            let raised = !support.landscape && !low_road;
             if raised && [-side, side].into_iter().any(|offset| {
                 let reach = 0.35 + self.size.x * 0.28;
                 self.world.pilot_ground(to + offset + Vec3::Y * reach, 2.0 * reach)

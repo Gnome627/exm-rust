@@ -21,6 +21,7 @@ pub(crate) struct PilotVehicle {
 pub(crate) struct PilotHull {
     pub center: Vec3,
     pub half: Vec3,
+    pub road_step: f32,
 }
 
 impl Physics {
@@ -33,10 +34,12 @@ impl Physics {
                 bounds = Some(bounds.map_or(tow_bounds, |b| b.merged(&tow_bounds)));
             }
         }
-        bounds.map_or(PilotHull { center: Vec3::ZERO, half: size * 0.5 }, |b| {
+        // Подрезка корпуса над осью колеса задаёт допуск для низкой дорожной сетки.
+        let road_step = car.wheel_props.iter().map(|w| w.0).reduce(f32::min).unwrap_or(0.0) * (1.0 + HULL_FLOOR);
+        bounds.map_or(PilotHull { center: Vec3::ZERO, half: size * 0.5, road_step }, |b| {
             let center = b.center();
             let half = b.half_extents();
-            PilotHull { center: Vec3::new(center.x, center.y, center.z), half: Vec3::new(half.x, half.y, half.z) }
+            PilotHull { center: Vec3::new(center.x, center.y, center.z), half: Vec3::new(half.x, half.y, half.z), road_step }
         })
     }
 
@@ -121,14 +124,13 @@ impl Physics {
         if !(0.0..=depth).contains(&(at.y - height)) {
             return None;
         }
+        Some(PilotGround { height, normal: self.pilot_terrain_normal(at), road: false, landscape: true })
+    }
+
+    pub(crate) fn pilot_terrain_normal(&self, at: Vec3) -> Vec3 {
         let h = |x, z| self.ground.surface(x, z);
-        Some(PilotGround {
-            height,
-            normal: Vec3::new(h(at.x - 0.25, at.z) - h(at.x + 0.25, at.z), 0.5,
-                h(at.x, at.z - 0.25) - h(at.x, at.z + 0.25)).normalize(),
-            road: false,
-            landscape: true,
-        })
+        Vec3::new(h(at.x - 0.25, at.z) - h(at.x + 0.25, at.z), 0.5,
+            h(at.x, at.z - 0.25) - h(at.x, at.z + 0.25)).normalize()
     }
 
     fn pilot_solid(&self, h: ColliderHandle, c: &Collider) -> bool {
@@ -161,8 +163,29 @@ impl Physics {
         };
         let filter = QueryFilter::default().predicate(&solid);
         let mut options = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, ..Default::default() };
-        if let Some((_, hit)) = self.query.cast_shape(&self.bodies, &self.colliders, &pose, &velocity, &shape, options, filter) {
-            options.max_time_of_impact = hit.time_of_impact;
+        if let Some((h, hit)) = self.query.cast_shape(&self.bodies, &self.colliders, &pose, &velocity, &shape, options, filter) {
+            if hull.road_step > 0.0 && self.roads.contains(&h) {
+                // Полотно между двумя проверенными опорами может подняться под передние
+                // колёса. Для дорог допускаем этот подъём, сохраняя проверку сводов.
+                let lift = hull.road_step.min(half_height * 1.5);
+                let mut upper_pose = pose;
+                upper_pose.translation.vector += Vector3::new(up.x, up.y, up.z) * (lift * 0.5);
+                let upper_shape = Cuboid::new(shape.half_extents - Vector3::y() * (lift * 0.5));
+                let road = |h, c: &Collider| self.roads.contains(&h) && self.pilot_solid(h, c);
+                let other = |h, c: &Collider| !self.roads.contains(&h) && solid(h, c);
+                if let Some((_, hit)) = self.query.cast_shape(&self.bodies, &self.colliders, &upper_pose, &velocity,
+                    &upper_shape, options, QueryFilter::default().predicate(&road))
+                {
+                    options.max_time_of_impact = hit.time_of_impact;
+                }
+                if let Some((_, hit)) = self.query.cast_shape(&self.bodies, &self.colliders, &pose, &velocity,
+                    &shape, options, QueryFilter::default().predicate(&other))
+                {
+                    options.max_time_of_impact = hit.time_of_impact;
+                }
+            } else {
+                options.max_time_of_impact = hit.time_of_impact;
+            }
         }
         if let Some((_, hit)) = self.query_moving.cast_shape(&self.bodies, &self.colliders, &pose, &velocity, &shape, options, filter) {
             options.max_time_of_impact = hit.time_of_impact;
@@ -205,7 +228,7 @@ mod tests {
         let mut world = Physics::new(&terrain);
         let spec = VehicleSpec { mass_size: Vec3::ONE, ..Default::default() };
         let car = world.add_car(&spec, Vec3::new(64.0, 1.0, 64.0), Quat::IDENTITY);
-        let hull = PilotHull { center: Vec3::ZERO, half: Vec3::new(1.0, 1.0, 2.0) };
+        let hull = PilotHull { center: Vec3::ZERO, half: Vec3::new(1.0, 1.0, 2.0), road_step: 0.0 };
         let from = Vec3::new(64.0, 0.0, 64.0);
         let to = from + Vec3::Z * 10.0;
         let wall = world.colliders.insert_with_parent(
@@ -222,6 +245,35 @@ mod tests {
         assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.5);
         world.set_passable(other);
         world.refresh_queries(false);
+        assert_eq!(world.pilot_clearance(&car, from, to, hull, false), 1.0);
+    }
+
+    #[test]
+    fn pilot_crosses_raised_road_and_still_detects_barriers() {
+        let terrain = Terrain { n: 16, heights: vec![0.0; 256] };
+        let mut world = Physics::new(&terrain);
+        let spec = VehicleSpec { mass_size: Vec3::ONE, ..Default::default() };
+        let car = world.add_car(&spec, Vec3::new(64.0, 1.0, 60.0), Quat::IDENTITY);
+        let hull = PilotHull { center: Vec3::ZERO, half: Vec3::new(1.0, 1.0, 2.0), road_step: 1.0 };
+        let from = Vec3::new(64.0, 0.0, 60.0);
+        let to = from + Vec3::Z * 18.0;
+        let raised = world.colliders.insert_with_parent(
+            ColliderBuilder::cuboid(4.0, 0.3, 1.0).translation(Vector3::new(64.0, 0.3, 66.0)),
+            world.world_body, &mut world.bodies,
+        );
+        let far_wall = world.colliders.insert_with_parent(
+            ColliderBuilder::cuboid(4.0, 1.5, 0.3).translation(Vector3::new(64.0, 1.5, 72.0)),
+            world.world_body, &mut world.bodies,
+        );
+        world.refresh_queries(true);
+        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.25);
+        world.roads.insert(raised);
+        let wall_hit = world.pilot_clearance(&car, from, to, hull, false);
+        assert!((0.45..0.65).contains(&wall_hit));
+        world.roads.insert(far_wall);
+        assert!((world.pilot_clearance(&car, from, to, hull, false) - wall_hit).abs() < 0.001);
+        world.colliders.remove(far_wall, &mut world.islands, &mut world.bodies, true);
+        world.refresh_queries(true);
         assert_eq!(world.pilot_clearance(&car, from, to, hull, false), 1.0);
     }
 
