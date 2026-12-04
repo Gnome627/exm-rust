@@ -160,7 +160,7 @@ impl MotionBlur {
         &mut self, device: &Device, encoder: &mut CommandEncoder, depth: &TextureView,
         globals: &BindGroup, models: &[ModelGpu], visible: &[Vec<Range<u32>>],
     ) {
-        let commands = group_commands(self.mask_pipelines.each_ref(), None, None, None, models, visible);
+        let commands = group_commands(self.mask_pipelines.each_ref(), None, None, None, models, visible, None);
         let bundle = self.mask_bundle.prepare(device, "маска подвижных моделей", (Some(self.mask_format), DEPTH_FORMAT, self.samples), globals, commands);
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("маска подвижных моделей"),

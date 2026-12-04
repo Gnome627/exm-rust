@@ -24,6 +24,8 @@
 //! Между проходами оригинала кадр лежит в 8-битной цели — сведение прижимает цвет к 0…1 после каждого шага.
 
 use crate::posteffects::Frame;
+mod game_bloom;
+use game_bloom::GameBloom;
 
 const SHADER: &str = r#"
 struct Ghost {
@@ -174,7 +176,7 @@ fn r11(c: vec3<f32>) -> vec3<f32> {
 fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
     var c = textureSample(scene, lin, in.uv).rgb;
     // Радиальный сдвиг растёт к углам. Центральная часть кадра остаётся резкой.
-    if (params.step.w > 0.0 && params.step.z == 0.0) {
+    if (params.step.w > 0.0 && params.step.z != 1.0) {
         let radial = in.uv - vec2<f32>(0.5);
         let shift = radial * dot(radial, radial) * 0.015;
         c.r = textureSample(scene, lin, in.uv + shift).r;
@@ -248,6 +250,7 @@ impl Small {
 }
 
 pub struct PostPass {
+    game_bloom: Option<GameBloom>,
     halo_visibility: wgpu::RenderPipeline,
     halo: wgpu::TextureView,
     down: wgpu::RenderPipeline,
@@ -272,7 +275,7 @@ pub struct PostPass {
 }
 
 impl PostPass {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32, game: &crate::game::Game) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let tex = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -306,8 +309,9 @@ impl PostPass {
             })
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 8, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 10, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         PostPass {
+            game_bloom: GameBloom::load(device, game, format, (width, height)),
             halo_visibility: pipeline("fs_halo_visibility"),
             halo: texture(device, "post sun visibility", format, 1, 1),
             down: pipeline("fs_down"),
@@ -347,6 +351,15 @@ impl PostPass {
             binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 6));
         }
         binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[0], 7));
+        if let Some(game_bloom) = &self.game_bloom {
+            for history in &s.history {
+                binds.push(self.bind(device, &self.halo, history, &s.bloom[0], 8));
+            }
+            binds.push(self.bind_scene(device, &game_bloom.output, &self.halo, &s.history[0], &s.bloom[0], 0));
+        }
+        if let Some(game_bloom) = &mut self.game_bloom {
+            game_bloom.rebind(device, &self.scene, &s.bloom[0], &self.sampler, &self.params);
+        }
         self.binds = binds;
     }
 
@@ -354,16 +367,23 @@ impl PostPass {
         self.size = (width, height);
         self.scene = texture(device, "post scene", self.format, width, height);
         self.small = Small::new(device, self.format, self.size, self.small.div);
+        if let Some(game_bloom) = &mut self.game_bloom {
+            game_bloom.resize(device, self.format, self.size);
+        }
         self.fresh = false;
         self.rebind(device);
     }
 
     fn bind(&self, device: &wgpu::Device, halo: &wgpu::TextureView, history: &wgpu::TextureView, bloom: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
+        self.bind_scene(device, &self.scene, halo, history, bloom, slot)
+    }
+
+    fn bind_scene(&self, device: &wgpu::Device, scene: &wgpu::TextureView, halo: &wgpu::TextureView, history: &wgpu::TextureView, bloom: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.scene) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(history) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -408,16 +428,24 @@ impl PostPass {
         let on = [blur_alpha, bloom_on, frame.mask.is_some() as u8 as f32, sepia_on];
         // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`),
         // 6 — история, 7 — оценка видимости солнца.
-        let mut slots = [[[0.0f32; 4]; 16]; 8];
+        let mut slots = [[[0.0f32; 4]; 16]; 10];
         let width = frame.bloom.map_or(0.0, |bl| bl.width);
         for (i, slot) in slots.iter_mut().enumerate() {
             let w = width + 0.25 + i.saturating_sub(2) as f32;
             let step = match i {
                 2..=5 => [w / self.size.0 as f32, w / self.size.1 as f32, 0.0, 0.0],
                 6 => [0.0, 0.0, 1.0, 0.0],
+                8 => [0.0, 0.0, 2.0, graphics.chromatic_aberration as u8 as f32],
                 _ => [0.0, 0.0, 0.0, graphics.chromatic_aberration as u8 as f32],
             };
             slot[..7].copy_from_slice(&[on, b, mask, sepia, step, sun_flare, [sensor_scale, 0.0, 0.0, 0.0]]);
+        }
+        let game_bloom = self.game_bloom.as_ref().filter(|_| frame.bloom.is_some());
+        if let Some(shader) = game_bloom {
+            slots[0][0][0] = 0.0;
+            slots[0][0][1] = 0.0;
+            slots[0][4][3] = 0.0;
+            shader.constants([b[0], b[1], b[2], 0.0], &mut slots[9]);
         }
         if sun_flare[2] > 0.0 {
             slots[0][7..].copy_from_slice(super::lens::ghosts().as_flattened());
@@ -434,7 +462,16 @@ impl PostPass {
         if sun_flare[2] > 0.0 {
             Self::quad(encoder, "post sun visibility", &self.halo, &self.halo_visibility, &self.binds[9]);
         }
-        let bind = &self.binds[5 + prev];
+        let bind = if let Some(game_bloom) = game_bloom {
+            let precompose = blur_alpha > 0.0 || graphics.chromatic_aberration;
+            if precompose {
+                Self::quad(encoder, "post precompose", &game_bloom.input, &self.compose, &self.binds[10 + prev]);
+            }
+            game_bloom.draw(encoder, precompose);
+            &self.binds[12]
+        } else {
+            &self.binds[5 + prev]
+        };
         Self::quad(encoder, "post compose", target, &self.compose, bind);
         // История — 60 раз в секунду (`HISTORY_MS`); первая запись — сразу. Пока альфа 0, история не нужна и не пишется:
         // первый кадр удара её запишет (у оригинала копия каждый кадр — разница в один кадр с альфой у нуля).
