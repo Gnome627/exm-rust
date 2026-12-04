@@ -9,7 +9,60 @@ pub(crate) struct PilotGround {
     pub landscape: bool,
 }
 
+pub(crate) struct PilotVehicle {
+    body: RigidBodyHandle,
+    pub center: Vec3,
+    pub half: Vec3,
+    pub velocity: Vec3,
+    pub forward: Vec3,
+}
+
 impl Physics {
+    /// Кузова машин в пределах обзора, включая дальние кинематические машины и прицепы.
+    pub(crate) fn pilot_vehicles(&self, car: &Car, pos: Vec3, reach: f32, vehicles: &mut Vec<PilotVehicle>) {
+        vehicles.clear();
+        let bounds = Aabb::from_half_extents(Point3::new(pos.x, pos.y, pos.z), Vector3::new(reach, 12.0, reach));
+        self.query_moving.colliders_with_aabb_intersecting_aabb(&bounds, |&handle| {
+            let Some(collider) = self.colliders.get(handle) else { return true };
+            let Some(body) = collider.parent() else { return true };
+            if body == car.body || car.towed_by == Some(body)
+                || self.tows.get(&car.body) == Some(&body) || !self.car_wheels.contains_key(&body)
+                || self.passable.contains(&body)
+                || !self.pilot_solid(handle, collider) || vehicles.iter().any(|v| v.body == body)
+            {
+                return true;
+            }
+            let body_ref = &self.bodies[body];
+            // Собираем габариты кузова по всем его формам в локальных осях.
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            for &h in body_ref.colliders() {
+                let c = &self.colliders[h];
+                if !c.is_enabled() || !self.pilot_solid(h, c) {
+                    continue;
+                }
+                let Some(local) = c.position_wrt_parent() else { continue };
+                let aabb = c.shape().compute_aabb(local);
+                low = low.min(Vec3::new(aabb.mins.x, aabb.mins.y, aabb.mins.z));
+                high = high.max(Vec3::new(aabb.maxs.x, aabb.maxs.y, aabb.maxs.z));
+            }
+            if !low.is_finite() || !high.is_finite() {
+                return true;
+            }
+            let local = (low + high) * 0.5;
+            let center = body_ref.position().transform_point(&Point3::new(local.x, local.y, local.z));
+            let f = body_ref.rotation() * Vector3::z();
+            vehicles.push(PilotVehicle {
+                body,
+                center: Vec3::new(center.x, center.y, center.z),
+                half: (high - low) * 0.5,
+                velocity: self.body_velocity(body),
+                forward: Vec3::new(f.x, 0.0, f.z).normalize_or_zero(),
+            });
+            true
+        });
+    }
+
     /// Ближайшая опора ниже заданной высоты, в том числе внутри тоннеля или на настиле моста.
     pub(crate) fn pilot_ground(&self, at: Vec3, depth: f32) -> Option<PilotGround> {
         let ray = Ray::new(Point3::new(at.x, at.y, at.z), -Vector3::y());
@@ -65,7 +118,7 @@ impl Physics {
         let solid = |h: ColliderHandle, c: &Collider| {
             self.terrain != Some(h) && self.pilot_solid(h, c) && c.parent().is_none_or(|b| {
                 let space = self.spaces.get(&b).copied().unwrap_or(b);
-                space != car.body && b != car.body
+                space != car.body && b != car.body && !self.car_wheels.contains_key(&space)
                     && (self.bodies[b].is_fixed() || !(my_passable || self.passable.contains(&b)))
             })
         };
@@ -133,5 +186,29 @@ mod tests {
         world.set_passable(other);
         world.refresh_queries(false);
         assert_eq!(world.pilot_clearance(&car, from, to, size), 1.0);
+    }
+
+    #[test]
+    fn pilot_sees_other_cars_in_both_physics_modes() {
+        let terrain = Terrain { n: 16, heights: vec![0.0; 256] };
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut world = Physics::new(&terrain);
+        let origin = Vec3::new(64.0, 1.0, 54.0);
+        let car = world.add_car(&spec, origin, Quat::IDENTITY);
+        let other = world.add_car(&spec, origin + Vec3::Z * 10.0, Quat::IDENTITY);
+        let mut traffic = Vec::new();
+        for full in [true, false] {
+            world.set_body_updating(other.body, full);
+            world.refresh_queries(true);
+            world.pilot_vehicles(&car, origin, 20.0, &mut traffic);
+            assert_eq!(traffic.len(), 1);
+            assert_eq!(traffic[0].body, other.body);
+            assert!(traffic[0].center.z > origin.z + 8.0);
+        }
+        world.set_passable(other.body);
+        world.refresh_queries(true);
+        world.pilot_vehicles(&car, origin, 20.0, &mut traffic);
+        assert!(traffic.is_empty(), "проходимый сетевой остов не должен задерживать движение");
     }
 }

@@ -4136,15 +4136,16 @@ impl Drive {
         let unit = self.unit(who)?;
         let place = self.physics.car_transform(&unit.car);
         let (pos, size) = (place.w_axis.truncate(), unit.size);
-        let speed_sq = self.physics.car_velocity(&unit.car).with_y(0.0).length_squared();
+        let speed = self.physics.car_velocity(&unit.car).with_y(0.0).length();
         let path = self.ext_paths.get_mut(&id)?;
         while path.next < path.points.len() {
             let point = path.points[path.next];
+            let previous = path.next.checked_sub(1).map(|i| path.points[i]);
             let reached = if let Some(after) = path.points.get(path.next + 1) {
-                pilot::passed_point(pos, size, point, *after, false)
+                pilot::passed_path_point(pos, size, previous, point, *after)
             } else {
                 let tolerance = pilot::stop_radius(size);
-                (point - pos).with_y(0.0).length_squared() <= tolerance * tolerance && speed_sq <= 1.2 * 1.2
+                (point - pos).with_y(0.0).length_squared() <= tolerance * tolerance && speed <= 1.2
             };
             if !reached {
                 break;
@@ -4157,7 +4158,9 @@ impl Drive {
         }
         let point = path.points[path.next];
         let next = path.points.get(path.next + 1).copied();
-        let target = pilot::Target { point, next, bias: Vec3::ZERO, stop: next.is_none() };
+        let previous = path.next.checked_sub(1).map(|i| path.points[i]);
+        let path_aim = next.map(|n| pilot::path_aim(pos, speed, previous, point, n));
+        let target = pilot::Target { point, path_aim, bias: Vec3::ZERO, stop: next.is_none() };
         let (unit, key) = match who {
             Who::Player => (&mut self.player, 0),
             Who::Other(i) => (self.others.get_mut(i)?, i + 1),
@@ -6817,7 +6820,7 @@ impl Drive {
                 } else {
                     Vec3::ZERO
                 };
-                let target = pilot::Target { point, next: None, bias, stop: !formation_moving };
+                let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving };
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n);
                 unit.car.pilot = Some(input);
                 if debug_ai() && tick % 30 == 0 {
