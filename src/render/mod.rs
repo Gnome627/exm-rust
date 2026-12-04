@@ -37,6 +37,10 @@ mod vclouds;
 pub(crate) use vclouds::CloudProfile;
 mod particles;
 mod post;
+#[cfg(windows)]
+mod dx9;
+#[cfg(windows)]
+mod game_material;
 mod lens;
 pub mod ui;
 use crate::camera::Camera;
@@ -307,6 +311,18 @@ struct MeshGpu {
     /// Номер меша в модели `.gam` (анимация пересчитывает его вершины).
     source: usize,
     node: i32,
+    #[cfg(windows)]
+    tangents: Option<wgpu::Buffer>,
+}
+
+impl MeshGpu {
+    fn write_vertices(&self, queue: &wgpu::Queue, vertices: &[gam::Vertex], source: &gam::Mesh) {
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices));
+        #[cfg(windows)]
+        if let Some(tangents) = &self.tangents {
+            queue.write_buffer(tangents, 0, bytemuck::cast_slice(&game_material::tangents(vertices, &source.indices)));
+        }
+    }
 }
 
 /// Анимация модели (`AnimInfo` узла): модель, её анимации по действиям, состояние и меши, которые она двигает
@@ -384,7 +400,7 @@ impl Animated {
 
     fn upload(&mut self, queue: &wgpu::Queue, gpu: &[MeshGpu]) {
         for (i, v) in self.deform(gpu) {
-            queue.write_buffer(&gpu[i].vertices, 0, bytemuck::cast_slice(&v));
+            gpu[i].write_vertices(queue, &v, &self.model.meshes[gpu[i].source]);
         }
     }
 
@@ -439,6 +455,8 @@ struct MaterialGpu {
     sway: bool,
     /// Шейдер Skinned (`extra.y`): цвет — краска диффуза под картой деталей (`views[1]`); его берут и лучи (№229).
     skinned: bool,
+    #[cfg(windows)]
+    game: Option<game_material::Material>,
 }
 
 /// Группа привязок материала и то, из чего она собрана: при смене фильтрации текстур (`graphics::FILTERING`) её
@@ -517,6 +535,8 @@ struct Preview {
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
     globals: wgpu::Buffer,
+    #[cfg(windows)]
+    game_globals: Globals,
     bind: Option<wgpu::BindGroup>,
     /// Модели окна: ключ, буфер экземпляра, свои меши анимированной модели.
     items: Vec<PreviewItem>,
@@ -531,6 +551,8 @@ struct Preview {
 struct PreviewItem {
     key: ModelKey,
     instances: wgpu::Buffer,
+    #[cfg(windows)]
+    world: Mat4,
     own: Option<Vec<MeshGpu>>,
     logo: Option<usize>,
 }
@@ -662,11 +684,16 @@ fn group_commands<'a>(
     cutout: Option<bool>,
     group: &'a [ModelGpu],
     visible: &'a [Vec<std::ops::Range<u32>>],
+    game_target: Option<(&'a wgpu::Device, wgpu::TextureFormat, u32, bool)>,
 ) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
     [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
         group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
             model.meshes.iter().filter_map(move |mesh| {
                 let material = &model.materials[mesh.material];
+                #[cfg(windows)]
+                if game_target.is_some_and(|target| material.game.as_ref().is_some_and(|game| game.available(mesh, target))) {
+                    return None;
+                }
                 if material.two_sided != two_sided || cutout.is_some_and(|alpha| material.cutout != alpha) {
                     return None;
                 }
@@ -1511,7 +1538,7 @@ impl MaterialFactory<'_> {
     /// То же с конфигурацией мешей (`Configuration`).
     fn model_cfg(&mut self, model: &gam::Model, skin: usize, cfg: usize, shading: Shading, stats: &mut Stats) -> Option<(Vec<MeshGpu>, Vec<MaterialGpu>)> {
         let (materials, logo) = self.skin_materials(model, skin, shading, stats)?;
-        let meshes = self.cfg_meshes(model, cfg, materials.len(), logo, &mut Vec::new());
+        let meshes = self.cfg_meshes(model, cfg, &materials, logo, &mut Vec::new());
         Some((meshes, materials))
     }
 
@@ -1536,7 +1563,7 @@ impl MaterialFactory<'_> {
 
     /// Меши варианта `cfg` (`Configuration`). Буферы исходных мешей берутся из `buffers` (по номеру меша модели) и
     /// заводятся там, где их нет: варианты повреждений одной модели делят их, как экземпляры одного ключа кэша (№240).
-    fn cfg_meshes(&mut self, model: &gam::Model, cfg: usize, materials: usize, logo: usize, buffers: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>) -> Vec<MeshGpu> {
+    fn cfg_meshes(&mut self, model: &gam::Model, cfg: usize, materials: &[MaterialGpu], logo: usize, buffers: &mut Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>) -> Vec<MeshGpu> {
         buffers.resize(model.meshes.len(), None);
         let visible = model.visible_cfg(cfg);
         model
@@ -1545,10 +1572,16 @@ impl MaterialFactory<'_> {
             .zip(&visible)
             .enumerate()
             .map(|(source, (mesh, &v))| (source, mesh, v, if mesh.logo { logo } else { mesh.material }))
-            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials)
+            .filter(|&(_, mesh, v, material)| v && !mesh.indices.is_empty() && material < materials.len())
             .map(|(source, mesh, _, material)| {
                 let (vertices, indices) = buffers[source].get_or_insert_with(|| (vertex_buffer(self.device, &mesh.vertices), index_buffer(self.device, &mesh.indices))).clone();
-                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source, node: mesh.node }
+                #[cfg(windows)]
+                let tangents = materials[material].game.as_ref().filter(|game| game.wants_tangents())
+                    .map(|_| vertex_buffer(self.device, &game_material::tangents(&mesh.vertices, &mesh.indices)));
+                MeshGpu { vertices, indices, index_count: mesh.indices.len() as u32, material, source, node: mesh.node,
+                    #[cfg(windows)]
+                    tangents,
+                }
             })
             .collect()
     }
@@ -1677,6 +1710,8 @@ impl MaterialFactory<'_> {
                 foliage: cutout && sway && shade == [0.0; 4] && light == [0.0; 4],
                 sway,
                 skinned,
+                #[cfg(windows)]
+                game: if lit { game_material::Material::load(self, model, mat, stats) } else { None },
             }
         }
     }
@@ -2034,7 +2069,10 @@ impl Renderer {
         let cube = upload_texture(&device, &queue, &black);
         // `Level::Load`: ключ `CUBEMAP` уровня, пусто — `lobbycube.dds`.
         let level_cube = game.resolve(level.keys.get("CUBEMAP").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("data/models/textures/lobbycube.dds"));
-        let mut textures = TextureCache { map: HashMap::new(), white, flat, cube, cubes: HashMap::new(), level_cube };
+        let mut textures = TextureCache { map: HashMap::new(), white, flat, cube, cubes: HashMap::new(), level_cube,
+            #[cfg(windows)]
+            game_fx: HashMap::new(),
+        };
         // Логотипы группировок (`MeshMaterialManager::Init`): модель скинов-логотипов и группировка → логотип.
         let logos = gam::Model::load(&game.root.join("data/models/Logos/Logos.gam")).ok().map(std::sync::Arc::new);
         let belong_path = game.config_str("pathToBelongsToLogos").unwrap_or("data\\models\\BelongsToLogos.xml").replace('\\', "/");
@@ -2363,7 +2401,7 @@ impl Renderer {
             post: crate::posteffects::PostEffects::load(&game.root),
             shake: crate::camerashake::Shake::load(game),
             post_frame: Default::default(),
-            post_pass: post::PostPass::new(&device, format, width, height),
+            post_pass: post::PostPass::new(&device, format, width, height, game),
             motion_blur: None,
             driving_velocity: Vec3::ZERO,
             film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
@@ -2760,6 +2798,8 @@ impl Renderer {
                     depth: attachment(&self.device, DEPTH_FORMAT, px.0, px.1, self.samples),
                     resolve,
                     globals,
+                    #[cfg(windows)]
+                    game_globals: self.globals,
                     bind: None,
                     items: Vec::new(),
                     own: HashMap::new(),
@@ -2799,6 +2839,10 @@ impl Renderer {
                                         d.deform(&mut v);
                                     }
                                     g.vertices = vertex_buffer(&self.device, &v);
+                                    #[cfg(windows)]
+                                    if g.tangents.is_some() {
+                                        g.tangents = Some(vertex_buffer(&self.device, &game_material::tangents(&v, &src.indices)));
+                                    }
                                 }
                             }
                             m
@@ -2809,7 +2853,7 @@ impl Renderer {
                         let dented = dents.map(|d| dent_animated(model, mine.iter().map(|g| g.source).filter(|s| moving.contains(s)), d)).unwrap_or_default();
                         for g in mine.iter().filter(|g| moving.contains(&g.source)) {
                             if let Some(v) = crate::anim::deform(model, g.source, bones, dented.get(&g.source)) {
-                                self.queue.write_buffer(&g.vertices, 0, bytemuck::cast_slice(&v));
+                                g.write_vertices(&self.queue, &v, &model.meshes[g.source]);
                             }
                         }
                     }
@@ -2820,7 +2864,10 @@ impl Renderer {
                     .filter(|_| self.dynamic_cache[&key].0.iter().any(|m| self.dynamic_cache[&key].3.meshes[m.source].logo))
                     .map(|belong| self.belong_logos.get(&belong).copied().unwrap_or(0))
                     .filter(|&logo| self.logo_material(game, logo).is_some());
-                items.push(PreviewItem { key, instances: buffer, own: meshes, logo });
+                items.push(PreviewItem { key, instances: buffer, own: meshes, logo,
+                    #[cfg(windows)]
+                    world: it.matrix,
+                });
                 // Декали части — за её матрицей в окне (`DecalsList::Render` узла-ребёнка части).
                 for (texture, tris) in it.decals.iter().flat_map(|d| d.iter()) {
                     if tris.is_empty() {
@@ -2908,6 +2955,8 @@ impl Renderer {
             p.items = items;
             p.own = keep_own;
             p.decal_draws = decal_draws;
+            #[cfg(windows)]
+            { p.game_globals = g; }
         }
     }
 
@@ -2947,6 +2996,15 @@ impl Renderer {
                         };
                         if material.two_sided != two_sided {
                             continue;
+                        }
+                        #[cfg(windows)]
+                        if let Some(game) = material.game.as_ref().filter(|game| game.ready(mesh, p.game_globals.trace[3] > 0.0)) {
+                            if game.draw(&mut pass, &self.device, self.format, self.samples, mesh, std::iter::once(item.world), &p.game_globals) {
+                                pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
+                                pass.set_bind_group(0, bind, &[]);
+                                pass.set_vertex_buffer(1, item.instances.slice(..));
+                                continue;
+                            }
                         }
                         pass.set_bind_group(1, &material.bind_group.group, &[]);
                         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -3021,7 +3079,7 @@ impl Renderer {
                 parts.skins.insert(skin, built);
             }
             let (materials, logo) = parts.skins[&skin].clone();
-            let meshes = factory.cfg_meshes(&model, cfg, materials.len(), logo, &mut parts.buffers);
+            let meshes = factory.cfg_meshes(&model, cfg, &materials, logo, &mut parts.buffers);
             let radius = model_radius(&model);
             self.dynamic_cache.insert(key.clone(), (meshes, materials, radius, model));
         }
@@ -3890,7 +3948,8 @@ impl Renderer {
         for (i, meshes) in deformed {
             let m = if i < statics { &models[i] } else { &dynamic[i - statics] };
             for (mesh, v) in meshes {
-                queue.write_buffer(&m.meshes[mesh].vertices, 0, bytemuck::cast_slice(&v));
+                let gpu = &m.meshes[mesh];
+                gpu.write_vertices(queue, &v, &m.anim.as_ref().unwrap().model.meshes[gpu.source]);
             }
         }
         anim_prof[0] += particles_ms;
@@ -5021,7 +5080,8 @@ impl Renderer {
                 let bundle = if gi == 2 && ordered {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
-                    let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..]);
+                    let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..],
+                        (gi != 2).then_some((&self.device, self.format, self.samples, self.graphics.high_materials)));
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, commands)
                 };
                 if let Some(o) = self.overdraw.as_mut() {
@@ -5036,7 +5096,8 @@ impl Renderer {
                 }
                 if let Some(cache) = self.static_profile.as_mut().filter(|_| split_static) {
                     let label = "статика: альфа-тест";
-                    let commands = group_commands(pipelines, opaque, foliage, Some(true), group, &visible[first..]);
+                    let commands = group_commands(pipelines, opaque, foliage, Some(true), group, &visible[first..],
+                        Some((&self.device, self.format, self.samples, self.graphics.high_materials)));
                     let bundle = cache.prepare(&self.device, label, target, &self.globals_bind, commands);
                     if let Some(o) = self.overdraw.as_mut() {
                         o.begin(&mut pass, overdraw::STATIC_CUTOUT);
@@ -5048,6 +5109,11 @@ impl Renderer {
                     if let Some(t) = self.gpu_timer.as_mut() {
                         t.mark_pass(&mut pass, label);
                     }
+                }
+                #[cfg(windows)]
+                if gi != 2 {
+                    game_material::draw(&mut pass, &self.device, self.format, self.samples, group, &visible[first..],
+                        (gi == 1).then_some(self.dynamic_world.as_slice()), &self.globals);
                 }
             }
             // Земля — после непрозрачных моделей и травы: её шейдер (четыре тайла, лайтмап, тень 3×3) не тратится на
@@ -5436,6 +5502,8 @@ struct TextureCache {
     cubes: HashMap<PathBuf, wgpu::TextureView>,
     /// Кубическая карта уровня (`CUBEMAP` в `.ssl`, по умолчанию `lobbycube.dds`) — всем отражающим материалам.
     level_cube: PathBuf,
+    #[cfg(windows)]
+    game_fx: HashMap<String, Option<std::sync::Arc<game_material::Program>>>,
 }
 
 impl TextureCache {
