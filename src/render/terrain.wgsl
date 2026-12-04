@@ -17,7 +17,7 @@ struct VsOut {
 @vertex
 fn vs(@location(0) pos: vec3<f32>) -> VsOut {
     var out: VsOut;
-    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    out.clip = project_position(pos);
     out.world = pos;
     return out;
 }
@@ -234,7 +234,7 @@ struct RoadOut {
 @vertex
 fn vs_road(in: RoadIn) -> RoadOut {
     var out: RoadOut;
-    out.clip = g.view_proj * vec4<f32>(in.pos, 1.0);
+    out.clip = project_position(in.pos);
     out.world = in.pos;
     out.lift = in.color.a * 2.0;
     out.uv = in.uv;

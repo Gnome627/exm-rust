@@ -207,6 +207,8 @@ struct Globals {
     puddle_tiles: [[u32; 4]; 2],
     /// Сетка тумана: слоёв на октаву глубины, обратная глубина первого слоя и число источников воздуха, кроме фар.
     fog_grid: [f32; 4],
+    /// Координаты камеры после чистой проекции, без матрицы вида.
+    clip_origin: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -1745,6 +1747,7 @@ impl Renderer {
         let light = level.light;
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            clip_origin: [0.0, 0.0, 0.0, 1.0],
             camera: [0.0; 4],
             forward: [0.0; 4],
             sun: light.sun_dir.extend(0.0).into(),
@@ -2898,7 +2901,9 @@ impl Renderer {
             let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
             let mut g = self.globals;
             g.fog_opts[0] = g.fog_opts[0].min(1.0);
-            g.view_proj = Mat4::perspective_lh(fov_y, aspect, 1.0, 1000.0).to_cols_array_2d();
+            let projection = Mat4::perspective_lh(fov_y, aspect, 1.0, 1000.0);
+            g.view_proj = projection.to_cols_array_2d();
+            g.clip_origin = projection.w_axis.into();
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
             g.sun = Vec3::ONE.normalize().extend(0.0).into();
@@ -4643,6 +4648,7 @@ impl Renderer {
         self.water.prepare(&self.queue, self.graphics.water, water_plane, refract);
         lap(2, &mut self.prof);
         self.globals.view_proj = camera.view_proj(aspect).to_cols_array_2d();
+        self.globals.clip_origin = camera.projection(aspect).w_axis.into();
         self.globals.camera = camera.pos.extend(1.0).into();
         let contact_shadows = self.prepare_vehicle_sky(camera.pos).map(|(placements, rasters)| {
             let grids = self.vehicle_sky_grids;

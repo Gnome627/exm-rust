@@ -144,7 +144,7 @@ fn vs(in: VsIn) -> VsOut {
             world = vec4<f32>(mix(world.xyz, root, fade), 1.0);
         }
     }
-    out.clip = g.view_proj * world;
+    out.clip = project_position(world.xyz);
     out.world = world.xyz;
     out.normal = (m * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;

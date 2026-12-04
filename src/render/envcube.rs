@@ -213,6 +213,7 @@ impl EnvCube {
                 globals.vclouds[0] = 2.0;
             }
             globals.view_proj = vp.to_cols_array_2d();
+            globals.clip_origin = proj.w_axis.into();
             globals.camera = center.extend(1.0).into();
             globals.forward = fwd.extend(0.0).into();
             // Модели в кубе отражают небо погоды: ни SSR (истории этой камеры нет), ни самого куба, ни лучей.

@@ -1,7 +1,7 @@
 // Трассеры выстрелов: узкие светящиеся полосы, повёрнутые к камере.
 @vertex
 fn vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return g.view_proj * vec4<f32>(pos, 1.0);
+    return project_position(pos);
 }
 
 @fragment

@@ -84,8 +84,19 @@ struct Globals {
     // Виды тайлов, где стоит вода луж (бит на номер тайла, `render::puddle_tiles`).
     puddle_tiles: array<vec4<u32>, 2>,
     fog_grid: vec4<f32>,
+    clip_origin: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
+
+// Сначала вычитаем позицию камеры. С матрицей полного вида clip.z и clip.w
+// округлялись по отдельности на больших мировых координатах.
+fn project_position(world: vec3<f32>) -> vec4<f32> {
+    return project_relative(world - g.camera.xyz);
+}
+
+fn project_relative(offset: vec3<f32>) -> vec4<f32> {
+    return g.view_proj * vec4<f32>(offset, 0.0) + g.clip_origin;
+}
 @group(0) @binding(1) var lightmap: texture_2d<f32>;
 @group(0) @binding(2) var lightmap_sampler: sampler;
 @group(0) @binding(3) var shadow_map: texture_depth_2d_array;
@@ -171,7 +182,7 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     if (g.ao.x <= 0.0) {
         return 1.0;
     }
-    let c = g.view_proj * vec4<f32>(p, 1.0);
+    let c = project_position(p);
     let here = ao_taps(c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.camera.xyz, g.forward.xyz), slope);
     let q = g.ao_view_proj * vec4<f32>(p, 1.0);
     var there = vec2<f32>(0.0);
@@ -1011,7 +1022,7 @@ fn fog_volume_at(world: vec3<f32>) -> vec4<f32> {
     if (g.fog_opts.x < 1.5) {
         return vec4<f32>(-1.0);
     }
-    let c = g.view_proj * vec4<f32>(world, 1.0);
+    let c = project_position(world);
     if (c.w <= 1.0e-4) {
         return vec4<f32>(-1.0);
     }

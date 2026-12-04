@@ -205,9 +205,15 @@ pub(super) fn tangents(vertices: &[gam::Vertex], indices: &[u16]) -> Vec<[f32; 4
 
 fn constants(stage: &[Constant], world: Mat4, globals: &Globals, diffuse: [f32; 4]) -> Vec<[f32; 4]> {
     let inverse = world.inverse();
-    let pos = inverse.transform_point3(Vec4::from_array(globals.camera).truncate());
+    let camera = Vec4::from_array(globals.camera);
+    let pos = inverse.transform_point3(camera.truncate());
     let light = inverse.transform_vector3(-Vec4::from_array(globals.sun).truncate());
-    let total = Mat4::from_cols_array_2d(&globals.view_proj) * world;
+    // Тот же вид относительно камеры, что и project_position во встроенных шейдерах.
+    let mut projection = Mat4::from_cols_array_2d(&globals.view_proj);
+    projection.w_axis = Vec4::from_array(globals.clip_origin);
+    let mut relative_world = world;
+    relative_world.w_axis = (world.w_axis.truncate() - camera.truncate()).extend(world.w_axis.w);
+    let total = projection * relative_world;
     stage.iter().map(|u| match u.semantic.as_str() {
         "TOTAL_MATRIX" => total.col(u.row.min(3)).to_array(),
         "WORLD_MATRIX" => world.col(u.row.min(3)).to_array(),
