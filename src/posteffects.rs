@@ -147,12 +147,9 @@ pub enum Ask {
     GlideAt(f32),
 }
 
-/// Проходы в плавном переходе: флажок прохода, доли сведения с «пустым» значением (проход не меняет кадр) и форма.
-/// Выключенная сторона смешивается не своими числами — их не видно, а смесь с ними даёт кадр, которого нет ни у одной
-/// погоды (№54: от `Reload` — блум выключен, порог 0,8, сила 0,4 — к восходу r3m2 — порог 0, сила 0 — на полпути
-/// порог 0,4 при силе 0,2, небо в белое). Доли идут от пустых, форма — как у включённой стороны.
-const GLIDE_GROUPS: [(usize, &[(usize, f32)], &[usize]); 3] = [
-    (BLOOM, &[(BLOOM_ORIG, 1.0), (BLOOM_BLUR, 0.0), (BLOOM_INTENSITY, 0.0)], &[BLOOM_WIDTH, BLOOM_THRESHOLD]),
+/// Сепия и лист в плавном переходе: флажок прохода, доля сведения с нейтральным значением и цвет.
+/// У выключенной стороны доля нулевая и цвет берётся у включённой (№54).
+const GLIDE_GROUPS: [(usize, &[(usize, f32)], &[usize]); 2] = [
     (SEPIA, &[(SEPIA_INTENSITY, 0.0)], &[SEPIA_R, SEPIA_R + 1, SEPIA_R + 2]),
     (MASK, &[(MASK_INTENSITY, 0.0)], &[MASK_R, MASK_R + 1, MASK_R + 2]),
 ];
@@ -169,6 +166,8 @@ struct Glide {
 /// Блум кадра (`post_downsample`, `post_blur` ×4, `post_composite`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bloom {
+    /// Доля готового свечения в кадре: 0 без блума, 1 у полностью включённого эффекта.
+    pub weight: f32,
     pub threshold: f32,
     pub width: f32,
     pub orig: f32,
@@ -409,7 +408,10 @@ impl PostEffects {
     /// `Ask::Glide`: прежние значения переменных первой модели последовательности — и сама последовательность.
     fn glide_to(&mut self, name: &str, ms: u32) -> bool {
         let Some(&mi) = self.sequences.get(name).and_then(|s| s.list.first()) else { return false };
-        let from = self.models[mi].units.iter().filter_map(|u| u.var).map(|vi| (vi, self.shown(vi))).collect();
+        let from = self.models[mi].units.iter().filter_map(|u| u.var).map(|vi| {
+            let shown = if vi == BLOOM && self.glide.is_none() { (self.vars[vi][VALUE] != 0.0) as u8 as f32 } else { self.shown(vi) };
+            (vi, shown)
+        }).collect();
         if !self.add(name, 0.0, 0) {
             return false;
         }
@@ -425,6 +427,24 @@ impl PostEffects {
         let from = |i: usize| g.from.iter().find(|(j, _)| *j == i).map_or(self.vars[i][VALUE], |&(_, f)| f);
         let to = |i: usize| self.vars[i][VALUE];
         let (mut a, mut b) = (from(vi), v);
+        match vi {
+            BLOOM => {
+                let a = g.from.iter().find(|(i, _)| *i == BLOOM).map_or((b != 0.0) as u8 as f32, |&(_, weight)| weight);
+                let b = (b != 0.0) as u8 as f32;
+                return a + (b - a) * t;
+            }
+            BLOOM_ORIG | BLOOM_BLUR | BLOOM_INTENSITY | BLOOM_WIDTH | BLOOM_THRESHOLD => {
+                // У шейдера SDP Orig — показатель степени. Единица у выключенной стороны засвечивает кадр,
+                // если подставить её в шейдер. Смешиваем готовый результат с исходным кадром по весу BLOOM.
+                if from(BLOOM) == 0.0 {
+                    return b;
+                }
+                if to(BLOOM) == 0.0 {
+                    return a;
+                }
+            }
+            _ => {}
+        }
         for (flag, terms, shape) in GLIDE_GROUPS {
             // Сепию без своего флажка показывает и плёнка (`sepia_film`).
             let on = |val: &dyn Fn(usize) -> f32| val(flag) != 0.0 || (flag == SEPIA && val(FILM) != 0.0);
@@ -707,6 +727,7 @@ impl PostEffects {
     fn snapshot(&mut self, now: u32, bloom_on: bool) -> Frame {
         let v = |i: usize| self.vars[i][VALUE];
         let bloom = (v(BLOOM) != 0.0 && bloom_on).then(|| Bloom {
+            weight: if self.glide.as_ref().is_some_and(|g| g.from.iter().any(|&(i, _)| i == BLOOM)) { v(BLOOM) } else { 1.0 },
             threshold: v(BLOOM_THRESHOLD),
             width: v(BLOOM_WIDTH),
             orig: ps11(v(BLOOM_ORIG)),
@@ -992,9 +1013,6 @@ mod tests {
         assert!((day.1 - 0.08).abs() < 1e-6 && (day.0[1] - 0.52).abs() < 1e-6);
     }
 
-    /// №54: переход от выключенного блума и сепии (после `Reload`, как у сейва r3m2 под утро: ночи у погоды нет) к восходу
-    /// r3m2 (порог 0, сила 0) — на всём пути сила блума 0 и порог восхода, а цвет сепии — восхода с растущей долей.
-    #[test]
     /// Смена суток на весь цикл (issue #72): переход идёт по доле часов (`GlideAt`), а не по времени, и сам не кончается.
     #[test]
     fn weather_glide_at_follows_clock() {
@@ -1018,6 +1036,7 @@ mod tests {
         assert!((day.1 - 0.08).abs() < 1e-6);
     }
 
+    /// №54: от выключенных блума и сепии к восходу r3m2. Настройки берутся у восхода, растёт доля эффекта.
     #[test]
     fn weather_glide_from_off_pass() {
         let root = crate::game::Game::locate(None).expect("папка игры");
@@ -1031,11 +1050,39 @@ mod tests {
             let f = pe.frame(ms, true);
             let b = f.bloom.expect("блум идёт весь переход");
             assert!(b.intensity == 0.0 && b.threshold == 0.0 && b.width == 0.0 && b.orig == 1.0, "{ms}: {} {} {} {}", b.intensity, b.threshold, b.width, b.orig);
-            assert!(b.blur > 0.0 - 1e-6 && b.blur <= 0.19 + 1e-6);
+            assert!((b.blur - 0.19).abs() < 1e-6);
+            assert!((b.weight - (ms - 1000) as f32 / 30_000.0).abs() < 1e-6);
             let (color, share) = f.sepia.expect("сепия идёт весь переход");
             assert!((color[1] - 0.69).abs() < 1e-6 && share <= 0.14 + 1e-6, "{ms}: {color:?} {share}");
         }
         assert!(pe.frame(31_500, true).bloom.is_some_and(|b| (b.blur - 0.19).abs() < 1e-6));
+    }
+
+    #[test]
+    fn bloom_glide_keeps_the_active_preset() {
+        let mut p = PostEffects::from_text(r#"<Effects>
+            <Model Name="On"><Unit VarName="Bloom" InitVal="1"/>
+                <Unit VarName="BloomOrigTerm" InitVal="0.13"/>
+                <Unit VarName="BloomThreshold" InitVal="0.38"/>
+            </Model>
+            <Model Name="Off"><Unit VarName="Bloom" InitVal="0"/>
+                <Unit VarName="BloomOrigTerm" InitVal="0"/>
+                <Unit VarName="BloomThreshold" InitVal="0"/>
+            </Model>
+            <Sequence Name="On"><Unit Name="On"/></Sequence>
+            <Sequence Name="Off"><Unit Name="Off"/></Sequence>
+        </Effects>"#);
+        for (from, to, weight) in [("Off", "On", 0.75), ("On", "Off", 0.25)] {
+            for ask in weather(from) {
+                p.ask(&ask);
+            }
+            assert!(p.ask(&Ask::Glide(to.into(), u32::MAX)));
+            assert!(p.ask(&Ask::GlideAt(0.75)));
+            let bloom = p.frame(0, true).bloom.unwrap();
+            assert_eq!((bloom.weight, bloom.orig, bloom.threshold), (weight, 0.13, 0.38));
+            assert!(p.ask(&Ask::GlideAt(1.0)));
+            assert_eq!(p.frame(0, true).bloom.map(|b| b.weight), (to == "On").then_some(1.0));
+        }
     }
 
     #[test]
