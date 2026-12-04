@@ -64,17 +64,45 @@ mod tests {
     }
 
     #[test]
+    fn point_vehicle_stays_on_deck_under_roof() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        for y in [3.5, 10.0] {
+            p.colliders.insert_with_parent(
+                ColliderBuilder::cuboid(4.0, 0.5, 20.0).translation(Vector3::new(100.0, y, 100.0)),
+                p.world_body, &mut p.bodies,
+            );
+        }
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 4.0, 90.0), Quat::IDENTITY);
+        let hover = car.hover_height().unwrap();
+        p.place_car(car.body, Vec3::new(100.0, 4.0 + hover, 90.0), None);
+        p.refresh_queries(true);
+        p.set_body_updating(car.body, false);
+        car.pilot = Some(Input { throttle: 0.5, ..Default::default() });
+        for _ in 0..60 {
+            p.step(&mut [], &mut [&mut car]);
+        }
+        let at = p.car_transform(&car).w_axis.truncate();
+        assert!(at.z > 90.3 && (at.y - 4.0 - hover).abs() < 0.01, "{at}");
+    }
+
+    #[test]
     fn point_vehicle_follows_pilot_turn() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
-        let terrain = Terrain { n: 128, heights: vec![0.0;128*128] };
-        let mut p = Physics::new(&terrain);
-        let mut car = p.add_car(&crate::vehicle::build(&game,"Sml301").unwrap(),Vec3::new(200.0,2.0,200.0),Quat::IDENTITY);
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 128, heights: vec![0.0; 128 * 128] };
+        level.water.levels.fill(0);
+        let mut p = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut car = p.add_car(&spec, Vec3::new(200.0, 2.0, 200.0), Quat::IDENTITY);
         p.refresh_queries(true); p.set_body_updating(car.body,false);
         let mut pilot = crate::pilot::Pilot::default();
         let target = Vec3::new(300.0,0.0,300.0);
-        for _ in 0..600 {
-            let at = p.car_transform(&car);
-            car.pilot = Some(pilot.drive(at,p.car_velocity(&car),(target-at.w_axis.truncate()).with_y(0.0).normalize_or_zero()));
+        for tick in 0..600 {
+            let goal = crate::pilot::Target { point: target, next: None, bias: Vec3::ZERO, stop: true };
+            car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
             p.step(&mut [],&mut [&mut car]);
         }
         let at = p.car_transform(&car).w_axis.truncate();
@@ -131,18 +159,14 @@ impl Physics {
         self.own_updates.get(&body).is_some_and(|v| v.active)
     }
 
-    fn point_ground(&self, p: Vec3) -> Vec3 {
-        // GetGroundPos(pos, false, false): именно ландшафт, без дорог/строений и лучей.
-        Vec3::new(p.x, self.ground.height(p.x,p.z), p.z)
-    }
-
     /// _UpdateForceAndVelocity + Update, vehicleupdater.cpp (0x7BFC60/0x7C0C10).
     pub(super) fn update_point_vehicle(&mut self, car: &mut Car, throttle: f32) {
         let body = &self.bodies[car.body];
         let t = body.translation(); let q = body.rotation();
         let pos = Vec3::new(t.x,t.y,t.z);
         let mut rot = Quat::from_xyzw(q.i,q.j,q.k,q.w);
-        let ground = self.point_ground(pos);
+        let hover = car.hover_height().unwrap_or(car.hover_without_wheels);
+        let ground = pos - Vec3::Y * hover;
         let mut velocity = self.own_updates[&car.body].velocity;
         let up = rot * Vec3::Y;
         let dir = rot * Vec3::Z;
@@ -200,27 +224,16 @@ impl Physics {
         let mut next = ground + velocity*STEP + dv*(STEP*0.5);
         let size = self.ground.world_size();
         next.x = next.x.clamp(0.0,size); next.z = next.z.clamp(0.0,size);
-        let next_ground = self.point_ground(next);
-        let delta = next_ground-ground;
-        if delta.length() > 0.1 {
-            let direction = delta.normalize();
-            if direction.y.abs() < 0.99000001 { next = ground + direction*next.distance(ground); }
-        }
-        let final_ground = self.point_ground(next);
+        // Тот же слой опоры, который видел водитель. Короткий луч заменяет прежний луч с 3000 м,
+        // чтобы далёкая машина могла ехать по настилу и оставаться под крышей в тоннеле.
+        let support = self.pilot_ground(next.with_y(ground.y + 0.85), 2.5);
+        let height = support.as_ref().map_or_else(|| self.ground.surface(next.x, next.z), |s| s.height);
         let water = self.water_surface.as_ref().map_or(0.0, |w| w.level_at(next.x,next.z));
-        let normal = if water > final_ground.y { Vec3::Y } else { Vec3::new(
-            self.point_ground(next-Vec3::X).y-self.point_ground(next+Vec3::X).y,
-            2.0,
-            self.point_ground(next-Vec3::Z).y-self.point_ground(next+Vec3::Z).y,
-        ).normalize() };
+        let normal = if water > height { Vec3::Y } else { support.map_or(Vec3::Y, |s| s.normal) };
         let z = (dir-normal*dir.dot(normal)).normalize_or_zero();
         if z.length_squared() > 0.001 { rot = Quat::from_mat3(&glam::Mat3::from_cols(normal.cross(z),normal,z)); }
         velocity += dv;
-        // Последняя проверка у оригинала, напротив, GetGroundPos(newPosition, true, false).
-        let solid = |_: ColliderHandle, c: &Collider| c.parent().is_none_or(|b| Some(b) != self.pass_body && self.bodies[b].is_fixed());
-        let ray = Ray::new(Point3::new(next.x,3000.0,next.z),-Vector3::y());
-        let hit = self.q_cast_ray(&ray,3100.0,true,QueryFilter::default().predicate(&solid)).map_or(final_ground.y, |(_,t)| 3000.0-t);
-        let max_velocity = Vec3::new(next.x,hit,next.z).distance(ground)/STEP;
+        let max_velocity = Vec3::new(next.x, height.max(water), next.z).distance(ground) / STEP;
         if velocity.length() > max_velocity { velocity = velocity.normalize_or_zero()*max_velocity; }
         let steer = car.wheels.iter().zip(&car.wheel_props).find(|((_,s),w)| *s != 0.0 && w.2).map_or(0.0, |((_,s),_)| car.steer*s*s);
         if !car.wheels.is_empty() && steer.abs() > 0.0099999998 && car.brake < 0.5 {
@@ -233,7 +246,7 @@ impl Physics {
                 rot = (Quat::from_axis_angle(rot*Vec3::Y,yaw)*rot).normalize();
             }
         }
-        let place = Vec3::new(next.x,final_ground.y.max(water),next.z) + Vec3::Y*car.hover_height().unwrap_or(car.hover_without_wheels);
+        let place = Vec3::new(next.x, height.max(water) + hover, next.z);
         let roots = std::iter::once(car.body).chain(self.tows.get(&car.body).copied());
         let previous: Vec<_> = roots.flat_map(|b| std::iter::once(b).chain(self.wheel_bodies(b))).filter_map(|b| self.prev_poses.get(&b).map(|p| (b,*p))).collect();
         self.place_car(car.body,place,Some(rot));

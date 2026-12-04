@@ -11,7 +11,7 @@ use crate::level::Level;
 use crate::render::{self, Renderer};
 use crate::vehicle::{self, GunKind, GunSpec, Role, BLAST, ENERGY, PIERCING, WATER};
 use crate::physics;
-use crate::pilot::{self, force_to_point, passed_point, Pilot};
+use crate::pilot::{self, passed_point, Pilot};
 use crate::combat::{self, Order};
 use crate::companions;
 use crate::generator;
@@ -2046,13 +2046,13 @@ fn collect_obstacles_near(
     for (key, u) in units.filter(|(_, u)| !u.gone && u.radius > 0.01) {
         let pos = physics.car_transform(&u.car).w_axis.truncate();
         if keep(pos, u.radius) {
-            v.push(pilot::Obstacle { pos, vel: physics.car_velocity(&u.car), radius: u.radius, cuboid: None, owner: Some(key) });
+            v.push(pilot::Obstacle { pos, radius: u.radius, cuboid: None, owner: Some(key) });
         }
     }
-    v.extend(physics.breakable_obstacles().filter(|&(pos, _, radius)| keep(pos, radius)).map(|(pos, vel, radius)| pilot::Obstacle { pos, vel, radius, cuboid: None, owner: None }));
+    v.extend(physics.breakable_obstacles().filter(|&(pos, radius)| keep(pos, radius)).map(|(pos, radius)| pilot::Obstacle { pos, radius, cuboid: None, owner: None }));
     for (&(pos, radius), &health) in targets.iter().zip(target_health) {
         if health > 0.0 && radius > 0.01 && keep(pos, radius) {
-            v.push(pilot::Obstacle { pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
+            v.push(pilot::Obstacle { pos, radius, cuboid: None, owner: None });
         }
     }
     if chest_radius > 0.01 {
@@ -2060,13 +2060,13 @@ fn collect_obstacles_near(
         for c in chests.iter().filter(|c| !c.gone) {
             let pos = physics.body_transform(c.body).w_axis.truncate();
             if keep(pos, chest_radius) {
-                v.push(pilot::Obstacle { pos, vel: physics.body_velocity(c.body), radius: chest_radius, cuboid: None, owner: None });
+                v.push(pilot::Obstacle { pos, radius: chest_radius, cuboid: None, owner: None });
             }
         }
     }
     for &(id, radius) in settlements {
         if let Some(e) = world.get(id).filter(|e| keep(e.pos, radius)) {
-            v.push(pilot::Obstacle { pos: e.pos, vel: Vec3::ZERO, radius, cuboid: None, owner: None });
+            v.push(pilot::Obstacle { pos: e.pos, radius, cuboid: None, owner: None });
         }
     }
     v
@@ -2631,7 +2631,6 @@ pub struct Drive {
     pub camera_zoom: f32,
     pub town_entered: bool,
     settlements: Vec<(i32, f32)>,
-    avoid: pilot::Avoidance,
     /// Точка в мире, куда смотрит камера (туда наводятся орудия), и сам луч взгляда.
     aim: Vec3,
     look_from: Vec3,
@@ -3133,7 +3132,6 @@ impl Drive {
             town_entered: false,
             target_obstacles: level.targets.iter().map(|t| (t.pos, t.intersection)).collect(),
             settlements: Vec::new(),
-            avoid: pilot::Avoidance::load(&game.root),
             aim: grounded(start_pos) + forward * 300.0,
             look_from: grounded(start_pos),
             look_dir: forward,
@@ -4061,6 +4059,9 @@ impl Drive {
         let points = self.path_points(path, level);
         if let Some(id) = self.entity_of(who) {
             self.ext_paths.insert(id, ExtPath { points, next: 0, index: self.path_index });
+            if let Some(unit) = self.unit_mut(who) {
+                unit.pilot.reset();
+            }
         }
         self.path_index
     }
@@ -4130,30 +4131,47 @@ impl Drive {
 
     /// Газ и руль машины на внешнем пути (`Vehicle::Update`: точка за точкой, последняя — точно);
     /// дошла — путь пройден.
-    fn ext_path_input(&mut self, who: Who) -> Option<physics::Input> {
+    fn ext_path_input(&mut self, level: &Level, who: Who) -> Option<physics::Input> {
         let id = self.entity_of(who)?;
         let unit = self.unit(who)?;
         let place = self.physics.car_transform(&unit.car);
-        let velocity = self.physics.car_velocity(&unit.car);
         let (pos, size) = (place.w_axis.truncate(), unit.size);
+        let speed_sq = self.physics.car_velocity(&unit.car).with_y(0.0).length_squared();
         let path = self.ext_paths.get_mut(&id)?;
         while path.next < path.points.len() {
             let point = path.points[path.next];
-            let after = next_path_point(&path.points, path.next);
-            if !pilot::passed_point(pos, size, point, after, path.next + 1 == path.points.len()) {
+            let reached = if let Some(after) = path.points.get(path.next + 1) {
+                pilot::passed_point(pos, size, point, *after, false)
+            } else {
+                let tolerance = pilot::stop_radius(size);
+                (point - pos).with_y(0.0).length_squared() <= tolerance * tolerance && speed_sq <= 1.2 * 1.2
+            };
+            if !reached {
                 break;
             }
             path.next += 1;
         }
         if path.next >= path.points.len() {
             self.path_done(id, None);
-            return None;
+            return Some(physics::Input { auto_brake: true, ..Default::default() });
         }
         let point = path.points[path.next];
-        let after = next_path_point(&path.points, path.next);
-        let force = force_to_point(pos, velocity.length(), point, after);
-        let unit = self.unit_mut(who)?;
-        Some(unit.pilot.drive(place, velocity, force))
+        let next = path.points.get(path.next + 1).copied();
+        let target = pilot::Target { point, next, bias: Vec3::ZERO, stop: next.is_none() };
+        let (unit, key) = match who {
+            Who::Player => (&mut self.player, 0),
+            Who::Other(i) => (self.others.get_mut(i)?, i + 1),
+            Who::Turret(_) => return None,
+        };
+        let tick = (self.clock / physics::STEP as f64).round() as u64;
+        let input = unit.pilot.drive(&self.physics, level, &unit.car, size, target, tick, key);
+        if debug_ai() && tick % 30 == 0 {
+            let vel = self.physics.car_velocity(&unit.car);
+            let slip = place.z_axis.truncate().cross(vel).y.atan2(place.z_axis.truncate().dot(vel));
+            println!("  путь {id}: у {:.2} {:.2}, к {:.2} {:.2}, газ {:.2} руль {:.2}, {:.1} км/ч, боковой угол {:.1}°",
+                pos.x, pos.z, point.x, point.z, input.throttle, input.steer, vel.with_y(0.0).length() * 3.6, slip.to_degrees());
+        }
+        Some(input)
     }
 
     /// `IM_RELOAD_WEAPON` → `WeaponGroupManager::ReloadAllWeapon`: все орудия игрока перезаряжаются (`Gun::Recharge`).
@@ -4469,7 +4487,7 @@ impl Drive {
 
     /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
     /// что держала машина, иначе — клавиши.
-    fn player_input(&mut self, keys: physics::Input) -> physics::Input {
+    fn player_input(&mut self, level: &Level, keys: physics::Input) -> physics::Input {
         // Сеть: катсцена хоста — гость стоит.
         if self.net_cine_on() {
             return physics::Input { auto_brake: true, ..Default::default() };
@@ -4480,7 +4498,7 @@ impl Drive {
             self.held = keys;
         }
         if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
-            if let Some(i) = self.ext_path_input(Who::Player) {
+            if let Some(i) = self.ext_path_input(level, Who::Player) {
                 return i;
             }
         }
@@ -6766,63 +6784,52 @@ impl Drive {
         // препятствия.
         {
             let mut sh = script.shared.borrow_mut();
-            let driving = self.entities.iter().skip(1).any(|id| id.and_then(|id| sh.world.get(id)).is_some_and(|e| e.destination.is_some()));
-            // Только то, что достаёт до шара обзора хоть одной едущей машины.
-            let near: Vec<(Vec3, f32)> = self
-                .entities
-                .iter()
-                .enumerate()
-                .skip(1)
-                .filter_map(|(n, id)| {
-                    let unit = self.others.get(n - 1).filter(|u| !u.dead)?;
-                    sh.world.get((*id)?).filter(|e| e.destination.is_some())?;
-                    Some((self.physics.car_transform(&unit.car).w_axis.truncate(), unit.look_radius))
-                })
-                .collect();
-            let obstacles = if driving { collect_obstacles_near(&self.physics, &self.player, &self.others, &self.chests, self.chest_radius, &self.target_obstacles, &self.target_health, &self.static_obstacles, &self.settlements, &sh.world, Some(&near)) } else { Vec::new() };
+            let tick = (self.clock / physics::STEP as f64).round() as u64;
             for (n, id) in self.entities.iter().enumerate().skip(1) {
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
-                let e_name = e.name.clone();
                 // Машину на внешнем пути ведёт путь (`MOVE_MOVING_ALONG_PATH`), а не место назначения: иначе один водитель
                 // за шаг тянули две силы — к цели роли и к точке пути, и машина металась между ними.
                 if self.ext_paths.contains_key(&id) {
                     continue;
                 }
                 let Some((point, dir, formation_moving)) = e.destination.filter(|_| !unit.dead) else {
+                    unit.pilot.reset();
                     unit.car.pilot = None;
                     continue;
                 };
                 let place = self.physics.car_transform(&unit.car);
                 let pos = place.w_axis.truncate();
-                let velocity = self.physics.car_velocity(&unit.car);
                 // Строй стоит, а машина на месте — ехать некуда.
-                if !formation_moving && passed_point(pos, unit.size, point, point + dir, true) {
+                if !formation_moving && (passed_point(pos, unit.size, point, point + dir, true)
+                    || (pos - point).with_y(0.0).length_squared() <= pilot::stop_radius(unit.size).powi(2)
+                        && self.physics.car_velocity(&unit.car).with_y(0.0).length_squared() <= 1.2 * 1.2)
+                {
                     e.moving = false;
                     e.destination = None;
+                    unit.pilot.reset();
                     unit.car.pilot = None;
                     continue;
                 }
-                let me = pilot::Me { pos, vel: velocity, forward: place.z_axis.truncate(), size: unit.size, radius: unit.radius, look_radius: unit.look_radius, key: n };
-                let mut attraction = force_to_point(pos, velocity.length(), point, point);
-                // В бою к силе добавляется уход с линии огня своих (`m_steeringForceMap` команды).
-                if sh.fighters.get(&id).is_some_and(|f| f.attacking) {
-                    if let Some(f) = sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)) {
-                        attraction += *f;
-                    }
-                }
-                let force = pilot::steering_force(&me, &obstacles, attraction, point, &self.avoid);
-                unit.pilot.check_stuck(force, pos);
-                unit.car.pilot = Some(unit.pilot.drive(place, velocity, force));
-                if debug_ai() && (self.clock * 2.0).fract() < physics::STEP as f64 * 2.0 {
-                    let input = unit.car.pilot.unwrap_or_default();
+                let attacking = sh.fighters.get(&id).is_some_and(|f| f.attacking);
+                let bias = if attacking {
+                    sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)).copied().unwrap_or_default()
+                } else {
+                    Vec3::ZERO
+                };
+                let target = pilot::Target { point, next: None, bias, stop: !formation_moving };
+                let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n);
+                unit.car.pilot = Some(input);
+                if debug_ai() && tick % 30 == 0 {
+                    let velocity = self.physics.car_velocity(&unit.car);
                     println!(
-                        "  ИИ {}: у {:.0} {:.0}, к {:.0} {:.0}, сила {:.2} {:.2} (тяга {:.2} {:.2}), газ {:.2} руль {:.2}, скорость {:.1} км/ч, разворот {}{}",
-                        e_name, pos.x, pos.z, point.x, point.z, force.x, force.z, attraction.x, attraction.z, input.throttle, input.steer, velocity.length() * 3.6, unit.pilot.turning_back, if unit.pilot.was_stuck { ", застрял" } else { "" }
+                        "  ИИ {}: у {:.2} {:.2}, к {:.2} {:.2}, газ {:.2} руль {:.2}, скорость {:.1} км/ч",
+                        sh.world.get(id).map_or("", |e| e.name.as_str()),
+                        pos.x, pos.z, point.x, point.z, input.throttle, input.steer, velocity.length() * 3.6,
                     );
                 }
                 // В бою машина ИИ гонит до своего предела, иначе — не быстрее команды (`_KeepGearBox`).
-                unit.car.cruise = if sh.fighters.get(&id).is_some_and(|f| f.attacking) { unit.max_speed } else { unit.cruising };
+                unit.car.cruise = if attacking { unit.max_speed } else { unit.cruising };
             }
         }
         // Машины на внешних путях (`MOVE_MOVING_ALONG_PATH`) и на своём управлении с газом скрипта.
@@ -6832,7 +6839,7 @@ impl Drive {
                 continue;
             }
             let input = if self.ext_paths.contains_key(&id) {
-                self.ext_path_input(who)
+                self.ext_path_input(level, who)
             } else if self.custom.contains(&id) {
                 self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: self.steers.get(&id).copied().unwrap_or(0.0) / physics::FULL_STEER, handbrake: false, auto_brake: false })
             } else {
@@ -7666,7 +7673,7 @@ impl Drive {
 
     /// Шар задевает невидимую стену `player_passmap` (коробка клетки 16 × 50 × 16 м на высоте рельефа в её середине, как
     /// `Physics::add_pass_walls`).
-    fn pass_wall_hit(level: &Level, p: Vec3, r: f32) -> bool {
+    pub(crate) fn pass_wall_hit(level: &Level, p: Vec3, r: f32) -> bool {
         let cell = |v: f32| ((v / crate::level::PASS_CELL).floor() as i64).max(0) as u32;
         let half = crate::level::PASS_CELL * 0.5;
         (cell(p.x - r)..=cell(p.x + r)).any(|x| {
@@ -8514,7 +8521,7 @@ impl Drive {
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.
         self.update_distance_physics(level);
-        let input = self.player_input(self.input.pedals);
+        let input = self.player_input(level, self.input.pedals);
         let mut parked: Vec<&mut physics::Car> = self.others.iter_mut().map(|u| &mut u.car).collect();
         let mut controlled = (!self.player.prototype.is_empty()).then_some((&mut self.player.car, input));
         self.physics.step(controlled.as_mut_slice(), &mut parked);
@@ -13295,20 +13302,6 @@ impl Drive {
         self.wanderers = managers;
     }
 }
-
-/// Следующая точка пути (`Vehicle::_GetNextPathPoint`): за последней — на единицу *позади* неё
-/// вдоль последнего отрезка (в оригинале вычитание вместо сложения — так и оставлено: с ним
-/// последняя точка считается пройденной, только когда машина рядом с ней, а не проехала далеко).
-fn next_path_point(points: &[Vec3], i: usize) -> Vec3 {
-    let cur = points[i];
-    let next = match (points.get(i + 1), i.checked_sub(1).map(|p| points[p])) {
-        (Some(&n), _) => n,
-        (None, Some(prev)) => cur - (cur - prev).normalize_or_zero(),
-        (None, None) => cur,
-    };
-    if cur.distance(next) < 0.01 { cur + Vec3::ONE } else { next }
-}
-
 
 /// Генератор сменил машине кузов — склад меняет поле (`_UpdateRepositoryOnChangeBasket`); пустой
 /// прототип — кузов снят.

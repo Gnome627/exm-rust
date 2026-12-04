@@ -30,6 +30,16 @@ impl Drive {
                 self.physics.set_body_updating(body,false);
             } else if distance < limits.0 && own {
                 if std::env::var_os("EXM_DEBUG_DISTANCE").is_some() { println!("дистанционная физика: {} -> ODE, {distance:.1} м", u.prototype); }
+                // Упрощённая машина уже стоит на нужном слое настила или тоннеля.
+                let hover = u.car.hover_height().unwrap_or(u.size.y * 0.5);
+                let support = self.physics.pilot_ground(pos + Vec3::Y * 0.25, hover + 0.7);
+                if support.is_some_and(|s| !s.landscape && (pos.y - hover - s.height).abs() < 0.25) {
+                    let rot = Quat::from_mat4(&self.physics.car_transform(&u.car));
+                    if !self.physics.car_hull_blocked(&u.car, pos, rot, 0.0, 0.25) {
+                        self.physics.set_body_updating(body, true);
+                        continue;
+                    }
+                }
                 // Vehicle::SetUpdatingByODE: при включении найти свободное место и посадить машину.
                 let radius = u.radius;
                 let taken = {
