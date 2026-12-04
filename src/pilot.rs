@@ -10,6 +10,7 @@ use std::path::Path;
 const PLAN_STEPS: u64 = 8;
 const BRAKE_DECEL: f32 = 3.0;
 const LATERAL_ACCEL: f32 = 2.6;
+const LOCAL_LOOK: f32 = 42.0;
 
 #[derive(Default)]
 pub struct Pilot {
@@ -25,19 +26,25 @@ pub struct Target {
     pub path_aim: Option<PathAim>,
     pub bias: Vec3,
     pub stop: bool,
+    pub cruise: f32,
 }
 
 pub struct PathAim {
     point: Vec3,
     corner: f32,
     remaining: f32,
+    straight: f32,
+    future_cap: f32,
 }
 
 /// Проекция на текущий отрезок и взгляд немного вперёд по нему. Угол поворота
 /// определяется самим путём и не растёт, если машина объезжает точку сбоку.
-pub fn path_aim(pos: Vec3, speed: f32, previous: Option<Vec3>, point: Vec3, next: Vec3) -> PathAim {
+pub fn path_aim(pos: Vec3, speed: f32, size: Vec3, points: &[Vec3], index: usize) -> PathAim {
+    let point = points[index];
+    let next = points[index + 1];
+    let previous = index.checked_sub(1).map_or(pos, |i| points[i]);
     let exit = flat(next - point).normalize_or_zero();
-    let incoming = flat(point - previous.unwrap_or(pos)).normalize_or_zero();
+    let incoming = flat(point - previous).normalize_or_zero();
     let corner = angle(incoming, exit).abs();
     let along = flat(point - pos).dot(incoming);
     let projected = point - incoming * along;
@@ -47,7 +54,36 @@ pub fn path_aim(pos: Vec3, speed: f32, previous: Option<Vec3>, point: Vec3, next
     // маршрута, возвращаемся к отрезку перед поворотом, а не срезаем петлю напрямую.
     let cut = (look - along.max(0.0) - cross * 0.5).clamp(0.0, 4.0 / (1.0 + corner));
     let aim = if along > look { projected + incoming * look } else { point + exit * cut };
-    PathAim { point: aim, corner, remaining: along.max(0.0) + cross * 0.35 }
+    let remaining = along.max(0.0) + cross * 0.35;
+    let wheelbase = (size.z * 0.65).max(1.0);
+    let mut straight = remaining;
+    let mut future_cap = f32::INFINITY;
+    let mut distance = remaining;
+    let look_distance = 8.0 + speed * 0.50 + speed * speed / (2.0 * BRAKE_DECEL);
+    let mut on_straight = corner < 0.23;
+    for i in index + 1..points.len().min(index + 7) {
+        let segment = flat(points[i] - points[i - 1]);
+        distance += segment.length();
+        let deviation = flat(points[i] - point);
+        if on_straight && incoming.dot(deviation) > 0.0 && incoming.cross(deviation).y.abs() <= size.x {
+            straight = distance;
+        } else {
+            on_straight = false;
+        }
+        if distance > look_distance + 12.0 {
+            break;
+        }
+        if let Some(after) = points.get(i + 1) {
+            let bend = angle(segment, flat(*after - points[i])).abs();
+            if bend > 0.23 {
+                let corner_speed = (LATERAL_ACCEL * wheelbase * 1.5 / bend).sqrt();
+                future_cap = future_cap.min(brake_speed(distance - wheelbase * 0.65, corner_speed));
+            }
+        } else {
+            future_cap = future_cap.min(brake_speed(distance - stop_radius(size), 0.0));
+        }
+    }
+    PathAim { point: aim, corner, remaining, straight, future_cap }
 }
 
 pub fn passed_path_point(pos: Vec3, size: Vec3, previous: Option<Vec3>, point: Vec3, next: Vec3) -> bool {
@@ -80,6 +116,7 @@ struct Route {
     grade: f32,
     traffic: Option<Traffic>,
     tick: u64,
+    ground: Vec3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,22 +183,42 @@ impl Probe<'_> {
     fn trace(&self, direction: Vec3, horizon: f32, reverse: bool) -> Route {
         let mut route = Route {
             origin: self.origin, direction, distance: 0.0, clear: false, reverse, road: 0.0, grade: 0.0, traffic: None, tick: 0,
+            ground: self.origin.with_y(self.ground),
         };
-        let mut from = self.origin.with_y(self.ground);
         let n = (horizon / 7.0).ceil().clamp(1.0, 6.0) as u32;
-        let step = horizon / n as f32;
-        let rise = step * 0.50 + 0.30;
-        let side = Vec3::Y.cross(direction) * (self.size.x * 0.46);
+        self.extend(&mut route, horizon / n as f32, n);
+        route
+    }
+
+    fn extend(&self, route: &mut Route, step: f32, n: u32) {
+        route.clear = false;
+        // Дальняя проба держится ближе к уровню дороги, чтобы луч не выбирал крышу.
+        let rise = (step * 0.50 + 0.30).min(4.0);
+        let side = Vec3::Y.cross(route.direction) * (self.size.x * 0.46);
         for _ in 0..n {
-            let probe = from + direction * step + Vec3::Y * rise;
-            let Some(support) = self.world.pilot_ground(probe, rise * 2.0) else { return route };
+            let from = route.ground;
+            let probe = from + route.direction * step + Vec3::Y * rise;
+            let Some(support) = self.world.pilot_ground(probe, rise * 2.0) else { return };
             let to = probe.with_y(support.height);
             let grade = (to.y - from.y).abs() / step;
             route.grade = route.grade.max(grade);
             if support.normal.y < 0.86 || grade > 0.53
                 || self.level.water.level_at(to.x, to.z) > to.y + self.size.y * 0.65
             {
-                return route;
+                return;
+            }
+            if step > 7.1 && support.landscape {
+                // Между дальними лучами проверяем рельеф дешёвой выборкой сетки.
+                let samples = (step / 6.0).ceil() as u32;
+                for i in 1..samples {
+                    let at = from.lerp(to, i as f32 / samples as f32);
+                    let ground = self.level.terrain.surface(at.x, at.z);
+                    if (ground - at.y).abs() > 1.5
+                        || self.level.water.level_at(at.x, at.z) > ground + self.size.y * 0.65
+                    {
+                        return;
+                    }
+                }
             }
             // У настила или скалы проверяем опору под обеими колеями, включая ничем не ограждённый край.
             let raised = !support.landscape
@@ -171,23 +228,22 @@ impl Probe<'_> {
                 self.world.pilot_ground(to + offset + Vec3::Y * reach, 2.0 * reach)
                     .is_none_or(|s| s.normal.y < 0.82)
             }) {
-                return route;
+                return;
             }
             if self.player && crate::drive::Drive::pass_wall_hit(self.level, to, self.size.x * 0.6) {
-                return route;
+                return;
             }
             let fraction = self.world.pilot_clearance(self.car, from, to, self.size);
             route.distance += step * fraction;
             if fraction < 1.0 {
-                return route;
+                return;
             }
             if support.road {
                 route.road += step;
             }
-            from = to;
+            route.ground = to;
         }
         route.clear = true;
-        route
     }
 }
 
@@ -210,7 +266,7 @@ impl Pilot {
         let distance = to.length();
         let heading = target.path_aim.as_ref().map_or(to, |a| flat(a.point - pos)).normalize_or_zero();
         let mut input = physics::Input { auto_brake: true, ..Default::default() };
-        if forward == Vec3::ZERO || heading == Vec3::ZERO || (target.stop && distance < 0.30) {
+        if target.cruise <= 0.0 || forward == Vec3::ZERO || heading == Vec3::ZERO || (target.stop && distance < 0.30) {
             self.reset();
             return input;
         }
@@ -228,9 +284,13 @@ impl Pilot {
             let yaw_error = angle(nose, aim);
             let direct_angle = if recovery { 0.0 } else { yaw_error.clamp(-sector, sector) };
             let horizon = if recovery { 5.0 } else {
-                (8.0 + speed * 0.45 + speed * speed / (2.0 * BRAKE_DECEL))
-                    .min(42.0).min(distance + if target.path_aim.is_some() { 9.0 } else { 1.0 }).max(1.5)
+                let braking = 8.0 + speed * 0.50 + speed * speed / (2.0 * BRAKE_DECEL);
+                let limit = target.path_aim.as_ref().map_or_else(
+                    || if target.stop { distance + 1.0 } else { braking }, |a| a.straight + 4.0,
+                );
+                braking.min(limit).max(1.5)
             };
+            let local = horizon.min(LOCAL_LOOK);
             // Луч идёт вниз с высоты шасси, в том числе под сводом.
             let Some(ground) = world.pilot_ground(pos + Vec3::Y * 0.25, size.y.max(1.0) + 2.0) else {
                 self.plan = None;
@@ -240,8 +300,8 @@ impl Pilot {
             let probe = Probe { world, level, car, size, origin: pos, ground: ground.height, player: key == 0 };
             let trace = |yaw| {
                 let direction = Quat::from_rotation_y(yaw) * nose;
-                let mut route = probe.trace(direction, horizon, reverse);
-                route.traffic = traffic_ahead(&self.vehicles, pos, direction, size, speed, horizon);
+                let mut route = probe.trace(direction, local, reverse);
+                route.traffic = traffic_ahead(&self.vehicles, pos, direction, size, speed, local);
                 route.tick = tick;
                 route
             };
@@ -249,9 +309,9 @@ impl Pilot {
             let mut best = direct;
             // На свободной дороге оставляем прямое направление. В поле проверяем ближайшие
             // альтернативы, при препятствии добавляем более широкие углы объезда.
-            let detour = !direct.clear || direct.traffic.is_some_and(|t| t.speed < 2.0 && t.gap < horizon - 1.0);
-            let try_road = target.path_aim.is_none() && direct.road < horizon * 0.60 && direct.traffic.is_none();
-            if (detour || try_road) && horizon >= 5.0 {
+            let detour = !direct.clear || direct.traffic.is_some_and(|t| t.speed < 2.0 && t.gap < local - 1.0);
+            let try_road = target.path_aim.is_none() && direct.road < local * 0.60 && direct.traffic.is_none();
+            if (detour || try_road) && local >= 5.0 {
                 let score = |r: Route| {
                     let course = if recovery { nose } else { aim };
                     let continuity = self.plan.filter(|p| p.reverse == reverse).map_or(0.0, |p| p.direction.dot(r.direction));
@@ -274,6 +334,14 @@ impl Pilot {
                     }
                 }
             }
+            if best.clear && horizon > local + 0.1 {
+                // За пределами ближнего обзора проверяем только выбранный курс, а не весь веер.
+                // Дороги, опоры и коллизии впереди дают дистанцию начала торможения.
+                let far = horizon - local;
+                let sections = (far / 22.0).ceil().clamp(1.0, 9.0) as u32;
+                probe.extend(&mut best, far / sections as f32, sections);
+                best.traffic = traffic_ahead(&self.vehicles, pos, best.direction, size, speed, horizon);
+            }
             // Пока корпус доворачивает на объезд, машина ещё движется по старому
             // курсу. Срочное торможение проверяем и по этому направлению.
             self.imminent = if speed > 2.0 && best.direction.dot(velocity) < speed * 0.98 {
@@ -295,14 +363,14 @@ impl Pilot {
         let steer = (wheelbase * curvature.clamp(-limited, limited)).atan() / physics::FULL_STEER;
         input.steer = (if plan.reverse { -steer } else { steer }).clamp(-1.0, 1.0);
 
-        let turn_speed = (LATERAL_ACCEL / curvature.abs().max(0.001)).sqrt();
-        let sensor_speed = brake_speed(40.0 - speed * 0.17, 0.0);
-        let mut cap = turn_speed.min(sensor_speed / (1.0 + 1.1 * slip.abs()));
+        let turn_speed = (LATERAL_ACCEL / curvature.abs()).sqrt();
+        let mut cap = turn_speed.min(target.cruise / (1.0 + 1.1 * slip.abs()));
         let heading_error = angle(nose, heading).abs();
         if heading_error > 0.85 {
             cap = cap.min((LATERAL_ACCEL * wheelbase / heading_error).sqrt().max(2.8));
         }
         if let Some(aim) = target.path_aim {
+            cap = cap.min(aim.future_cap);
             if aim.corner > 0.23 {
                 let corner_speed = (LATERAL_ACCEL * wheelbase * 1.5 / aim.corner).sqrt();
                 cap = cap.min(brake_speed(aim.remaining - wheelbase * 0.65, corner_speed));
@@ -328,7 +396,13 @@ impl Pilot {
         }
         // При сбросе газа физика уже включает рабочий тормоз. Зона нечувствительности не даёт
         // чередовать тормоз с полным газом на каждом шаге около расчётной скорости.
-        let pedal = if speed > cap + 0.65 || cap < 0.35 { 0.0 } else { ((cap - speed) * 0.5).clamp(0.06, 1.0) };
+        let pedal = if speed > cap + 0.65 || cap < 0.35 {
+            0.0
+        } else if !plan.reverse && cap >= target.cruise * 0.99 {
+            1.0
+        } else {
+            ((cap - speed) * 0.5).clamp(0.06, 1.0)
+        };
         input.throttle = if plan.reverse { -pedal } else { pedal };
         if !plan.reverse && plan.traffic.is_none() {
             let (start, since) = *self.progress.get_or_insert((pos, tick));
@@ -411,7 +485,7 @@ mod tests {
         let point = Vec3::Z * 40.0;
         let exit = point + Vec3::X * 25.0;
         let pos = Vec3::new(-3.0, 0.0, 39.0);
-        let aim = path_aim(pos, 10.0, Some(Vec3::ZERO), point, exit);
+        let aim = path_aim(pos, 10.0, Vec3::splat(2.0), &[Vec3::ZERO, point, exit], 1);
         assert!((aim.corner - std::f32::consts::FRAC_PI_2).abs() < 0.001);
         assert!(aim.point.x > 0.0 && aim.point.x < 2.0);
         assert!(!passed_path_point(pos - Vec3::Z * 5.0, Vec3::splat(2.0), Some(Vec3::ZERO), point, exit));
