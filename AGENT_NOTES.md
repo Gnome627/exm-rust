@@ -2438,6 +2438,11 @@ down --mouse 14.3 1878 38 up --mouse 14.6 1878 38 down --mouse 14.7 1878 38 up -
   точкой (последняя — точно), дошла — `GE_TARGET_REACHED`, стоит; `PlaceToEndOfPath` — в конец пути носом
   вдоль последнего отрезка; `SetCustomLinearVelocity` — скорость по курсу; `SetThrottle` чужой машины на
   своём управлении (`SetCustomControlEnabled`); `Remove` пустышки убирает её модель;
+  №432: авторские пути, назначенные во время катсцены, ведёт `CinematicPilot` по рулению оригинала.
+  Первая засада r1m1 (`ZASADA_1`): `FirstB_0` получает 25 м/с и путь `fun1_5road`, который проходит по
+  скале и дальше по воздуху. Проверка сцены без окна: `r1m1 --skip-intro --shot кадр.png --drive 9 --throttle 0
+  --lua-at 0.8 'TDeactivate("tr_Tutotial_Start")' --lua-at 2
+  'GetPlayerVehicle():SetGamePositionOnGround(CVector(3032,335,2430))'`.
 - въезд и выезд из города — та же катсцена (флаги 3, точки камеры пути города, взгляд на машину, 7 с,
   ждать), см. «Въезд в город».
 Проверка: `r1m1 --shot к.png --drive 76` (вступление: рассказчик до 69 с, потом 8 роликов с отцом до 162 с,
@@ -2451,8 +2456,7 @@ down --mouse 14.3 1878 38 up --mouse 14.6 1878 38 down --mouse 14.7 1878 38 up -
 ездой ждали бы 162 с вступления. Тесты `cinematic::tests`.
 Не сделано: портреты говорящих в панели (модели людей с анимацией) и анимация людей в катсценах
 (`SetNodeAction`, `SetNextForAnimation` принимаются и ничего не делают — этап 6), постэффекты катсцен (`CinemaFiltersUse`), отладка путей
-(`RenderDebugInfo`, правка точек из консоли), машина ИИ на внешнем пути не объезжает препятствия
-(`_CalcSteeringForce` с препятствиями — только у машин команд), текст прокрутки выровнен влево, а не по ширине.
+(`RenderDebugInfo`, правка точек из консоли), выравнивание текста прокрутки по ширине.
 
 Переезд между картами — **сделан** (16.10.2026; Lua — `script.rs` (`PassToMap`, `MsgManager:ShowMsgBox`,
 `Script::leave_map`, `enter_map`), реестр — `world.rs` (`take_passed`, `put_passed`, `load_after`), бой — `Drive::passage_frame`,
