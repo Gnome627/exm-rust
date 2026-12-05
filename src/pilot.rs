@@ -484,6 +484,78 @@ impl Pilot {
     }
 }
 
+/// Внешний путь в катсцене ведётся по сценарию. У оригинала `_CalcSteeringForce`
+/// на внешнем пути не добавляет отталкивание. Так сохраняется и прыжок Клопа
+/// в первой засаде: позицию в воздухе и начальную скорость задаёт скрипт.
+#[derive(Clone, Copy, Default)]
+pub enum CinematicPilot {
+    #[default]
+    Start,
+    Forward,
+    Reverse,
+    Brake,
+}
+
+impl CinematicPilot {
+    pub fn drive(&mut self, place: glam::Mat4, velocity: Vec3, size: Vec3, points: &[Vec3], index: &mut usize) -> Option<physics::Input> {
+        let pos = place.w_axis.truncate();
+        while let Some(&point) = points.get(*index) {
+            let following = points.get(*index + 1);
+            // `_GetNextPathPoint` за последней точкой берёт направление назад по отрезку.
+            let next = following.copied().unwrap_or_else(|| {
+                let previous = index.checked_sub(1).map_or(point, |i| points[i]);
+                point - (point - previous).normalize_or_zero()
+            });
+            let next = if point.distance_squared(next) < 0.0001 { point + Vec3::ONE } else { next };
+            if passed_point(pos, size, point, next, following.is_none()) {
+                *index += 1;
+                continue;
+            }
+
+            // `_CalcSteeringForceToPathPoint`: перед поворотом сбрасываем газ, сохраняя инерцию.
+            let to = flat(point - pos);
+            let corner = angle(to, flat(next - point)).abs();
+            let speed_squared = velocity.length_squared();
+            let braking = corner * speed_squared * 0.025_484_2;
+            let force = if corner <= 0.157_079_64 || braking <= to.length() {
+                to.normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            };
+            let local = place.inverse().transform_vector3(force);
+            let course = if force == Vec3::ZERO { 0.0 } else { local.z.clamp(-0.999_999, 0.999_999).acos().copysign(local.x) };
+            let abs = course.abs();
+            let forward = place.z_axis.truncate().dot(velocity);
+            *self = if abs < 2.513_274 && forward > 0.0 && speed_squared > 8.333_334_f32.powi(2) {
+                Self::Forward
+            } else {
+                match *self {
+                    Self::Start if abs >= std::f32::consts::FRAC_PI_2 => Self::Reverse,
+                    Self::Start => Self::Forward,
+                    Self::Reverse if abs < 0.942_477_9 => Self::Brake,
+                    Self::Brake if speed_squared < 1.0 => Self::Forward,
+                    Self::Forward if abs > 1.884_955_8 => Self::Reverse,
+                    state => state,
+                }
+            };
+            return Some(self.pedals(course, force));
+        }
+        None
+    }
+
+    fn pedals(&self, course: f32, force: Vec3) -> physics::Input {
+        let (throttle, steer) = match self {
+            Self::Forward => {
+                let steer = (course / std::f32::consts::FRAC_PI_6).clamp(-1.0, 1.0);
+                (force.length_squared() * (1.0 - steer.abs() * 0.675), steer)
+            }
+            Self::Reverse => (-force.length(), -1.0_f32.copysign(course)),
+            _ => (0.0, 0.0),
+        };
+        physics::Input { throttle, steer, auto_brake: true, ..Default::default() }
+    }
+}
+
 /// Точка пройдена (`_bPassedPathPoint`): машина в круге проверки и за линией поперёк пути.
 pub fn passed_point(pos: Vec3, size: Vec3, point: Vec3, next: Vec3, precisely: bool) -> bool {
     let angle = if point.distance_squared(next) < 0.0001 {
