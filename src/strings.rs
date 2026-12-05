@@ -87,6 +87,8 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("game.day_cycle", "Динамическая смена времени суток"),
     ("game.day_smooth", "Постоянная смена времени суток"),
     ("game.weather_change", "Смена погоды"),
+    ("game.gravity", "Гравитация"),
+    ("game.gravity_original", "Оригинал"),
     ("game.deform", "Деформация машин: {v}%"),
     ("sound.gear_volume", "Звук передач: {v}%"),
     ("sound.device", "Устройство вывода"),

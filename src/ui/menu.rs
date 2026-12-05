@@ -793,6 +793,7 @@ impl Menu {
             menu.add_day_cycle_row(p);
             menu.add_fov_row(p);
             menu.add_deform_row(p);
+            menu.add_gravity_row(p);
         }
         if let (Some(sound), Some(game_page)) = (pages[1], pages[3]) {
             menu.add_gear_sound_row(sound, game_page);
@@ -1322,6 +1323,25 @@ impl Menu {
                 }
                 self.ui.add(w, page);
             }
+        }
+    }
+
+    /// Выпадающий список под деформацией машин, оформленный как выбор сложности.
+    fn add_gravity_row(&mut self, page: usize) {
+        let [Some(difficulty), Some(replies), Some(help), Some(deform)] =
+            ["lblGameDifficulty", "lblNumReplies", "lblAutoHelp", "lblDeform"].map(|name| self.ui.find(page, name)) else { return };
+        let y = |id: usize| self.ui.wnds[id].bounds.y;
+        let dy = y(deform) + (y(help) - y(replies)) - y(difficulty);
+        for (from, name) in [("cbGameDifficulty", "cbGravity"), ("emboss_cbGameDifficulty", "emboss_cbGravity"), ("lblGameDifficulty", "lblGravity")] {
+            let Some(src) = self.ui.find(page, from) else { continue };
+            let mut wnd = self.ui.wnds[src].clone();
+            (wnd.name, wnd.children) = (name.into(), Vec::new());
+            wnd.attrs.remove("id");
+            wnd.bounds.y += dy;
+            if name == "lblGravity" {
+                wnd.caption = tr("game.gravity").into();
+            }
+            self.ui.add(wnd, page);
         }
     }
 
@@ -1936,6 +1956,8 @@ impl Menu {
             3 => {
                 let names = self.level_names.clone();
                 self.set_combo(self.page_child(3, "cbGameDifficulty"), names, s.difficulty);
+                let gravity = vec!["ComRem".into(), tr("game.gravity_original").into()];
+                self.set_combo(self.page_child(3, "cbGravity"), gravity, usize::from(s.gravity == crate::physics::Gravity::Original));
                 self.set_slider(self.page_child(3, "sliderNumReplies"), 0, 100, (s.replies * 100.0).round() as i32);
                 self.set_check(self.page_child(3, "checkAutoHelp"), s.autohelp);
                 self.update_day_rows();
@@ -2578,6 +2600,10 @@ impl Menu {
             // `GameOptionsWnd::ApplyGameDifficulty`.
             "cbGameDifficulty" => {
                 self.settings.difficulty = i;
+                self.acts.push(Act::Settings);
+            }
+            "cbGravity" => {
+                self.settings.gravity = if i == 1 { crate::physics::Gravity::Original } else { crate::physics::Gravity::ComRem };
                 self.acts.push(Act::Settings);
             }
             "cbGameMode" => self.update_new_game(),
@@ -4678,6 +4704,34 @@ mod tests {
         click(&mut m, &game, check);
         assert!(m.ui.wnds[smooth].style & WS_DISABLE == 0);
         let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    #[test]
+    fn game_page_gravity_combo_applies_selection() {
+        use crate::physics::Gravity;
+        let (game, mut m) = menu();
+        m.settings.gravity = Gravity::default();
+        m.start_game();
+        m.open_game_menu(&game, "main");
+        let options = m.widgets.iter().find(|(_, w)| w.id == 108).map(|(&i, _)| i).expect("«Настройки»");
+        click(&mut m, &game, options);
+        let tab = find(&m, Top::Options, "tabBtnGame");
+        click(&mut m, &game, tab);
+        let cb = m.page_child(3, "cbGravity").unwrap();
+        let label = m.page_child(3, "lblGravity").unwrap();
+        assert_eq!(m.ui.wnds[label].caption, "Гравитация");
+        let Kind::Combo(c) = &m.widgets[&cb].kind else { panic!("нет списка") };
+        assert_eq!(c.sel, 0);
+        assert_eq!(c.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(), ["ComRem", "Оригинал"]);
+        m.take_acts();
+        click(&mut m, &game, cb);
+        let Kind::Combo(c) = &m.widgets[&cb].kind else { unreachable!() };
+        let (_, list, item_h) = c.geom(&m.ui).expect("список открыт");
+        let y = list.y + m.ui.pane_bar_used("PaneComboBox", 0) + 1.5 * item_h;
+        m.mouse(&game, list.x + 20.0, y, "down", 0.0);
+        m.mouse(&game, list.x + 20.0, y, "up", 0.0);
+        assert_eq!(m.settings.gravity, Gravity::Original);
+        assert_eq!(m.take_acts(), vec![Act::Settings]);
     }
 
     /// Вкладка «Игра»: строка угла обзора (issue #67) под «сменой суток», по умолчанию `fov` оригинала (90),

@@ -41,6 +41,24 @@ use rapier3d::prelude::*;
 pub use rapier3d::prelude::{ColliderHandle, ImpulseJointHandle, RigidBodyHandle};
 
 pub const STEP: f32 = 1.0 / 60.0;
+const ORIGINAL_GRAVITY: f32 = 9.81;
+
+/// Решение пользователя 05.12.2026: ComRem удваивает ускорение свободного падения.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gravity {
+    #[default]
+    ComRem,
+    Original,
+}
+
+impl Gravity {
+    pub fn acceleration(self) -> f32 {
+        match self {
+            Self::ComRem => 2.0 * ORIGINAL_GRAVITY,
+            Self::Original => ORIGINAL_GRAVITY,
+        }
+    }
+}
 /// Массы в прототипах заданы в условных единицах оригинала; во столько раз они легче килограммов.
 const MASS_SCALE: f32 = 10.0;
 /// Днище корпуса для столкновений — на столько радиусов колеса выше оси. Ниже работают только
@@ -750,7 +768,7 @@ impl Physics {
         let mut params = IntegrationParameters::default();
         params.dt = STEP;
         Self {
-            gravity: Vector3::new(0.0, -9.81, 0.0),
+            gravity: Vector3::new(0.0, -ORIGINAL_GRAVITY, 0.0),
             params,
             pipeline: PhysicsPipeline::new(),
             islands: IslandManager::new(),
@@ -1390,7 +1408,7 @@ impl Physics {
             activation.normalized_linear_threshold = RigidBodyActivation::default_normalized_linear_threshold();
             activation.angular_threshold = RigidBodyActivation::default_angular_threshold();
         }
-        let impulse = car.mass * throw_coeff * 9.81 * STEP;
+        let impulse = car.mass * throw_coeff * ORIGINAL_GRAVITY * STEP;
         self.bodies[car.body].apply_impulse(Vector3::new(0.0, impulse, 0.0), true);
     }
 
@@ -3345,6 +3363,71 @@ impl Physics {
         }
     }
 
+    pub fn set_gravity(&mut self, mode: Gravity) {
+        let y = -mode.acceleration();
+        if self.gravity.y == y {
+            return;
+        }
+        self.gravity.y = y;
+        if mode == Gravity::Original {
+            for (&body, wheels) in &self.car_wheels {
+                self.bodies[body].set_gravity_scale(1.0, false);
+                for wheel in wheels.iter().flatten() {
+                    self.bodies[wheel.body].set_gravity_scale(1.0, false);
+                }
+            }
+        }
+    }
+
+    pub fn gravity(&self) -> f32 {
+        -self.gravity.y
+    }
+
+    /// Сохраняем вес на опирающихся колёсах, чтобы при ComRem пружины не проседали сильнее.
+    /// В воздухе весь узел падает с ускорением мира. Параметры шарниров берутся из прототипов.
+    fn supported_gravity_scale(narrow: &NarrowPhase, wheels: &[Option<WheelBody>]) -> f32 {
+        let supported = wheels.iter().flatten().any(|wheel| {
+            narrow.contact_pairs_with(wheel.collider).any(|pair| {
+                let sign = if pair.collider2 == wheel.collider { 1.0 } else { -1.0 };
+                pair.has_any_active_contact && pair.manifolds.iter().any(|m| {
+                    // Нормаль к колесу направлена вверх на опоре. Стены и потолки не держат подвеску.
+                    sign * m.data.normal.y > 0.5 && !m.data.solver_contacts.is_empty()
+                })
+            })
+        });
+        if supported { 0.5 } else { 1.0 }
+    }
+
+    pub fn car_gravity(&self, car: &Car) -> f32 {
+        let g = self.gravity();
+        if g == ORIGINAL_GRAVITY {
+            return g;
+        }
+        g * self.car_wheels.get(&car.body).map_or(1.0, |wheels| Self::supported_gravity_scale(&self.narrow, wheels))
+    }
+
+    /// Rapier пишет последнюю скорость связи в generalized_velocity, а в тела — с предпоследнего подшага.
+    /// В свободном полёте переносим итоговую вертикальную скорость, иначе `sync_wheel_joints` на следующем
+    /// шаге отбросит часть ускорения падения. Одинаковая поправка всех тел сохраняет скорости хода подвески.
+    fn finish_car_fall(&mut self, ram: &Ram) {
+        let Some(wheels) = self.car_wheels.get(&ram.body) else { return };
+        let Some(link) = self.multibody_joints.rigid_body_link(ram.body).filter(|link| link.id == 0) else { return };
+        let body = &self.bodies[ram.body];
+        let touches = |c| self.narrow.contact_pairs_with(c).any(|pair| pair.has_any_active_contact);
+        if !body.is_dynamic() || !body.is_enabled() || body.is_sleeping()
+            || wheels.iter().flatten().any(|w| touches(w.collider)) || body.colliders().iter().copied().any(touches)
+        {
+            return;
+        }
+        let Some(multibody) = self.multibody_joints.get_multibody(link.multibody) else { return };
+        let Some(&solved_y) = multibody.generalized_velocity().as_slice().get(1) else { return };
+        let delta = solved_y - body.linvel().y;
+        for b in std::iter::once(ram.body).chain(wheels.iter().flatten().map(|w| w.body)) {
+            let body = &mut self.bodies[b];
+            body.set_linvel(*body.linvel() + Vector3::new(0.0, delta, 0.0), false);
+        }
+    }
+
     /// Шаг мира и разбор того, что сбили машины (игроки и ИИ). Первые `players` из `rams` — машины игроков.
     fn advance(&mut self, rams: &[Ram], players: usize) {
         static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3363,6 +3446,18 @@ impl Physics {
             }
         };
         self.sync_wheel_joints();
+        if self.gravity() != ORIGINAL_GRAVITY {
+            for (&body, wheels) in &self.car_wheels {
+                if !self.bodies[body].is_dynamic() || !self.bodies[body].is_enabled() {
+                    continue;
+                }
+                let scale = Self::supported_gravity_scale(&self.narrow, wheels);
+                self.bodies[body].set_gravity_scale(scale, false);
+                for wheel in wheels.iter().flatten() {
+                    self.bodies[wheel.body].set_gravity_scale(scale, false);
+                }
+            }
+        }
         let t = std::time::Instant::now();
         self.pipeline.step(
             &self.gravity,
@@ -3379,6 +3474,9 @@ impl Physics {
             &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, passable: &self.passable, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
             &(),
         );
+        for ram in rams {
+            self.finish_car_fall(ram);
+        }
         // `EXM_DEBUG_RAPIER`: стадии долгого шага rapier (широкая и узкая фаза, решатель, CCD).
         if debug_stages && (t.elapsed().as_secs_f64() > 0.010 || self.advances == 300) {
             println!("долгий шаг rapier {:.1} мс (шаг {}): {}", t.elapsed().as_secs_f64() * 1000.0, self.advances, self.pipeline.counters);
@@ -3768,6 +3866,41 @@ fn solid_mesh_flags(points: &[Point3<f32>], triangles: &[[u32; 3]]) -> TriMeshFl
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gravity_modes_change_free_fall_without_changing_suspension_sag() {
+        use super::*;
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        for prototype in ["Sml301", "MolokovozTrailer"] {
+            let spec = crate::vehicle::build(&game, prototype).unwrap();
+            let run = |mode: Gravity| {
+                let mut world = Physics::new(&terrain);
+                world.set_gravity(mode);
+                let mut car = world.add_car(&spec, Vec3::new(100.0, 10.0, 100.0), Quat::IDENTITY);
+                let body = world.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(120.0, 10.0, 100.0)).additional_mass(1.0));
+                world.step(&mut [], &mut [&mut car]);
+                let car_accel = -world.car_velocity(&car).y / STEP;
+                let body_accel = -world.bodies[body].linvel().y / STEP;
+                assert!((car_accel - mode.acceleration()).abs() < 0.05, "{prototype} {mode:?}: {car_accel}");
+                assert!((body_accel - mode.acceleration()).abs() < 0.05, "{mode:?}: {body_accel}");
+                for _ in 0..360 {
+                    world.step(&mut [], &mut [&mut car]);
+                }
+                assert_eq!(world.car_gravity(&car), ORIGINAL_GRAVITY);
+                let rest = (world.car_transform(&car).w_axis.y, world.wheel_rise(&car, &world.wheel_transforms(&car)));
+                world.set_gravity(Gravity::Original);
+                assert_eq!(world.bodies[car.body].gravity_scale(), 1.0);
+                assert!(world.wheel_bodies(car.body).iter().all(|&w| world.bodies[w].gravity_scale() == 1.0));
+                eprintln!("{prototype} {mode:?}: a={car_accel:.3}, h={:.4}, suspension={:?}", rest.0, rest.1);
+                rest
+            };
+            let (comrem_height, comrem_rise) = run(Gravity::ComRem);
+            let (original_height, original_rise) = run(Gravity::Original);
+            assert!((comrem_height - original_height).abs() < 0.005, "{prototype}");
+            assert!(comrem_rise.iter().zip(original_rise).all(|(comrem, original)| (comrem - original).abs() < 0.005), "{prototype}");
+        }
+    }
+
     /// №280: луч с NaN или нулевым направлением parry роняет паникой в `clip_aabb_line`; лучи физики его пропускают.
     #[test]
     fn bad_rays_find_nothing_instead_of_panicking() {
