@@ -199,7 +199,8 @@ impl Physics {
         let mass = car.game_mass;
         if mass <= 0.0 { return; }
         let (mu,resistance) = if self.soil_side == 0 { (1.0,0.0) } else { self.soil[self.soil_index(ground.x,ground.z)] };
-        let gravity = Vec3::new(self.gravity.x,self.gravity.y,self.gravity.z) * mass;
+        // Дальняя машина ведётся по поверхности без прыжков, как машина с опорой на колёса.
+        let gravity = Vec3::NEG_Y * (super::ORIGINAL_GRAVITY * mass);
         let slope = gravity - up * gravity.dot(up);
         let reaction = (gravity-slope).length();
         let service_brake = car.is_braking();

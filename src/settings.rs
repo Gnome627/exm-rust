@@ -17,6 +17,7 @@
 
 use crate::formats::xml;
 use crate::game::Game;
+use crate::physics::Gravity;
 use std::path::{Path, PathBuf};
 
 /// Пределы ползунка угла обзора (`Settings::fov`), градусы по горизонтали.
@@ -40,6 +41,8 @@ pub struct Settings {
     pub graphics: crate::graphics::Graphics,
     /// `PP_DIFFICULTY_LEVEL`: номер уровня в `DifficultyLevels`.
     pub difficulty: usize,
+    /// `EXM_GRAVITY`: ускорение свободного падения, выбор в настройках игры.
+    pub gravity: Gravity,
     /// `PP_MOUSE_SENSITIVITY` (в пределах `mouseMinSensitivity…mouseMaxSensitivity`), `PP_MOUSE_XAXIS_FLIP`,
     /// `PP_MOUSE_YAXIS_FLIP`.
     pub mouse_sensitivity: f32,
@@ -383,6 +386,7 @@ impl Settings {
             speech: num("snd_2dVolume", 100.0) as i32,
             graphics: crate::graphics::Graphics { brightness: num("gammaGamma", 0.5).clamp(0.0, 1.0), bloom: num("g_postEffectBloom", 2.0).clamp(0.0, 2.0) as u32, ..Default::default() },
             difficulty: 1,
+            gravity: Gravity::default(),
             mouse_sensitivity: 0.5,
             flip_x: false,
             flip_y: false,
@@ -426,6 +430,7 @@ impl Settings {
         self.day_cycle = true;
         self.day_smooth = true;
         self.weather_change = true;
+        self.gravity = Gravity::default();
         (self.coop_teleport, self.coop_triggers) = (true, true);
         (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(root, profile)) {
@@ -462,6 +467,7 @@ impl Settings {
             "EXM_DAY_CYCLE" => self.day_cycle = b,
             "EXM_DAY_SMOOTH" => self.day_smooth = b,
             "EXM_WEATHER_CHANGE" => self.weather_change = b,
+            "EXM_GRAVITY" => self.gravity = if v.trim().eq_ignore_ascii_case("original") { Gravity::Original } else { Gravity::ComRem },
             "exm_fov" => self.fov = f.unwrap_or(self.fov),
             "exm_deform" => self.deform = b,
             "exm_deform_power" => self.deform_power = f.map_or(self.deform_power, |x| x.max(0.0) as u32),
@@ -563,6 +569,7 @@ impl Settings {
             ("EXM_DAY_CYCLE".into(), (self.day_cycle as u8).to_string()),
             ("EXM_DAY_SMOOTH".into(), (self.day_smooth as u8).to_string()),
             ("EXM_WEATHER_CHANGE".into(), (self.weather_change as u8).to_string()),
+            ("EXM_GRAVITY".into(), match self.gravity { Gravity::ComRem => "comrem", Gravity::Original => "original" }.into()),
             ("EXM_COOP_TELEPORT".into(), (self.coop_teleport as u8).to_string()),
             ("EXM_COOP_TRIGGERS".into(), (self.coop_triggers as u8).to_string()),
             ("EXM_COOP_MODE".into(), self.coop_mode.to_string()),
@@ -706,6 +713,8 @@ mod tests {
         assert_eq!(s.graphics.lighting, crate::graphics::Lighting::Enhanced);
         // Запись и чтение — во временной папке, не в корне игры.
         let tmp = temp("roundtrip");
+        s.apply_param("EXM_GRAVITY", "original");
+        assert_eq!(s.gravity, Gravity::Original);
         // Поля кооператива: кириллица и кавычки в нике и пароле переживают запись (файл — UTF-8).
         s.coop_mode = 2;
         // Смена времени суток (динамическая и постоянная) и смена погоды по умолчанию включены (№299); выключенные
@@ -737,6 +746,8 @@ mod tests {
         back.load_profile(&game, &tmp, "Тест");
         back.clamp(&game);
         assert_eq!(back, s);
+        back.load_profile(&game, &tmp, "Новый");
+        assert_eq!(back.gravity, Gravity::ComRem);
         // Удаление — вся папка профиля.
         delete_profile(&tmp, "Тест").expect("удаление");
         assert!(profiles_in(&tmp).is_empty() && !tmp.join("data/profiles/Тест").exists());
