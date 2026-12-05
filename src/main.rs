@@ -5,7 +5,7 @@
 
 /// Подпись релиза (главное меню, консоль). Номер меняется с каждым обновлением: в альфе минорное — четвёртое число,
 /// мажорное — третье; в бете мажорное — второе, минорное — третье; релиз — 1.0, минорные — второе число.
-pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.20.9";
+pub const RELEASE: &str = "Ex Machina on Rust build alpha v 0.0.20.10";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -730,6 +730,7 @@ fn main() -> Result<()> {
     // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
     let settings = settings::Settings::load(&game);
     game.difficulty.set(settings.difficulty);
+    game.set_gravity(settings.gravity);
     if args.menu {
         args.map = main_menu_level(&game);
         // Главное меню в прогоне живёт скриптами карты: без `--drive` — полсекунды.
@@ -1222,7 +1223,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 print_difficulty(game);
                             }
                             ui::menu::Act::Quit => quit = true,
-                            ui::menu::Act::Settings => game.difficulty.set(menu.settings.difficulty),
+                            ui::menu::Act::Settings => {
+                                game.difficulty.set(menu.settings.difficulty);
+                                game.set_gravity(menu.settings.gravity);
+                            }
                             ui::menu::Act::Save { folder, name } => {
                                 let root = game.root.clone();
                                 if let Err(e) = save_now(game, &root, menu.profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, &folder, &name) {
@@ -2585,6 +2589,7 @@ impl App {
                 ui::menu::Act::Settings => {
                     if let Some(m) = self.menu.as_ref() {
                         self.game.difficulty.set(m.settings.difficulty);
+                        self.game.set_gravity(m.settings.gravity);
                         if let Some(a) = self.audio.as_mut() {
                             a.apply_volumes(&self.game, &m.settings);
                         }

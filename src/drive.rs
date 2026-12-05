@@ -119,7 +119,6 @@ const SHELL_LIFE: f32 = 100.0;
 /// Захват цели ракетами срывается, когда цель уходит от прицела дальше этого угла. В оригинале
 /// это область экрана `UnlockRegion` (422 из 1024 точек) — здесь её угловой размер.
 const UNLOCK_ANGLE: f32 = 0.6;
-const GRAVITY: f32 = 9.81;
 
 /// Дистанция камеры по умолчанию и скорость, с которой она меняется (как в оригинале).
 const CAMERA_DISTANCE: f32 = 25.0;
@@ -306,13 +305,13 @@ impl Gun {
 
     /// Довернуть орудие к точке мира со своей скоростью; `owner` — положение носителя
     /// (`Gun::_GetOffsetAngles`). Миномёт целится по навесной траектории.
-    fn aim_at(&mut self, owner: Mat4, point: Vec3) {
+    fn aim_at(&mut self, owner: Mat4, point: Vec3, gravity: f32) {
         let g = &self.spec;
         let (left, right, low, high) = (g.left_stop, g.right_stop, g.low_stop, g.high_stop);
         let mut point = point;
         if g.kind == GunKind::Mortar && g.initial_velocity > 0.0 {
             let from = self.barrel(owner).w_axis.truncate();
-            let dir = mortar_direction(self.fire_dir(owner), from, point, g.initial_velocity, low, high);
+            let dir = mortar_direction(self.fire_dir(owner), from, point, g.initial_velocity, low, high, gravity);
             point = from + dir * 1000.0;
         }
         let to = ((owner * Mat4::from_translation(self.shift) * g.mount).inverse().transform_point3(point) - g.barrel_at).normalize_or(Vec3::Z);
@@ -470,19 +469,19 @@ fn quat_from_matrix(m: Mat3) -> [f32; 4] {
 /// Куда смотреть миномёту, чтобы мина со скоростью `speed` упала в `to`
 /// (`Mortar::GetMortarDirection`): из настильной и навесной траекторий берётся более пологая,
 /// до которой ствол достаёт; без решения орудие остаётся как было.
-fn mortar_direction(current: Vec3, from: Vec3, to: Vec3, speed: f32, low: f32, high: f32) -> Vec3 {
+fn mortar_direction(current: Vec3, from: Vec3, to: Vec3, speed: f32, low: f32, high: f32, gravity: f32) -> Vec3 {
     let d = to - from;
     let flat = d.x.hypot(d.z);
     let phi = d.x.atan2(d.z);
-    let b = d.y * GRAVITY - speed * speed;
-    let disc = b * b - d.length_squared() * GRAVITY * GRAVITY;
+    let b = d.y * gravity - speed * speed;
+    let disc = b * b - d.length_squared() * gravity * gravity;
     if disc < 0.0 {
         return current;
     }
     let dir = |theta: f32| Vec3::new(phi.sin() * theta.cos(), theta.sin(), phi.cos() * theta.cos());
     let miss = |theta: f32, time: f32| {
         let v = dir(theta) * speed;
-        (Vec3::new(v.x * time, (v.y - time * GRAVITY * 0.5) * time, v.z * time) - d).length()
+        (Vec3::new(v.x * time, (v.y - time * gravity * 0.5) * time, v.z * time) - d).length()
     };
     let solve = |time_sq: f32| {
         let time = (time_sq >= 0.0).then(|| time_sq.sqrt())?;
@@ -493,7 +492,7 @@ fn mortar_direction(current: Vec3, from: Vec3, to: Vec3, speed: f32, low: f32, h
         }
         (miss(theta, time) <= 5.0).then_some(theta)
     };
-    let k = 2.0 / (GRAVITY * GRAVITY);
+    let k = 2.0 / (gravity * gravity);
     let mut angles: Vec<f32> = [solve((disc.sqrt() - b) * k), solve((-b - disc.sqrt()) * k)].into_iter().flatten().collect();
     angles.sort_by(f32::total_cmp);
     match angles.iter().find(|a| (low..=high).contains(*a)).or(angles.first()) {
@@ -2319,7 +2318,7 @@ enum Flight {
     /// Ракета без топлива: просто падает.
     Falling { velocity: Vec3 },
     /// Мина миномёта: дуга из точки пуска (`Mortar::GetMortarShellPosition`).
-    Mortar { from: Vec3, velocity: Vec3 },
+    Mortar { from: Vec3, velocity: Vec3, gravity: f32 },
     /// Плазма: прямо, с разгоном.
     Plasma,
     /// Мина (`Mine::Update`): падает сама до земли, лежит на половине `Size.z` прототипа над ней; `age` — `m_TL`.
@@ -2909,6 +2908,7 @@ impl Drive {
             vehicle::VehicleSpec { mass_size: Vec3::ONE, ..Default::default() }
         };
         let mut physics = physics::Physics::new(&level.terrain);
+        physics.set_gravity(game.gravity());
         physics.impact_min_speed = 1.0_f32.min(game.config_f32("ai_min_hit_velocity", 40.0) / 3.6);
         let solids = physics.add_statics(game, level);
         // Ломаемые объекты, севшие на землю при постановке, — модель туда же.
@@ -5216,11 +5216,12 @@ impl Drive {
                 // Цель ИИ (`Gun::SetTargetId`): по ней наводятся ракеты.
                 Who::Other(_) => gate.and_then(|g| g.1),
             };
+            let gravity = self.physics.gravity();
             let gun = self.gun_mut(who, index);
             gun.step();
             gun.update_node_action();
             if let Some(point) = aim {
-                gun.aim_at(owner, point);
+                gun.aim_at(owner, point, gravity);
             }
             let mut trigger = firing;
             match kind {
@@ -5354,7 +5355,7 @@ impl Drive {
                     let drift = owner_velocity;
                     self.projectiles.push(flying(Flight::Rocket { target, radius: spec.shell.turning_radius, launch_dir: dir, circles: 0, angle_limit: spec.angle_limit, drift }, 0.0, spec.shell.fly_time));
                 }
-                GunKind::Mortar => self.projectiles.push(flying(Flight::Mortar { from, velocity: dir * spec.initial_velocity }, spec.initial_velocity, spec.shell.fly_time)),
+                GunKind::Mortar => self.projectiles.push(flying(Flight::Mortar { from, velocity: dir * spec.initial_velocity, gravity }, spec.initial_velocity, spec.shell.fly_time)),
                 // Сгусток стартует со скоростью машины и разгоняется сам.
                 GunKind::Plasma => self.projectiles.push(flying(Flight::Plasma, owner_velocity.length(), spec.shell.fly_time)),
                 GunKind::Thunderbolt => {
@@ -5676,6 +5677,7 @@ impl Drive {
     /// проскочит сквозь тонкую преграду.
     fn fly(&mut self, game: &Game, level: &Level) {
         let dt = physics::STEP;
+        let gravity = self.physics.gravity();
         let mut flying = std::mem::take(&mut self.projectiles);
         flying.retain_mut(|p| {
             p.age += dt;
@@ -5723,7 +5725,7 @@ impl Drive {
                     }
                 }
                 Flight::Falling { velocity } => {
-                    velocity.y -= GRAVITY * dt;
+                    velocity.y -= gravity * dt;
                     next = p.pos + *velocity * dt;
                     p.dir = velocity.normalize_or(p.dir);
                     if p.age > p.fly_time + SHELL_LIFE {
@@ -5731,12 +5733,12 @@ impl Drive {
                         return false;
                     }
                 }
-                Flight::Mortar { from, velocity } => {
+                Flight::Mortar { from, velocity, gravity } => {
                     if p.age >= p.fly_time {
                         self.retire(p);
                         return false;
                     }
-                    next = *from + Vec3::new(velocity.x * p.age, (velocity.y - p.age * GRAVITY * 0.5) * p.age, velocity.z * p.age);
+                    next = *from + Vec3::new(velocity.x * p.age, (velocity.y - p.age * *gravity * 0.5) * p.age, velocity.z * p.age);
                     p.dir = (next - p.pos).normalize_or(p.dir);
                 }
                 Flight::Plasma => {
@@ -5762,7 +5764,7 @@ impl Drive {
                         self.retire(p);
                         return false;
                     }
-                    *y_velocity -= GRAVITY * dt;
+                    *y_velocity -= gravity * dt;
                     p.pos.y += *y_velocity * dt;
                     let ground = self.physics.ground_for_vehicle(p.pos.x, p.pos.z).unwrap_or_else(|| level.terrain.height(p.pos.x, p.pos.z));
                     if ground + *rest > p.pos.y {
@@ -8474,6 +8476,7 @@ impl Drive {
     }
 
     pub fn step(&mut self, game: &Game, level: &Level) {
+        self.physics.set_gravity(game.gravity());
         self.exit_shield = (self.exit_shield - physics::STEP).max(0.0);
         if let Some(s) = self.script.as_ref().filter(|_| self.net.is_some()) {
             s.shared.borrow_mut().remote_triggers = self.coop_triggers;
@@ -8521,7 +8524,7 @@ impl Drive {
         }
         // `IM_CAR_TURNTOWHEELS` → `SetTurningToGroundForceAndTorque((1,0,0), (0,1,0), 0)`: сила вверх 5/6 веса.
         if self.turn_to_wheels && !self.player.dead {
-            let lift = Vec3::Y * (self.physics.car_mass(&self.player.car) * 9.81 * 0.833_333_3);
+            let lift = Vec3::Y * (self.physics.car_mass(&self.player.car) * self.physics.car_gravity(&self.player.car) * 0.833_333_3);
             self.physics.force_car_at(self.player.car.body(), lift, Vec3::ZERO);
         }
         // По пути машину ведёт ИИ, в городе она стоит, в катсцене держит педали.

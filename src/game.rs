@@ -1,9 +1,11 @@
 //! Установка игры: корень с папкой `data` и общие реестры, не зависящие от карты.
 
 use crate::formats::xml;
+use crate::physics::Gravity;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Game {
     /// Папка, в которой лежит `data`.
@@ -31,6 +33,7 @@ pub struct Game {
     relations: Relations,
     /// Уровни сложности из `globalproperties.xml` и выбранный.
     pub difficulty: Difficulty,
+    original_gravity: AtomicBool,
     /// `DeathProperties` из `globalproperties.xml`: как разлетается убитая машина.
     pub death: DeathProps,
     /// `Articles DefaultRegenerationTime` из `globalproperties.xml`: период пополнения товара города.
@@ -80,6 +83,14 @@ pub fn read_config(root: &std::path::Path) -> HashMap<String, String> {
 }
 
 impl Game {
+    pub fn gravity(&self) -> Gravity {
+        if self.original_gravity.load(Ordering::Relaxed) { Gravity::Original } else { Gravity::ComRem }
+    }
+
+    pub fn set_gravity(&self, gravity: Gravity) {
+        self.original_gravity.store(gravity == Gravity::Original, Ordering::Relaxed);
+    }
+
     /// Найти корень: явный путь, иначе текущая папка и папка exe с их родителями.
     pub fn locate(explicit: Option<&Path>) -> Result<PathBuf> {
         let mut starts: Vec<PathBuf> = Vec::new();
@@ -176,7 +187,7 @@ impl Game {
         for n in rest {
             lower_names.entry(n.to_ascii_lowercase()).or_insert_with(|| n.clone());
         }
-        Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, lower_names, order, order_ids, textures, relations, difficulty, death, article_period, config })
+        Ok(Self { root, models, looks, skin_counts: Default::default(), prototypes, lower_names, order, order_ids, textures, relations, difficulty, original_gravity: AtomicBool::new(false), death, article_period, config })
     }
 
     /// Путь из данных игры (`data\models\x.gam`) в путь на диске.
