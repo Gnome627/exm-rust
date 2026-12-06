@@ -145,6 +145,31 @@ trigger:Deactivate()
 "#))
 }
 
+/// Исходные опечатки стройки Booster Mod на r1m2: пропущенные запятые и номера квестов r1m1.
+fn booster_construction_script(name: &str, script: &str) -> Option<String> {
+    let (old, new) = match name {
+        "SinPlace" | "Trigged_ConstructionPlace01" => (
+            "Quaternion(0.0000 -0.6868 0.0000 0.7269)",
+            "Quaternion(0.0000, -0.6868, 0.0000, 0.7269)",
+        ),
+        "Trigged_ConstructionPlace06" | "Trigged_ConstructionPlace07" => (
+            "CVector(2321.413 0.000 1989.853)", "CVector(2321.413, 0.000, 1989.853)",
+        ),
+        "Trigged_ConstructionPlace11" => (
+            "CompleteQuest( \"r1m1_Construct_Quest1\" )", "CompleteQuest( \"r1m2_Construct_Quest1\" )",
+        ),
+        _ => return None,
+    };
+    script.contains(old).then(|| {
+        let fixed = script.replace(old, new);
+        if name == "Trigged_ConstructionPlace11" {
+            fixed.replace("TakeQuest( \"r1m1_Construct_Quest2\" )", "TakeQuest( \"r1m2_Construct_Quest2\" )")
+        } else {
+            fixed
+        }
+    })
+}
+
 /// Скрипт триггера пересаживает игрока (без закомментированного `--`).
 fn swaps_player(script: &str) -> bool {
     script.lines().map(|l| l.split("--").next().unwrap_or("")).any(|l| l.contains("g_Player:AddChild") || l.contains("AddPlayerNewVehicle") || l.contains("CapturePlayerVehicle"))
@@ -225,6 +250,8 @@ pub struct Shared {
     /// `Location::m_timeForNextCheck` и `m_numFramesPassed`: сколько ещё до проверки въезда и выезда (с) и сколько
     /// кадров локация проверялась.
     pub location_checks: HashMap<i32, (f32, u32)>,
+    /// Штатный триггер стройки Booster Mod ждёт молоковоз союзной группировки в STRCKcoord.
+    booster_escort: bool,
     /// Шагов скриптов со временем (`dt > 0`) с начала карты: главное меню держит экран чёрным, пока скрипт не успел
     /// начать облёт (`Drive::menu_intro_pending`).
     pub world_steps: u32,
@@ -2957,6 +2984,7 @@ impl Script {
             conditional_closing: Default::default(),
             location_timeouts: Default::default(),
             location_checks: Default::default(),
+            booster_escort: false,
             world_steps: 0,
             time_scale: 1.0,
             time_scales: [0.0, 1.0, 2.0],
@@ -3032,6 +3060,7 @@ impl Script {
     /// дважды), игрок для скриптов (`InitPlayer` из `server.lua` заводит `g_Player`), ИИ команд.
     /// Ход триггеров посещённой карты и сейва ложится потом (`apply_saved_triggers`).
     fn load_map_scripts(&mut self, map_dir: &Path) {
+        self.shared.borrow_mut().booster_escort = false;
         for f in ["triggers.xml", "cinematriggers.xml"] {
             self.load_triggers(&crate::level::map_file(map_dir, f));
         }
@@ -3144,6 +3173,15 @@ impl Script {
                     };
                 }
                 let _ = vars.set(t.entity, table);
+            }
+        }
+        // В старом сейве триггер прибытия выключен из-за ошибки Lua, а проверка дистанции ещё идёт.
+        if sh.booster_escort
+            && sh.world.find("STRCK_vehicle_0").is_some()
+            && sh.triggers.iter().any(|t| t.name == "SettlerSupplytruckLength" && t.state == State::Wait)
+        {
+            if let Some(arrival) = sh.triggers.iter_mut().find(|t| t.name == "SinPlace" && t.state == State::Off) {
+                activate(arrival, 0.0, 0);
             }
         }
     }
@@ -3876,7 +3914,7 @@ impl Script {
     /// функцией `trigger<Имя>`, сам триггер — объектом сцены с этим именем.
     fn load_triggers(&mut self, file: &Path) {
         let Ok(doc) = xml::load(file) else { return };
-        let is_r1m1 = self.shared.borrow().world.level_name.eq_ignore_ascii_case("r1m1");
+        let level = self.shared.borrow().world.level_name.to_ascii_lowercase();
         for t in doc.children_named("trigger") {
             let Some(name) = t.attr("Name") else { continue };
             let mut trigger = Trigger {
@@ -3914,7 +3952,14 @@ impl Script {
                 }
             }
             if let Some(script) = t.child("script") {
-                let body = if is_r1m1 { booster_companion_spawn(name, &script.text) } else { None };
+                let body = match level.as_str() {
+                    "r1m1" => booster_companion_spawn(name, &script.text),
+                    "r1m2" => booster_construction_script(name, &script.text),
+                    _ => None,
+                };
+                if name == "SinPlace" && body.is_some() {
+                    self.shared.borrow_mut().booster_escort = true;
+                }
                 let (body, _, _) = encoding_rs::WINDOWS_1251.encode(body.as_deref().unwrap_or(&script.text));
                 let mut code = format!("function trigger{name}( trigger )\n").into_bytes();
                 code.extend_from_slice(&body);
@@ -4144,10 +4189,18 @@ impl Script {
                 // `_caravan` в имени — `_InternalPostLoad`) годится любое отношение. Иначе выезд с
                 // карты (`ToR1M2`, группировка игрока) срабатывал бы на караван и ставил игрока к выезду.
                 let troops = ["_enter", "_defend", "_attack", "_deploy", "_caravan"].iter().any(|k| name.contains(k));
+                let supply_destination = sh.booster_escort && name == "STRCKcoord";
+                let supply_truck = supply_destination.then(|| sh.world.find("STRCK_vehicle_0")).flatten();
                 let relations = sh.world.relations.clone();
-                let checks = |b: i32| belong == -1 || troops || relations.borrow().tolerance(b, belong) == crate::game::OWN;
+                let checks = |who, b| {
+                    if supply_destination {
+                        supply_truck == Some(who)
+                    } else {
+                        belong == -1 || troops || relations.borrow().tolerance(b, belong) == crate::game::OWN
+                    }
+                };
                 for &(who, at, mover_belong, intersection_radius) in &movers {
-                    if !checks(mover_belong) {
+                    if !checks(who, mover_belong) {
                         continue;
                     }
                     // Прицеп в составе машины не является участником переезда между картами.
