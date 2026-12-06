@@ -1257,11 +1257,11 @@ impl Inventory {
                 "AdditionalBuilding" => town.other_bar.is_some(),
                 _ => true,
             };
-            let here = ui.wnds[tab.wnd].parent == Some(self.panel);
-            if show && !here {
-                ui.wnds[tab.wnd].parent = Some(self.panel);
-                ui.wnds[self.panel].children.insert(0, tab.wnd);
-            } else if !show && here {
+            let attached = ui.wnds[tab.wnd].parent == Some(self.panel);
+            if show && !attached {
+                // `MotherPanel::ShowTabButton` добавляет кнопку через `AddChild` с анимацией показа.
+                ui.show_animated(self.panel, tab.wnd, true);
+            } else if !show && attached {
                 ui.detach(tab.wnd);
             }
         }
