@@ -18,6 +18,21 @@ pub const BLAST: usize = 1;
 pub const ENERGY: usize = 2;
 pub const WATER: usize = 3;
 
+/// Тип урона прототипа для боя и описания предмета. Значение XML переопределяет тип класса.
+pub fn weapon_damage_type(game: &Game, prototype: &str) -> usize {
+    match game.prototype_attr(prototype, "DamageType").map(str::trim) {
+        Some("PIERCING") => PIERCING,
+        Some("BLAST") => BLAST,
+        Some("ENERGY") => ENERGY,
+        Some("WATER") => WATER,
+        _ => match game.prototype_attr(prototype, "Class") {
+            Some("RocketLauncher" | "RocketVolleyLauncher" | "Mortar" | "MortarVolleyLauncher" | "MinePusher") => BLAST,
+            Some("PlasmaBunchLauncher" | "ThunderboltLauncher") => ENERGY,
+            _ => PIERCING,
+        },
+    }
+}
+
 /// Что это за часть: от этого зависит, как она участвует в уроне.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
@@ -573,18 +588,6 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
         let shell_number = |name: &str| game.prototype_f32(shell_proto, name);
         let pool = number("ShellsPoolSize").filter(|p| *p >= 1.0);
         let pellets = number("NumBulletsInShot").unwrap_or(1.0).max(1.0);
-        let damage_type = match game.prototype_attr(proto, "DamageType").map(str::trim) {
-            Some("PIERCING") => PIERCING,
-            Some("BLAST") => BLAST,
-            Some("ENERGY") => ENERGY,
-            Some("WATER") => WATER,
-            _ => match kind {
-                // `MinePusherPrototypeInfo`: `m_damageType = DAMAGE_BLAST`.
-                GunKind::Rocket { .. } | GunKind::Mortar | GunKind::Mine => BLAST,
-                GunKind::Plasma | GunKind::Thunderbolt => ENERGY,
-                _ => PIERCING,
-            },
-        };
         spec.guns.push(GunSpec {
             slot: slot.to_string(),
             prototype: proto.to_string(),
@@ -610,7 +613,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             pool: pool.filter(|_| flag(game.prototype_attr(proto, "WithShellsPoolLimit")).unwrap_or(true)).map(|p| p as u32),
             with_charging: flag(game.prototype_attr(proto, "WithCharging")).unwrap_or(true),
             damage: number("Damage").unwrap_or(1.0) / if kind == GunKind::Bullet { pellets } else { 1.0 },
-            damage_type,
+            damage_type: weapon_damage_type(game, proto),
             pellets: if kind == GunKind::Bullet { pellets as u32 } else { 1 },
             recoil: number("RecoilForce").unwrap_or(0.0),
             blast: game.prototype_attr(proto, "BlastWavePrototype").and_then(|b| game.blast(b)),
