@@ -8911,26 +8911,28 @@ impl Drive {
             return;
         }
         let Some((victim, part)) = self.owner_of(impact.collider) else { return };
+        let Some(unit) = self.unit(victim) else { return };
+        let chassis = self.physics.car_transform(&unit.car);
         // Днище о рельеф и дорогу (сел на брюхо, отскок кузовом после удара: касание снизу машины, нормаль — вдоль её
         // «верха») — не вмятина. Нос и бок о склон, крыша при перевороте — вмятина (№125: раньше любое касание шасси с
         // землёй не мяло — и нос в склон после прыжка, а днище кузова о землю вдавливало его пол).
         let ground = matches!(impact.obstacle, physics::Obstacle::Fixed) && impact.breakable.is_none() && impact.surface != physics::Surface::Statics;
-        let belly = |u: &Unit| {
-            let place = self.physics.car_transform(&u.car);
-            let low = place.inverse().transform_point3(impact.middle).y < u.size.y * 0.5;
-            low && place.transform_vector3(Vec3::Y).normalize_or_zero().dot(impact.normal).abs() > 0.75
-        };
-        if ground && self.unit(victim).is_some_and(belly) {
-            return;
+        if ground {
+            let low = chassis.inverse().transform_point3(impact.middle).y < unit.size.y * 0.5;
+            if low && chassis.transform_vector3(Vec3::Y).normalize_or_zero().dot(impact.normal).abs() > 0.75 {
+                return;
+            }
         }
-        let Some(mass) = self.unit(victim).map(|u| self.physics.car_mass(&u.car)) else { return };
+        let mass = self.physics.car_mass(&unit.car);
         let share = |other: f32| 2.0 * other / (mass + other).max(1e-3);
         let share = match impact.obstacle {
             physics::Obstacle::Fixed => 1.0,
             physics::Obstacle::Car(c) => self.owner_of(c).and_then(|(o, _)| self.unit(o)).map_or(1.0, |u| share(self.physics.car_mass(&u.car))),
             physics::Obstacle::Loose(other, halved) => share(other) * if halved { 0.5 } else { 1.0 },
         };
-        let Some(size) = crate::deform::crash(impact.speed, impact.slide, share, self.deform) else { return };
+        let alignment = chassis.transform_vector3(Vec3::Z).normalize_or_zero().dot(impact.normal).abs();
+        let full = crate::deform::full_crush_speed(unit.base_speed.max(unit.max_speed), alignment);
+        let Some(size) = crate::deform::crash(impact.speed, impact.slide, share, self.deform, full) else { return };
         self.dent_unit(victim, part, impact.middle, -impact.normal, size, false);
     }
 

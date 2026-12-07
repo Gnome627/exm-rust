@@ -34,6 +34,7 @@ const BOX_SHRINK: f32 = 0.3;
 pub const CRASH_SPEED: f32 = 4.0;
 pub const SCRAPE_SPEED: f32 = 5.0;
 const CRASH_DEPTH: f32 = 0.012;
+const FULL_CRUSH_SPEED: f32 = 32.0;
 /// Складки удара корпусом (`Dent::fold`): поперечный сдвиг — доля глубины, длина волны складки вдоль удара ~0,6 м.
 /// Широкая вмятина без складок двигает всю морду почти ровно — машина выглядит короче, а не смятой (№125).
 const CRASH_FOLD: f32 = 0.8;
@@ -82,14 +83,25 @@ pub struct Dents {
     pub limit: f32,
 }
 
+/// При ударе вдоль рамы полное смятие достижимо около максимальной скорости машины.
+/// Минимум ограничивает смятие очень медленных машин, поперёк рамы действует общий предел.
+pub fn full_crush_speed(top_speed: f32, alignment: f32) -> f32 {
+    if !top_speed.is_finite() || top_speed <= 0.0 {
+        return FULL_CRUSH_SPEED;
+    }
+    let longitudinal = (0.90 * top_speed).clamp(13.0, FULL_CRUSH_SPEED);
+    FULL_CRUSH_SPEED + (longitudinal - FULL_CRUSH_SPEED) * alignment.clamp(0.0, 1.0).powi(2)
+}
+
 /// Вмятина удара корпусом: глубина и радиус по скорости сближения; доля массы — сколько удара досталось этой машине.
-pub fn crash(speed: f32, slide: Vec3, share: f32, power: f32) -> Option<Size> {
+pub fn crash(speed: f32, slide: Vec3, share: f32, power: f32, full_crush_speed: f32) -> Option<Size> {
     let tangential = slide.length();
     let crush = CRASH_DEPTH * (speed - CRASH_SPEED).max(0.0);
     let scrape = ((tangential - SCRAPE_SPEED).max(0.0) * speed * 0.0015).min(0.035);
     let share = share.clamp(0.0, 1.0);
     let depth = crush.max(scrape) * share * power;
-    let frame = ((speed * speed * share - 16.0_f32.powi(2)) / (32.0_f32.powi(2) - 16.0_f32.powi(2))).clamp(0.0, 1.0);
+    let start = (full_crush_speed * 0.5).max(9.0);
+    let frame = ((speed * speed * share - start * start) / (full_crush_speed * full_crush_speed - start * start)).clamp(0.0, 1.0);
     (depth > 0.0).then(|| {
         let glancing = (tangential / (speed + tangential).max(1e-3)).clamp(0.0, 1.0);
         Size {
@@ -647,14 +659,14 @@ mod tests {
         };
         assert!(lift(0.0) < 1e-6, "гладкая вмятина капот не поднимает");
         assert!(lift(super::CRASH_FOLD) > 0.05, "складки: {}", lift(super::CRASH_FOLD));
-        assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0).map(|s| s.fold), Some(super::CRASH_FOLD));
+        assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0, FULL_CRUSH_SPEED).map(|s| s.fold), Some(super::CRASH_FOLD));
         assert_eq!(shell(1.0).fold, 0.0);
     }
 
     #[test]
     fn scrape_extends_along_slide() {
         let slide = Vec3::Z * 15.0;
-        let size = crash(2.0, slide, 1.0, 1.0).unwrap();
+        let size = crash(2.0, slide, 1.0, 1.0, FULL_CRUSH_SPEED).unwrap();
         let mut d = Dents::new(Vec3::ONE);
         let stretch = crash_stretch(Vec3::X, Vec3::Y, slide, size.fold);
         let dent = Dent { center: Vec3::ZERO, push: Vec3::X * size.depth, radius: size.radius, fold: size.fold, stretch, crush: false };
@@ -712,11 +724,11 @@ mod tests {
 
     #[test]
     fn frame_crush_uses_the_same_power_coefficient_and_survives_save() {
-        let full = crash(32.0, Vec3::ZERO, 1.0, 1.0).unwrap();
-        let half = crash(32.0, Vec3::ZERO, 1.0, 0.5).unwrap();
+        let full = crash(32.0, Vec3::ZERO, 1.0, 1.0, FULL_CRUSH_SPEED).unwrap();
+        let half = crash(32.0, Vec3::ZERO, 1.0, 0.5, FULL_CRUSH_SPEED).unwrap();
         assert_eq!(half.crush, full.crush * 0.5);
-        assert_eq!(crash(32.0, Vec3::ZERO, 1.0, 0.99).unwrap().crush, full.crush * 0.99);
-        assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0).unwrap().crush, 0.0);
+        assert_eq!(crash(32.0, Vec3::ZERO, 1.0, 0.99, FULL_CRUSH_SPEED).unwrap().crush, full.crush * 0.99);
+        assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0, FULL_CRUSH_SPEED).unwrap().crush, 0.0);
         let p = Vec3::new(0.5, 0.0, 0.0);
         let mut d = Dents::new(Vec3::ONE);
         let dent = crumple(Vec3::ZERO, Vec3::X, 1.8, full.crush);
@@ -732,5 +744,17 @@ mod tests {
         assert!(saved.frame_offset(p).distance(d.frame_offset(p) * 0.5) < 1e-3);
         saved.relax(0.0);
         assert_eq!(saved.frame_offset(p), Vec3::ZERO);
+    }
+
+    #[test]
+    fn frontal_crush_at_normal_road_speed() {
+        let scout = full_crush_speed(55.0 / 3.6, 1.0);
+        let bug = full_crush_speed(90.0 / 3.6, 1.0);
+        let severity = |speed, reference| crash(speed, Vec3::ZERO, 1.0, 1.0, reference).unwrap().crush;
+        assert!(severity(13.3, scout) > 0.80);
+        assert!(severity(18.5, bug) > 0.50);
+        assert_eq!(severity(8.0, scout), 0.0);
+        assert_eq!(full_crush_speed(55.0 / 3.6, 0.0), FULL_CRUSH_SPEED);
+        assert_eq!(full_crush_speed(0.0, 1.0), FULL_CRUSH_SPEED);
     }
 }
