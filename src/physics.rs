@@ -144,7 +144,7 @@ pub struct Motion {
     own_velocity: Option<Vec3>,
     lin: Vector3<f32>,
     ang: Vector3<f32>,
-    wheels: Vec<Option<(Isometry3<f32>, Vector3<f32>, Vector3<f32>)>>,
+    wheels: Vec<Option<(Isometry3<f32>, Vector3<f32>, Vector3<f32>, Vec3, f32)>>,
     gear: usize,
     rpm: f32,
     avg_rpm: f32,
@@ -578,6 +578,8 @@ struct WheelBody {
     data: GenericJoint,
     /// Точка крепления и поворот модели колеса в осях машины (`m_initialPos`, `m_initialRot`).
     mount: Mat4,
+    /// Изменение схождения от смятия рамы, в радианах.
+    toe: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1488,6 +1490,29 @@ impl Physics {
         Some(&mut mb.link_mut(link)?.joint.data)
     }
 
+    /// Перенос крепления после смятия рамы. Копия шарнира нужна при снятии и возврате колёс из заморозки.
+    pub fn set_wheel_mount(&mut self, car: &mut Car, index: usize, at: Vec3, toe: f32) {
+        let Some(w) = self.car_wheels.get_mut(&car.body).and_then(|wheels| wheels.get_mut(index)).and_then(Option::as_mut) else { return };
+        let previous = w.mount.w_axis.truncate();
+        if previous == at && w.toe == toe { return; }
+        w.mount.w_axis = at.extend(1.0);
+        w.toe = toe;
+        w.data.set_local_frame1(iso(at, Quat::from_rotation_y(toe)));
+        car.wheels[index].0 = w.mount;
+        let (body, joint) = (w.body, w.joint);
+        let steering = car.steer * car.wheels[index].1 + toe;
+        if let Some(joint) = self.wheel_joint(joint) {
+            joint.set_local_frame1(iso(at, Quat::from_rotation_y(steering)));
+        }
+        let chassis = *self.bodies[car.body].position();
+        let mut wheel = chassis.inverse_transform_point(&Point3::from(*self.bodies[body].translation()));
+        wheel.x = at.x;
+        wheel.z = at.z;
+        wheel.y += at.y - previous.y;
+        self.bodies[body].set_translation((chassis * wheel).coords, true);
+        self.bodies[car.body].wake_up(true);
+    }
+
     /// Перед шагом: затухание каждого тела машины — как у оригинала (`dxStepBody`: скорость × (1 − затухание · шаг) до
     /// интегрирования), и скорости, заданные телам напрямую (скрипт, телепорт, толчок взрыва), — в координаты связи:
     /// корень — скорость корпуса, колесо — ход подвески вдоль «вверх» шарнира и вращение вокруг его оси. Скорость в
@@ -1900,7 +1925,7 @@ impl Physics {
                 .map(|w| {
                     w.as_ref().map(|w| {
                         let b = &self.bodies[w.body];
-                        (inverse * b.position(), *b.linvel(), *b.angvel())
+                        (inverse * b.position(), *b.linvel(), *b.angvel(), w.mount.w_axis.truncate(), w.toe)
                     })
                 })
                 .collect()
@@ -1960,13 +1985,17 @@ impl Physics {
         let chassis = &mut self.bodies[car.body];
         chassis.set_linvel(m.lin, true);
         chassis.set_angvel(m.ang, true);
-        let wheels: Vec<Option<RigidBodyHandle>> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().map(|w| w.as_ref().map(|w| w.body)).collect());
+        let wheels: Vec<_> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().map(|w| w.as_ref().map(|w| (w.body, w.mount.w_axis.truncate(), w.toe))).collect());
         let same = same_wheels && wheels.len() == m.wheels.len();
         for (i, wb) in wheels.into_iter().enumerate() {
-            let Some(wb) = wb else { continue };
+            let Some((wb, mount, toe)) = wb else { continue };
             let b = &mut self.bodies[wb];
             match m.wheels.get(i).copied().flatten().filter(|_| same) {
-                Some((rel, lin, ang)) => {
+                Some((mut rel, lin, ang, old_mount, old_toe)) => {
+                    rel.translation.vector += Vector3::from((mount - old_mount).to_array());
+                    if toe != old_toe {
+                        rel.rotation = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), toe - old_toe) * rel.rotation;
+                    }
                     b.set_position(place * rel, true);
                     b.set_linvel(lin, true);
                     b.set_angvel(ang, true);
@@ -2550,18 +2579,19 @@ impl Physics {
     fn coast(&mut self, car: &mut Car, steer: f32, rotation: UnitQuaternion<f32>) {
         car.steer = steer;
         car.on_ground = 0;
-        let wheels: Vec<(usize, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount))).collect());
-        for (i, collider, joint, mount) in wheels {
+        let wheels: Vec<_> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount, w.toe))).collect());
+        for (i, collider, joint, mount, toe) in wheels {
             let steering = car.wheels[i].1;
+            let steer_angle = steer * steering + toe;
             if let Some(grip) = self.wheel_grip.get_mut(&collider) {
                 grip.side = 1.0;
             }
             if let Some(j) = self.wheel_joint(joint) {
-                j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer * steering)));
+                j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer_angle)));
                 j.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
                 j.set_motor_max_force(JointAxis::AngX, 0.0);
             }
-            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer * steering) * Vector3::x()));
+            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer_angle) * Vector3::x()));
             if self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact) {
                 car.on_ground += 1;
             }
@@ -2761,7 +2791,7 @@ impl Physics {
                 .motor_max_force(JointAxis::AngX, 0.0)
                 .build();
             self.spaces.insert(wb, body);
-            bodies.push(Some(WheelBody { body: wb, collider, joint: None, data: joint, mount: wheel.mount }));
+            bodies.push(Some(WheelBody { body: wb, collider, joint: None, data: joint, mount: wheel.mount, toe: 0.0 }));
             wheels.push((wheel.mount, wheel.steering));
         }
         self.car_wheels.insert(body, bodies);
@@ -3018,11 +3048,11 @@ impl Physics {
     /// Колёса машины — на свои места крепления у корпуса, без скорости (корпус переставлен).
     fn put_wheels(&mut self, handle: RigidBodyHandle) {
         let place = *self.bodies[handle].position();
-        let wheels: Vec<(RigidBodyHandle, Mat4)> = self.car_wheels.get(&handle).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| (w.body, w.mount)).collect());
-        for (wb, mount) in wheels {
+        let wheels: Vec<_> = self.car_wheels.get(&handle).map_or(Vec::new(), |ws| ws.iter().flatten().map(|w| (w.body, w.mount, w.toe)).collect());
+        for (wb, mount, toe) in wheels {
             let (_, r, t) = mount.to_scale_rotation_translation();
             let b = &mut self.bodies[wb];
-            b.set_position(place * iso(t, r), true);
+            b.set_position(place * iso(t, Quat::from_rotation_y(toe) * r), true);
             b.set_linvel(Vector3::zeros(), true);
             b.set_angvel(Vector3::zeros(), true);
             self.forget_pose(wb);
@@ -3227,13 +3257,14 @@ impl Physics {
         let handbrake = car.brake_hold == BrakeHold::Handbrake && !car.is_braking();
         let handbrake_torque = engine_torque * (HANDBRAKE * 10.0) * turbo;
         let mut drags = Vec::new();
-        let wheel_list: Vec<(usize, RigidBodyHandle, ColliderHandle, Option<MultibodyJointHandle>, Mat4)> = self
+        let wheel_list: Vec<_> = self
             .car_wheels
             .get(&car.body)
-            .map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.body, w.collider, w.joint, w.mount))).collect());
-        for (i, wb, collider, joint, mount) in wheel_list {
+            .map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.body, w.collider, w.joint, w.mount, w.toe))).collect());
+        for (i, wb, collider, joint, mount, toe) in wheel_list {
             let (radius, wheel_mass, _) = car.wheel_props[i];
             let steering = car.wheels[i].1;
+            let steer_angle = car.steer * steering + toe;
             let mount_pos = mount.w_axis.truncate();
             let gear_ratio = GEAR_RATIOS[car.gear] * e.diff_ratio * radius;
             // Решение пользователя 04.12.2026: газ продолжает крутить колёса вне ручника.
@@ -3246,12 +3277,12 @@ impl Physics {
             let max_torque = gear_ratio * wheel_torque * 1.8 / (driven * etalon) * MASS_SCALE;
             let spin = wheel_rpm * etalon * std::f32::consts::TAU / (gear_ratio * 108.0);
             if let Some(j) = self.wheel_joint(joint) {
-                j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(car.steer * steering)));
+                j.set_local_frame1(iso(mount_pos, Quat::from_rotation_y(steer_angle)));
                 j.set_motor_velocity(JointAxis::AngX, spin, f32::INFINITY);
                 j.set_motor_max_force(JointAxis::AngX, max_torque);
             }
             // Ось колеса в мире (`Wheel::GetDirection`): ось X корпуса, повёрнутая рулём.
-            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), car.steer * steering) * Vector3::x()));
+            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer_angle) * Vector3::x()));
             // Сцепление турбо: значение, а больше 1 — его квадрат (порог времени `0.0000099999997` оригинала).
             let terrain_grip = if car.turbo.0 > 0.000_01 { if car.turbo.1 <= 1.0 { car.turbo.1 } else { car.turbo.1 * car.turbo.1 } } else { 1.0 };
             let grip = WheelGrip {
@@ -4365,6 +4396,30 @@ mod tests {
         for _ in 0..30 {
             p.step(&mut [], &mut [&mut car]);
         }
+    }
+
+    #[test]
+    fn damaged_mount_moves_physical_wheel_and_survives_reattachment() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut physics = Physics::new(&terrain);
+        let mut car = physics.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
+        let original = spec.wheels[0].mount.w_axis.truncate();
+        let anchor = original + Vec3::new(0.15, 0.0, -0.44);
+        physics.set_wheel_mount(&mut car, 0, anchor, 0.13);
+        physics.set_body_updating(car.body, false);
+        physics.set_body_updating(car.body, true);
+        for _ in 0..12 { physics.step(&mut [], &mut [&mut car]); }
+        let wheel = &physics.car_wheels[&car.body][0].as_ref().unwrap();
+        let relative = physics.car_transform(&car).inverse().transform_point3(physics.body_transform(wheel.body).w_axis.truncate());
+        assert!((relative.x - anchor.x).abs() < 0.02 && (relative.z - anchor.z).abs() < 0.02, "{relative:?}");
+        let collider = wheel.collider;
+        let joint = wheel.joint;
+        let axle = physics.wheel_axles[&collider];
+        assert!(axle.z.abs() > 0.06, "{axle:?}");
+        physics.set_wheel_mount(&mut car, 0, original, 0.0);
+        assert_eq!(physics.wheel_joint(joint).unwrap().local_anchor1(), Point3::from(original.to_array()));
     }
 
     /// После №270 (колёса — звенья связи): всё, что делает с машиной бой и скрипты, не роняет шаг rapier и не

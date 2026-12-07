@@ -455,6 +455,7 @@ mod tests {
                     radius: 0.4,
                     fold: if k % 2 == 0 { 0.8 } else { 0.0 },
                     stretch: Vec3::ZERO,
+                    crush: false,
                 }, false);
             }
             for mesh in animated_meshes(&model) {
