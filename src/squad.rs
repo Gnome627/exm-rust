@@ -87,8 +87,10 @@ impl PassMap {
     /// стены, диагональ не срезает угол между стенами. Недостижимая цель — путь до ближайшей
     /// достигнутой ячейки и `false`. Затем путь выпрямляется: от каждой точки — к самой дальней,
     /// до которой полоса шириной `radius` не задевает местность труднее той, на которой стоим.
+    /// Для поручения бармена допускается ближайшая достижимая точка внутри зоны прибытия,
+    /// если путь к её центру не нашёлся (решение пользователя 07.12.2026).
     /// В оригинале поиск растянут на кадры; здесь он идёт целиком — карта 256×256 считается быстро.
-    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8) -> (Vec<Vec2>, bool) {
+    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8, arrival_area: Option<&dyn Fn(Vec2) -> bool>) -> (Vec<Vec2>, bool) {
         let side = self.side as i32;
         let (s, e) = (self.index(from), self.index(to));
         let inside = |p: (i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 < side && p.1 < side;
@@ -112,7 +114,10 @@ impl PassMap {
             let (x, y) = ((v % self.side) as i32, (v / self.side) as i32);
             (e.0 - x) * (e.0 - x) + (e.1 - y) * (e.1 - y)
         };
+        let center = |v: usize| Vec2::new(((v % self.side) as f32 + 0.5) * self.cell, ((v / self.side) as f32 + 0.5) * self.cell);
         let (mut closest, mut min_dist) = (start, dist_to_end(start));
+        let mut alternative = None;
+        let mut alternative_dist = f32::INFINITY;
         let mut reached = false;
         while let Some(Reverse((d, v))) = heap.pop() {
             if d > dist[v] {
@@ -123,11 +128,19 @@ impl PassMap {
                 min_dist = dv;
                 closest = v;
             }
-            if v == goal {
+            if v == goal && v != start {
                 reached = true;
                 break;
             }
             let (cx, cy) = ((v % self.side) as i32, (v / self.side) as i32);
+            if let Some(contains) = arrival_area {
+                let point = center(v);
+                let dist = point.distance_squared(to);
+                if dist < alternative_dist && self.value(cx, cy) < blocked && contains(point) {
+                    alternative = Some(v);
+                    alternative_dist = dist;
+                }
+            }
             for (k, &(dx, dy, w)) in DIRS.iter().enumerate() {
                 let (nx, ny) = (cx + dx, cy + dy);
                 let diag_bad = k >= 4 && (self.value(cx, cy + dy) >= blocked || self.value(cx + dx, cy) >= blocked);
@@ -143,14 +156,14 @@ impl PassMap {
                 }
             }
         }
-        let end = if reached { goal } else { closest };
-        if end == start && !reached {
-            return (Vec::new(), false);
+        let end = if reached { goal } else { alternative.unwrap_or(closest) };
+        if end == start {
+            return alternative.map_or_else(|| (Vec::new(), false), |v| (vec![from, center(v)], true));
         }
         let mut path = Vec::new();
         let mut v = end;
         while v != usize::MAX {
-            path.push(Vec2::new(((v % self.side) as f32 + 0.5) * self.cell, ((v / self.side) as f32 + 0.5) * self.cell));
+            path.push(center(v));
             v = parent[v];
         }
         path.reverse();
@@ -159,7 +172,7 @@ impl PassMap {
             *path.last_mut().expect("путь") = to;
         }
         self.straighten(&mut path, (radius / self.cell) as i32);
-        (path, reached)
+        (path, reached || alternative.is_some())
     }
 
     /// Выпрямление (`Path::StraightenPath` для взвешенного поиска).
@@ -197,6 +210,32 @@ impl PassMap {
             cur = last;
         }
         path.truncate(out.min(path.len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convoy_uses_reachable_point_in_arrival_area() {
+        let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25] };
+        let from = Vec2::new(8.0, 40.0);
+        let to = Vec2::new(58.0, 40.0);
+        let inside = |p: Vec2| p.distance(to) <= 20.0;
+        let find = |map: &PassMap, area: Option<&dyn Fn(Vec2) -> bool>| map.find_path(from, to, 10.0, 0xFA, area);
+        assert_eq!(find(&map, Some(&inside)).0.last(), Some(&to));
+
+        map.cells[13] = OUT_OF_BOUNDS;
+        let (path, reached) = find(&map, Some(&inside));
+        assert!(reached);
+        assert!(path.last().is_some_and(|p| inside(*p) && p.distance(to) < 18.0));
+        assert!(!find(&map, None).1);
+
+        for row in map.cells.chunks_exact_mut(5) {
+            row[2] = OUT_OF_BOUNDS;
+        }
+        assert!(!find(&map, Some(&inside)).1);
     }
 }
 
