@@ -2893,8 +2893,7 @@ impl Renderer {
                 self.queue.write_buffer(&p.decal_vertices.as_ref().expect("заведён выше").0, 0, bytes);
             }
             // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
-            // камера в начале координат смотрит вдоль +z. Свет — один направленный (-1, -1, -1); цвета фиксированного
-            // света оригинал не задаёт, а шейдерам их ставит `AnimatedModel::Render(cfg)` → `SetShaderParams`:
+            // Камера в начале координат смотрит вдоль +Z. Цвета света из `SetShaderParams` оригинала:
             // рассеянный 0,5, направленный 0,7, блик 1. Тумана и теней нет, альфа — 1 (`weather.w`).
             let aspect = px.0 as f32 / px.1 as f32;
             let half = 0.785_398_2f32 * 0.5;
@@ -2906,7 +2905,8 @@ impl Renderer {
             g.clip_origin = projection.w_axis.into();
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
-            g.sun = Vec3::ONE.normalize().extend(0.0).into();
+            // `sun` указывает к источнику: светим со стороны камеры, немного сверху и сбоку.
+            g.sun = Vec3::new(0.45, 0.65, -1.0).normalize().extend(0.0).into();
             g.ambient = [0.5, 0.5, 0.5, 1.0];
             g.diffuse = [0.7, 0.7, 0.7, 1.0];
             g.specular = [1.0; 4];
