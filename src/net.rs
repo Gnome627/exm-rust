@@ -14,7 +14,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Версия протокола: хост отказывает клиенту с другой (`Hello::version`).
-pub const VERSION: u16 = 26;
+pub const VERSION: u16 = 27;
 /// Сколько игроков в сессии, считая хоста (слоты `0..MAX_PLAYERS`, хост — слот 0).
 pub const MAX_PLAYERS: usize = 8;
 /// Сколько молчания считать разрывом.
@@ -224,7 +224,7 @@ pub struct WearPart {
     pub decals: Vec<(u32, u16, u16, [f32; 6])>,
     /// Вмятины части (№108, `deform::Dents::list`) целиком: середина и вдавливание в осях части, радиус — в мм,
     /// складки — в тысячных. Призрак берёт список владельца как есть.
-    pub dents: Vec<[i16; 8]>,
+    pub dents: Vec<[i16; 11]>,
 }
 
 /// Урон по чужой машине: считает тот, кто стрелял, а применяет владелец машины (`Drive::hurt_unit`). Идёт с повторами,
@@ -1314,7 +1314,7 @@ impl Message {
                     }
                     let mut dents = Vec::with_capacity(m);
                     for _ in 0..m {
-                        let mut d = [0i16; 8];
+                        let mut d = [0i16; 11];
                         for v in &mut d {
                             *v = i.u16()? as i16;
                         }
@@ -2992,7 +2992,7 @@ mod tests {
             Message::Bye,
             Message::Outfit(Outfit { id: id("AB12"), key: 3, entity: 42, proto: "Sml301".into(), parts: vec![("CABIN_SMALL_GUN".into(), "hurricane01".into()), ("BASKET".into(), String::new())], props: vec![("CABIN_SMALL_GUN".into(), vec![(28, 41.5), (29, 600.0)])], skin: 2, name: "BanditCar1".into(), towed_by: Some(7) }),
             Message::Outfit(Outfit { id: id("AB12"), key: 0, entity: -1, proto: String::new(), parts: vec![], props: vec![], skin: -1, name: String::new(), towed_by: None }),
-            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800]] }] }),
+            Message::Wear(Wear { id: id("AB12"), key: 0, parts: vec![WearPart { slot: "CABIN".into(), durability: 120.5, variants: vec![0, 2, 1], jaded: vec![(1, "ET_PS_FIRE_SMALL".into(), [0.1, 0.5, -1.0])], decal_seq: 12, decals: vec![(12, 3, 7, [0.1, 0.2, 0.3, 0.0, 0.0, 1.0])], dents: vec![[120, -350, 2100, 0, 0, -40, 600, 800, 0, 0, 650]] }] }),
             Message::Damage(Damage { epoch: 2, from: id("AB12"), to: id("HOST"), key: 4, by: 0, seq: 77, part: 3, raw: 12.5, kind: 1, agent: 0, hit: Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]), decal: Some(3) }),
             Message::DamageAck { epoch: 2, seq: 77 },
             Message::Cine(Cine { step: 77, active: true, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0], zoom: 1.5, panel: true, gui_hidden: true, fade: Some(128), text: "Отец: пора".into(), msg: 8801, scroll_msg: -1, scroll_time: 2.5 }),

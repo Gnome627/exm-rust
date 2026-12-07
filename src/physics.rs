@@ -186,6 +186,8 @@ pub struct Impact {
     /// Середина всех точек касания: у коробки корпуса о стену первая точка — её угол (у крыши, мимо модели), середина —
     /// середина задетой грани. Для вмятин (`deform.rs`, issue #73), у оригинала их нет.
     pub middle: glam::Vec3,
+    /// Скорость движения вдоль поверхности в момент удара (для формы вмятины).
+    pub slide: glam::Vec3,
     /// Неподвижная преграда — что это (для эффекта удара), и ломаемый объект — его расстановка.
     pub surface: Surface,
     pub breakable: Option<usize>,
@@ -2907,15 +2909,17 @@ impl Physics {
                         Obstacle::Fixed
                     };
                     let (p, n) = (glam::Vec3::new(point.x, point.y, point.z), glam::Vec3::new(manifold.data.normal.x, manifold.data.normal.y, manifold.data.normal.z));
+                    let relative = Vec3::new(closing.x, closing.y, closing.z);
+                    let slide = relative - n * relative.dot(n);
                     let (sum, count) = pair.manifolds.iter().flat_map(|m| &m.points).fold((Vec3::ZERO, 0), |(sum, count), c| {
                         let q = first.position() * c.local_p1;
                         (sum + Vec3::new(q.x, q.y, q.z), count + 1)
                     });
                     let middle = sum / count.max(1) as f32;
-                    self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n, middle, surface, breakable });
+                    self.impacts.push(Impact { collider: own, obstacle, speed, point: p, normal: n, middle, slide, surface, breakable });
                     // Вторая машина получает свой удар от того же касания.
                     if other_is_car {
-                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed, point: p, normal: -n, middle, surface: Surface::Statics, breakable: None });
+                        self.impacts.push(Impact { collider: other, obstacle: Obstacle::Car(own), speed, point: p, normal: -n, middle, slide: -slide, surface: Surface::Statics, breakable: None });
                     }
                 }
             }

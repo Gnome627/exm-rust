@@ -330,16 +330,22 @@ fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
     parts
 }
 
-/// Вмятина для сети: миллиметры (`net::WearPart::dents`).
-fn dent_code(d: &crate::deform::Dent) -> [i16; 8] {
+/// Вмятина для сети: координаты в миллиметрах, коэффициенты в тысячных (`net::WearPart::dents`).
+fn dent_code(d: &crate::deform::Dent) -> [i16; 11] {
     let mm = |v: f32| (v * 1000.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), mm(d.fold)]
+    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), mm(d.fold), mm(d.stretch.x), mm(d.stretch.y), mm(d.stretch.z)]
 }
 
 /// Вмятина из сети (`dent_code`).
-fn dent_of(c: &[i16; 8]) -> crate::deform::Dent {
+fn dent_of(c: &[i16; 11]) -> crate::deform::Dent {
     let m = |v: i16| v as f32 / 1000.0;
-    crate::deform::Dent { center: Vec3::new(m(c[0]), m(c[1]), m(c[2])), push: Vec3::new(m(c[3]), m(c[4]), m(c[5])), radius: m(c[6]).max(0.01), fold: m(c[7]).max(0.0) }
+    crate::deform::Dent {
+        center: Vec3::new(m(c[0]), m(c[1]), m(c[2])),
+        push: Vec3::new(m(c[3]), m(c[4]), m(c[5])),
+        radius: m(c[6]).max(0.01),
+        fold: m(c[7]).max(0.0),
+        stretch: crate::deform::bounded_stretch(Vec3::new(m(c[8]), m(c[9]), m(c[10]))),
+    }
 }
 
 /// Броня для позы (№216): прочность кабин и кузовов машины.

@@ -1,7 +1,7 @@
 //! Деформация машин — опция «Деформация машин» вкладки «Игра» (решение пользователя 02.11.2026; у оригинала её нет):
 //! вмятины кабин и кузовов от ударов, взрывных волн и снарядов вида `BLAST` (от волн и снарядов — небольшие).
 //!
-//! Вмятина — шар в осях модели части (середина, радиус, вектор вдавливания). Смещение точки — сумма вмятин с мягким
+//! Вмятина — шар или вытянутый эллипсоид в осях модели части. Смещение точки — сумма вмятин с мягким
 //! спадом к краю шара и рябью «жести», не длиннее предела части. Одна функция (`Dents::offset`) двигает вершины мешей
 //! (`Renderer::set_dynamic_dents`), точки крепления детей (орудия встают на мятое место), декали и коробки корпуса для
 //! столкновений (`shrink_box`). Всё хранится в осях модели без деформации — попадания, декали и сейв считаются как
@@ -9,14 +9,19 @@
 
 use crate::formats::gam;
 use glam::{Mat4, Vec3};
+use rapier3d::na::{Point3, Vector3};
+use rapier3d::parry::{query::{PointQuery, Ray, RayCast}, shape::TriMesh};
+use std::sync::{Arc, OnceLock};
 
 /// Пределы ползунка силы, проценты (`Settings::deform_power`).
 pub const POWER_MIN: u32 = 10;
 pub const POWER_MAX: u32 = 100;
 pub const POWER_DEFAULT: u32 = 50;
 
-/// Вмятин на части не больше: новая сверх того сливается с ближайшей.
+/// Вмятин на части не больше: новую сравниваем с самой мелкой.
 const MAX_DENTS: usize = 24;
+/// При таком коэффициенте полуось вдоль скольжения вдвое длиннее кругового радиуса.
+const MAX_STRETCH: f32 = 0.8660254;
 /// Предел смещения точки — доля наименьшего габарита части, но не больше `MAX_DEPTH` (сильно не мнём).
 const DEPTH_SHARE: f32 = 0.2;
 const MAX_DEPTH: f32 = 0.35;
@@ -25,6 +30,7 @@ const BOX_SHRINK: f32 = 0.3;
 
 /// Удар корпусом: вмятина начинается со сближения `CRASH_SPEED` м/с, глубина — `CRASH_DEPTH` м на каждый м/с сверх него.
 pub const CRASH_SPEED: f32 = 4.0;
+pub const SCRAPE_SPEED: f32 = 5.0;
 const CRASH_DEPTH: f32 = 0.012;
 /// Складки удара корпусом (`Dent::fold`): поперечный сдвиг — доля глубины, длина волны складки вдоль удара ~0,6 м.
 /// Широкая вмятина без складок двигает всю морду почти ровно — машина выглядит короче, а не смятой (№125).
@@ -43,10 +49,25 @@ pub struct Dent {
     pub radius: f32,
     /// Складки (доля глубины): у удара корпусом жесть сминается гармошкой поперёк удара, у снаряда и волны — 0.
     pub fold: f32,
+    /// Ось эллипсоида, умноженная на sqrt(1 − (короткая полуось / длинная)²); ноль у шара.
+    pub stretch: Vec3,
 }
 
-/// Размер вмятины: глубина, радиус, складки.
-pub type Size = (f32, f32, f32);
+/// Ограничение для округлённых данных из сейва и сети.
+pub fn bounded_stretch(value: Vec3) -> Vec3 {
+    if value.is_finite() { value.clamp_length_max(MAX_STRETCH) } else { Vec3::ZERO }
+}
+
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub depth: f32,
+    pub radius: f32,
+    pub fold: f32,
+    /// Скорость скольжения в мире. Для попаданий и взрывов — ноль.
+    pub slide: Vec3,
+    /// Повторные отсчёты притирки уточняют глубину следа, не складывают её.
+    pub scrape: bool,
+}
 
 /// Вмятины части и предел смещения её точки.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,42 +77,68 @@ pub struct Dents {
 }
 
 /// Вмятина удара корпусом: глубина и радиус по скорости сближения; доля массы — сколько удара досталось этой машине.
-pub fn crash(speed: f32, share: f32, power: f32) -> Option<Size> {
-    let over = speed - CRASH_SPEED;
-    (over > 0.0).then(|| (CRASH_DEPTH * over * share.clamp(0.0, 1.0) * power, (0.35 + 0.04 * speed).clamp(0.4, 1.2), CRASH_FOLD))
+pub fn crash(speed: f32, slide: Vec3, share: f32, power: f32) -> Option<Size> {
+    let tangential = slide.length();
+    let crush = CRASH_DEPTH * (speed - CRASH_SPEED).max(0.0);
+    let scrape = ((tangential - SCRAPE_SPEED).max(0.0) * speed * 0.0015).min(0.035);
+    let depth = crush.max(scrape) * share.clamp(0.0, 1.0) * power;
+    (depth > 0.0).then(|| {
+        let glancing = (tangential / (speed + tangential).max(1e-3)).clamp(0.0, 1.0);
+        Size {
+            depth,
+            radius: (0.35 + 0.04 * speed).clamp(0.4, 1.2) * (1.0 - 0.5 * glancing),
+            fold: CRASH_FOLD * (1.0 - 0.85 * glancing),
+            slide,
+            scrape: scrape > crush,
+        }
+    })
+}
+
+/// Длинная ось лобовой вмятины идёт поперёк кузова, вытянутый след — вдоль скольжения.
+pub fn crash_stretch(push: Vec3, up: Vec3, slide: Vec3, fold: f32) -> Vec3 {
+    if fold < CRASH_FOLD * 0.6 {
+        return slide.normalize_or_zero() * MAX_STRETCH;
+    }
+    push.cross(up).normalize_or_zero() * 0.67
 }
 
 /// Вмятина снаряда вида `BLAST`.
 pub fn shell(power: f32) -> Size {
-    (SHELL_DEPTH * power, SHELL_RADIUS, 0.0)
+    Size { depth: SHELL_DEPTH * power, radius: SHELL_RADIUS, fold: 0.0, slide: Vec3::ZERO, scrape: false }
 }
 
 /// Вмятина взрывной волны: `near` — 1 у центра волны, 0 у края её шара.
 pub fn wave(near: f32, power: f32) -> Size {
-    (WAVE_DEPTH * near.clamp(0.0, 1.0) * power, WAVE_RADIUS, 0.0)
+    Size { depth: WAVE_DEPTH * near.clamp(0.0, 1.0) * power, radius: WAVE_RADIUS, fold: 0.0, slide: Vec3::ZERO, scrape: false }
 }
 
 /// Точки модели части (вершины всех мешей, без повторов) — куда садится середина вмятины; один список на модель.
 pub struct Surface {
     // Индекс сохраняет прежний порядок выбора при равных расстояниях и проекциях.
     points: Vec<(Vec3, usize)>,
+    model: Option<Arc<gam::Model>>,
+    meshes: Vec<OnceLock<Option<TriMesh>>>,
 }
 
-pub fn surface(id: &str, model: &gam::Model) -> std::sync::Arc<Surface> {
+pub fn surface(id: &str, model: Arc<gam::Model>) -> Arc<Surface> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    static CACHE: Mutex<Option<HashMap<String, Arc<Surface>>>> = Mutex::new(None);
+    use std::sync::{Mutex, Weak};
+    static CACHE: Mutex<Option<HashMap<String, Weak<Surface>>>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap();
-    c.get_or_insert_with(HashMap::new)
-        .entry(id.to_ascii_lowercase())
-        .or_insert_with(|| {
-            let mut seen = std::collections::HashSet::new();
-            let points = model.meshes.iter().flat_map(|m| m.vertices.iter())
-                .map(|v| Vec3::from(v.pos))
-                .filter(|p| p.is_finite() && seen.insert(p.to_array().map(f32::to_bits)));
-            Arc::new(Surface::new(points))
-        })
-        .clone()
+    let entry = c.get_or_insert_with(HashMap::new).entry(id.to_ascii_lowercase()).or_default();
+    if let Some(surface) = entry.upgrade() {
+        return surface;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let points = model.meshes.iter().flat_map(|m| m.vertices.iter())
+        .map(|v| Vec3::from(v.pos))
+        .filter(|p| p.is_finite() && seen.insert(p.to_array().map(f32::to_bits)));
+    let mut surface = Surface::new(points);
+    surface.meshes = (0..model.meshes.len()).map(|_| OnceLock::new()).collect();
+    surface.model = Some(model);
+    let surface = Arc::new(surface);
+    *entry = Arc::downgrade(&surface);
+    surface
 }
 
 /// Ближайшая к `p` точка модели.
@@ -122,7 +169,49 @@ impl Surface {
     fn new(points: impl IntoIterator<Item = Vec3>) -> Self {
         let mut points: Vec<_> = points.into_iter().enumerate().map(|(i, point)| (point, i)).collect();
         points.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x));
-        Self { points }
+        Self { points, model: None, meshes: Vec::new() }
+    }
+
+    pub fn model(&self) -> Option<&gam::Model> {
+        self.model.as_deref()
+    }
+
+    /// Из точки на коробке ищем жесть вдоль удара. На краю панели луч может пройти мимо,
+    /// тогда берём ближайшую точку видимого треугольника.
+    pub fn contact(&self, cfg: usize, at: Vec3, push: Vec3, reach: f32) -> Option<Vec3> {
+        let model = self.model()?;
+        let origin = Point3::from((at - push * reach).to_array());
+        let ray = Ray::new(origin, Vector3::from(push.to_array()));
+        let point = Point3::from(at.to_array());
+        let mut time = 2.0 * reach;
+        let mut hit = false;
+        let mut nearest = None;
+        let mut gap = reach * reach;
+        for (i, visible) in model.visible_cfg(cfg).into_iter().enumerate() {
+            if !visible { continue; }
+            let Some(mesh) = self.meshes[i].get_or_init(|| {
+                let mesh = &model.meshes[i];
+                if mesh.logo { return None; }
+                let points = mesh.vertices.iter().map(|v| Point3::from(v.pos)).collect();
+                let triangles: Vec<_> = mesh.indices.chunks_exact(3)
+                    .filter(|t| t.iter().all(|&i| mesh.vertices.get(i as usize).is_some_and(|v| Vec3::from(v.pos).is_finite())))
+                    .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+                (!triangles.is_empty()).then(|| TriMesh::new(points, triangles))
+            }) else { continue };
+            if let Some(t) = mesh.cast_local_ray(&ray, time, false) {
+                time = t;
+                hit = true;
+            } else if !hit {
+                let p = mesh.project_local_point(&point, false).point;
+                let d = (p - point).norm_squared();
+                if d < gap {
+                    gap = d;
+                    nearest = Some(p);
+                }
+            }
+        }
+        let result = if hit { Some(ray.point_at(time)) } else { nearest }?;
+        Some(Vec3::new(result.x, result.y, result.z))
     }
 
     fn split_at_x(&self, x: f32) -> (&[(Vec3, usize)], &[(Vec3, usize)]) {
@@ -191,28 +280,36 @@ impl Dents {
 
     /// Вдавить точку `center` части на `push` (направление и глубина) в шаре `radius`. Рядом с вмятиной того же
     /// направления — углубить её.
-    pub fn add(&mut self, center: Vec3, push: Vec3, radius: f32, fold: f32) {
-        if !push.is_finite() || !center.is_finite() || push.length_squared() < 1e-8 {
-            return;
+    pub fn add(&mut self, mut dent: Dent, scrape: bool) -> bool {
+        let Dent { center, push, radius, fold, stretch } = dent;
+        if !push.is_finite() || !center.is_finite() || push.length_squared() < 1e-8 || self.limit <= 0.0 {
+            return false;
         }
         let dir = push.normalize();
         let limit = self.limit;
-        let deepen = |d: &mut Dent| {
-            d.push = (d.push + push).clamp_length_max(limit);
+        if let Some(d) = self.list.iter_mut().find(|d| d.center.distance_squared(center) < (d.radius.min(radius) * 0.5).powi(2) && d.push.normalize_or_zero().dot(dir) > 0.5) {
+            let old = *d;
+            if scrape && push.length_squared() <= d.push.length_squared() {
+                return false;
+            }
+            d.push = (if scrape { push } else { d.push + push }).clamp_length_max(limit);
             d.radius = d.radius.max(radius);
             d.fold = d.fold.max(fold);
-        };
-        if let Some(d) = self.list.iter_mut().find(|d| d.center.distance(center) < d.radius * 0.5 && d.push.normalize_or_zero().dot(dir) > 0.5) {
-            deepen(d);
-            return;
-        }
-        if self.list.len() >= MAX_DENTS {
-            if let Some(d) = self.list.iter_mut().min_by(|a, b| a.center.distance_squared(center).total_cmp(&b.center.distance_squared(center))) {
-                deepen(d);
+            if scrape || stretch.length_squared() > d.stretch.length_squared() {
+                d.stretch = stretch;
             }
-            return;
+            return *d != old;
         }
-        self.list.push(Dent { center, push: push.clamp_length_max(limit), radius, fold });
+        dent.push = push.clamp_length_max(limit);
+        if self.list.len() >= MAX_DENTS {
+            let weight = |d: &Dent| d.push.length_squared() * d.radius.powi(2);
+            let weakest = self.list.iter_mut().min_by(|a, b| weight(a).total_cmp(&weight(b))).unwrap();
+            if weight(&dent) <= weight(weakest) { return false; }
+            *weakest = dent;
+        } else {
+            self.list.push(dent);
+        }
+        true
     }
 
     /// Смещение точки части.
@@ -235,7 +332,10 @@ impl Dents {
         }
         // Точки нормали отстоят от вершины на `E`; запас порога — чтобы округление не отбросило касающуюся вмятину.
         let (lo, hi) = (lo - Vec3::splat(E), hi + Vec3::splat(E));
-        let near: Vec<Dent> = self.list.iter().filter(|d| (d.center.clamp(lo, hi) - d.center).length_squared() < d.radius * d.radius * 1.001 + 1e-6).copied().collect();
+        let near: Vec<Dent> = self.list.iter().filter(|d| {
+            let bound = if d.stretch == Vec3::ZERO { d.radius } else { 2.0 * d.radius };
+            (d.center.clamp(lo, hi) - d.center).length_squared() < bound * bound * 1.001 + 1e-6
+        }).copied().collect();
         if near.is_empty() {
             return;
         }
@@ -265,7 +365,8 @@ fn offset_in(list: &[Dent], limit: f32, p: Vec3) -> Vec3 {
     let mut d = Vec3::ZERO;
     for dent in list {
         let r = p - dent.center;
-        let t2 = r.length_squared() / (dent.radius * dent.radius);
+        let along = r.dot(dent.stretch);
+        let t2 = (r.length_squared() - along * along) / (dent.radius * dent.radius);
         if t2 >= 1.0 {
             continue;
         }
@@ -328,6 +429,9 @@ pub fn write(dents: &Dents, rt: &mut crate::formats::xml::Element) {
         if d.fold > 0.0 {
             e.set(&format!("Fold{i}"), format!("{:.3}", d.fold));
         }
+        if d.stretch != Vec3::ZERO {
+            e.set(&format!("Stretch{i}"), v(d.stretch));
+        }
     }
 }
 
@@ -338,7 +442,13 @@ pub fn read(rt: &crate::formats::xml::Element) -> Dents {
     let num = |k: &str| n.attr(k).and_then(|v| v.trim().parse::<f32>().ok());
     let size = num("Size").unwrap_or(0.0).max(0.0) as usize;
     let list = (0..size.min(MAX_DENTS))
-        .filter_map(|i| Some(Dent { center: vec(&format!("Center{i}"))?, push: vec(&format!("Push{i}"))?, radius: num(&format!("Radius{i}"))?.max(0.01), fold: num(&format!("Fold{i}")).unwrap_or(0.0).max(0.0) }))
+        .filter_map(|i| Some(Dent {
+            center: vec(&format!("Center{i}"))?,
+            push: vec(&format!("Push{i}"))?,
+            radius: num(&format!("Radius{i}"))?.max(0.01),
+            fold: num(&format!("Fold{i}")).unwrap_or(0.0).max(0.0),
+            stretch: bounded_stretch(vec(&format!("Stretch{i}")).unwrap_or_default()),
+        }))
         .collect();
     Dents { list, limit: num("Limit").unwrap_or(MAX_DEPTH).clamp(0.0, MAX_DEPTH) }
 }
@@ -346,6 +456,10 @@ pub fn read(rt: &crate::formats::xml::Element) -> Dents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn round(center: Vec3, push: Vec3, radius: f32, fold: f32) -> Dent {
+        Dent { center, push, radius, fold, stretch: Vec3::ZERO }
+    }
 
     /// Отбор вмятин по рамке меша (№241) не меняет ни одного бита: сверка с полным перебором `offset` на мешах, задетых
     /// вмятинами целиком (мелком и большом), краем и не задетых вовсе.
@@ -357,9 +471,11 @@ mod tests {
             (seed >> 8) as f32 / (1u32 << 24) as f32
         };
         let mut dents = Dents::new(Vec3::new(1.2, 0.8, 2.0));
-        for _ in 0..MAX_DENTS {
+        for i in 0..MAX_DENTS {
             let c = Vec3::new(rnd() * 4.0 - 2.0, rnd() * 3.0 - 1.5, rnd() * 6.0 - 3.0);
-            dents.add(c, Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.3, 0.2 + rnd() * 0.8, if rnd() > 0.5 { rnd() } else { 0.0 });
+            let mut dent = round(c, Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.3, 0.2 + rnd() * 0.8, if rnd() > 0.5 { rnd() } else { 0.0 });
+            if i % 2 == 0 { dent.stretch = Vec3::X * MAX_STRETCH; }
+            dents.add(dent, false);
         }
         for (shift, size, count) in [(Vec3::ZERO, 2.0, 400), (Vec3::ZERO, 3.0, 4103), (Vec3::new(1.5, 0.0, 2.5), 0.4, 400), (Vec3::new(0.0, 9.0, 0.0), 0.5, 400)] {
             let mut verts: Vec<gam::Vertex> = (0..count)
@@ -404,7 +520,7 @@ mod tests {
         let mut d = Dents::new(Vec3::new(1.0, 0.8, 1.5));
         assert!((d.limit - 0.32).abs() < 1e-5);
         for _ in 0..20 {
-            d.add(Vec3::new(0.0, 0.0, 1.5), Vec3::new(0.0, 0.0, -0.1), 0.8, 0.0);
+            d.add(round(Vec3::new(0.0, 0.0, 1.5), Vec3::new(0.0, 0.0, -0.1), 0.8, 0.0), false);
         }
         assert_eq!(d.list.len(), 1, "удары в одно место углубляют одну вмятину");
         let at = d.offset(Vec3::new(0.0, 0.0, 1.5));
@@ -416,7 +532,7 @@ mod tests {
     #[test]
     fn repair_relaxes_dents() {
         let mut d = Dents::new(Vec3::ONE);
-        d.add(Vec3::Z, Vec3::new(0.0, 0.0, -0.2), 0.8, 0.0);
+        d.add(round(Vec3::Z, Vec3::new(0.0, 0.0, -0.2), 0.8, 0.0), false);
         d.relax(0.5);
         assert!((d.list[0].push.z + 0.1).abs() < 1e-5);
         d.relax(0.0);
@@ -441,7 +557,7 @@ mod tests {
     #[test]
     fn box_shrinks_on_hit_side_only() {
         let mut d = Dents::new(Vec3::new(1.0, 0.8, 1.5));
-        d.add(Vec3::new(0.0, 0.5, 1.5), Vec3::new(0.0, 0.0, -0.3), 1.2, 0.0);
+        d.add(round(Vec3::new(0.0, 0.5, 1.5), Vec3::new(0.0, 0.0, -0.3), 1.2, 0.0), false);
         let (c, h) = shrink_box(&d, Mat4::IDENTITY, Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 0.8, 1.5));
         assert!(h.z < 1.5 && h.z >= 1.5 * (1.0 - BOX_SHRINK * 0.5) - 1e-4, "{h}");
         assert!(c.z < 0.0, "середина уходит от удара: {c}");
@@ -452,7 +568,7 @@ mod tests {
     #[test]
     fn normals_tilt_inside_dent() {
         let mut d = Dents::new(Vec3::splat(1.0));
-        d.add(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -0.3, 0.0), 1.0, 0.0);
+        d.add(round(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -0.3, 0.0), 1.0, 0.0), false);
         let mut v = [gam::Vertex { pos: [0.5, 1.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2], uv2: [0.0; 2] }];
         d.deform(&mut v);
         assert!(v[0].pos[1] < 1.0);
@@ -462,13 +578,18 @@ mod tests {
     #[test]
     fn save_roundtrip() {
         let mut d = Dents::new(Vec3::splat(1.0));
-        d.add(Vec3::new(0.1, 0.2, 0.3), Vec3::new(0.0, -0.1, 0.0), 0.5, 0.8);
+        let mut dent = round(Vec3::new(0.1, 0.2, 0.3), Vec3::new(0.0, -0.1, 0.0), 0.5, 0.8);
+        dent.stretch = Vec3::Z * 0.67;
+        d.add(dent, false);
         let mut rt = crate::formats::xml::Element::new("Runtime");
         write(&d, &mut rt);
         let back = read(&rt);
         assert_eq!(back.list.len(), 1);
         assert!((back.list[0].center - d.list[0].center).length() < 1e-3 && (back.limit - d.limit).abs() < 1e-3);
         assert!((back.list[0].fold - 0.8).abs() < 1e-3);
+        assert!((back.list[0].stretch - dent.stretch).length() < 1e-3);
+        rt.children[0].attrs.retain(|(name, _)| name != "Stretch0");
+        assert_eq!(read(&rt).list[0].stretch, Vec3::ZERO);
     }
     /// Удар корпусом в лоб: капот за мордой встаёт складками поперёк удара, а не только уезжает назад (№125).
     #[test]
@@ -476,12 +597,71 @@ mod tests {
         let pts: Vec<Vec3> = (0..10).map(|i| Vec3::new(0.0, 0.9, 1.4 - i as f32 * 0.08)).collect();
         let lift = |fold: f32| {
             let mut d = Dents::new(Vec3::new(0.8, 0.8, 1.5));
-            d.add(Vec3::new(0.0, 0.5, 1.5), Vec3::new(0.0, 0.0, -0.25), 1.0, fold);
+            d.add(round(Vec3::new(0.0, 0.5, 1.5), Vec3::new(0.0, 0.0, -0.25), 1.0, fold), false);
             pts.iter().map(|&p| d.offset(p).y.abs()).fold(0.0f32, f32::max)
         };
         assert!(lift(0.0) < 1e-6, "гладкая вмятина капот не поднимает");
         assert!(lift(super::CRASH_FOLD) > 0.05, "складки: {}", lift(super::CRASH_FOLD));
-        assert_eq!(crash(10.0, 1.0, 1.0).map(|s| s.2), Some(super::CRASH_FOLD));
-        assert_eq!(shell(1.0).2, 0.0);
+        assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0).map(|s| s.fold), Some(super::CRASH_FOLD));
+        assert_eq!(shell(1.0).fold, 0.0);
+    }
+
+    #[test]
+    fn scrape_extends_along_slide() {
+        let slide = Vec3::Z * 15.0;
+        let size = crash(2.0, slide, 1.0, 1.0).unwrap();
+        let mut d = Dents::new(Vec3::ONE);
+        let stretch = crash_stretch(Vec3::X, Vec3::Y, slide, size.fold);
+        let dent = Dent { center: Vec3::ZERO, push: Vec3::X * size.depth, radius: size.radius, fold: size.fold, stretch };
+        assert!(size.scrape && d.add(dent, size.scrape));
+        assert!(!d.add(dent, size.scrape));
+        assert!(size.depth <= 0.035);
+        assert!(d.offset(Vec3::Z * 1.5 * size.radius).length() > 0.001);
+        assert_eq!(d.offset(Vec3::Y * 1.5 * size.radius), Vec3::ZERO);
+
+        let mut d = Dents::new(Vec3::ONE);
+        let crush = Dent { push: Vec3::X * 0.15, stretch: Vec3::Y * 0.67, ..dent };
+        assert!(d.add(crush, false));
+        assert!(!d.add(dent, size.scrape));
+        assert_eq!(d.list, [crush]);
+    }
+
+    #[test]
+    fn contact_hits_inside_visible_triangle() {
+        let panel = |z| gam::Mesh {
+            name: String::new(), mesh_type: 0, node: 0, material: 0, logo: false,
+            vertices: [[-2.0, -2.0, z], [2.0, -2.0, z], [0.0, 2.0, z]].into_iter()
+                .map(|pos| gam::Vertex {
+                    pos, normal: [0.0, 0.0, 1.0], uv: [0.0; 2], color: [255; 4], uv1: [0.0; 2], uv2: [0.0; 2],
+                }).collect(),
+            indices: vec![0, 1, 2], local: Vec::new(), influences: Vec::new(),
+        };
+        let model = gam::Model {
+            dir: Default::default(), bones: Vec::new(), meshes: vec![panel(0.0), panel(0.2)], skins: Vec::new(),
+            groups: vec![gam::MeshGroup { name: String::new(), meshes: vec![0, 1], variants: vec![vec![0], vec![1]] }],
+            collision: None, geoms: Vec::new(), hier_geoms: Vec::new(), limits: Vec::new(),
+            bbox_min: [-2.0, -2.0, 0.0], bbox_max: [2.0, 2.0, 0.2], animations: Vec::new(),
+        };
+        let surface = surface("test: contact_hits_inside_visible_triangle", Arc::new(model));
+        let at = Vec3::new(0.25, 0.0, 0.4);
+        for (cfg, z) in [(0, 0.0), (1, 0.2)] {
+            let point = surface.contact(cfg, at, -Vec3::Z, 0.6).unwrap();
+            assert!(point.distance(Vec3::new(0.25, 0.0, z)) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn full_list_does_not_move_unrelated_hit() {
+        let mut d = Dents::new(Vec3::ONE);
+        for i in 0..MAX_DENTS {
+            d.add(round(Vec3::X * i as f32, Vec3::Y * 0.04, 0.2, 0.0), false);
+        }
+        let before = d.list.clone();
+        let center = Vec3::X * MAX_DENTS as f32;
+        assert!(!d.add(round(center, Vec3::Y * 0.01, 0.2, 0.0), false));
+        assert_eq!(d.list, before);
+        assert!(d.add(round(center, Vec3::Y * 0.10, 0.2, 0.0), false));
+        assert!(d.list.iter().any(|dent| dent.center == center));
+        assert_eq!(d.list.iter().filter(|dent| before.contains(dent)).count(), MAX_DENTS - 1);
     }
 }

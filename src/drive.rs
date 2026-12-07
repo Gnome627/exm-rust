@@ -864,11 +864,11 @@ impl Unit {
             p.effects = Some(vec![crate::anim::STAND1, crate::anim::RESERVED1]);
             p.anim = Some(crate::anim::STAND1);
             // Модель уже у рендера — с диска не читать (загрузки посреди игры — фризы).
-            p.surface = p.handle.and_then(|h| renderer.dynamic_gam(h)).map(|m| crate::deform::surface(&p.model, &m));
+            p.surface = p.handle.and_then(|h| renderer.dynamic_gam(h)).map(|m| crate::deform::surface(&p.model, m));
         }
         // Шасси мнётся от ударов корпусом (`Unit::dent`, №125).
         for p in parts.iter_mut().filter(|p| p.role == Role::Chassis) {
-            p.surface = p.handle.and_then(|h| renderer.dynamic_gam(h)).map(|m| crate::deform::surface(&p.model, &m));
+            p.surface = p.handle.and_then(|h| renderer.dynamic_gam(h)).map(|m| crate::deform::surface(&p.model, m));
         }
         let wheels: Vec<Piece> = spec
             .wheels
@@ -1547,7 +1547,7 @@ impl Unit {
     /// корпусом (со складками) — ещё и само шасси: бампер и крылья (№125). `project` — точку сперва на коробку части
     /// (волна приходит из своей середины). Точки крепления детей и коробки корпуса идут следом.
     fn dent(&mut self, chassis: Mat4, part: usize, at: Vec3, dir: Vec3, size: crate::deform::Size, project: bool) -> Option<usize> {
-        if size.0 <= 1e-4 || self.hidden {
+        if size.depth <= 1e-4 || self.hidden {
             return None;
         }
         let mut part = part;
@@ -1559,7 +1559,7 @@ impl Unit {
             match p.parent {
                 Some(up) => part = up,
                 None => {
-                    if size.2 > 0.0 && p.role == Role::Chassis {
+                    if size.fold > 0.0 && p.role == Role::Chassis {
                         self.dent_piece(chassis, part, at, dir, size, false);
                     }
                     part = self.nearest_shell(chassis, at)?;
@@ -1572,31 +1572,40 @@ impl Unit {
     }
 
     /// Вмятина самой части `part` (`Unit::dent`).
-    fn dent_piece(&mut self, chassis: Mat4, part: usize, at: Vec3, dir: Vec3, (depth, radius, fold): crate::deform::Size, project: bool) -> Option<usize> {
+    fn dent_piece(&mut self, chassis: Mat4, part: usize, at: Vec3, dir: Vec3, size: crate::deform::Size, project: bool) -> Option<usize> {
         let piece = self.parts.get_mut(part).filter(|p| p.attached())?;
         let to_local = (chassis * Mat4::from_translation(piece.shift) * piece.local).inverse();
+        let crate::deform::Size { depth, radius, fold, slide, scrape } = size;
         let mut c = to_local.transform_point3(at);
         if project {
             c = c.clamp(piece.center - piece.half, piece.center + piece.half);
         }
-        // Точка касания лежит на коробке корпуса, а модель внутри неё: середина вмятины — на ближайшей точке модели,
-        // иначе шар вмятины до жести не достаёт (issue #73: удары о стену не мяли).
-        if let Some(p) = piece.surface.as_deref().and_then(|s| crate::deform::nearest(s, c)) {
-            c = p;
-        }
         let mut d = to_local.transform_vector3(dir).normalize_or_zero();
-        // Вдавливается внутрь части, как бы ни смотрела нормаль касания.
         if d.dot(piece.center - c) < 0.0 {
             d = -d;
         }
-        // Удар корпусом: преграда встречает первым самое выступающее навстречу ей (бампер под решёткой), а не точку у
-        // середины касаний (№125).
-        if fold > 0.0 {
-            if let Some(p) = piece.surface.as_deref().and_then(|s| crate::deform::foremost(s, c, d, radius * 0.6)) {
-                c = p;
-            }
+        let crash = fold > 0.0;
+        if let Some(surface) = piece.surface.as_deref() {
+            let hit = if crash {
+                let cfg = surface.model().zip(piece.groups.as_ref()).map_or(0, |(m, g)| g.cfg(m));
+                surface.contact(cfg, c, d, radius.max(0.55))
+            } else {
+                None
+            };
+            c = hit.unwrap_or_else(|| {
+                let p = crate::deform::nearest(surface, c).unwrap_or(c);
+                if crash { crate::deform::foremost(surface, p, d, radius * 0.6).unwrap_or(p) } else { p }
+            });
         }
-        piece.dents.add(c, d * depth, radius, fold);
+        let stretch = if crash {
+            let up = to_local.transform_vector3(chassis.transform_vector3(Vec3::Y));
+            crate::deform::crash_stretch(d, up, to_local.transform_vector3(slide), fold)
+        } else {
+            Vec3::ZERO
+        };
+        if !piece.dents.add(crate::deform::Dent { center: c, push: d * depth, radius, fold, stretch }, scrape) {
+            return None;
+        }
         piece.dents_dirty = true;
         self.place_children();
         self.hull_dirty = true;
@@ -8796,7 +8805,7 @@ impl Drive {
         if let Some(part) = dented.filter(|_| std::env::var_os("EXM_DEBUG_CRASH").is_some()) {
             let p = &unit.parts[part];
             let deepest = p.dents.list.iter().map(|d| p.dents.offset(d.center).length()).fold(0.0, f32::max);
-            println!("t={:.2} с: вмятина {victim:?} часть {part} ({}) глубина {:.3} радиус {:.2}; вмятин {}, глубже всего {deepest:.3} из {:.3}", self.clock, p.model, size.0, size.1, p.dents.list.len(), p.dents.limit);
+            println!("t={:.2} с: вмятина {victim:?} часть {part} ({}) глубина {:.3} радиус {:.2} скольжение {:.2} м/с; вмятин {}, глубже всего {deepest:.3} из {:.3}", self.clock, p.model, size.depth, size.radius, size.slide.length(), p.dents.list.len(), p.dents.limit);
             if let Some(c) = unit.parts.iter().find(|c| c.role == Role::Chassis && !c.dents.is_empty()) {
                 let deepest = c.dents.list.iter().map(|d| c.dents.offset(d.center).length()).fold(0.0, f32::max);
                 println!("  шасси ({}): вмятин {}, глубже всего {deepest:.3} из {:.3}", c.model, c.dents.list.len(), c.dents.limit);
@@ -8837,7 +8846,8 @@ impl Drive {
 
     /// Вмятина от удара корпусом (`deform.rs`): машине доля удара по массам — лёгкая мнётся сильнее тяжёлой.
     fn crash_dent(&mut self, impact: &physics::Impact) {
-        if self.deform <= 0.0 || impact.speed <= crate::deform::CRASH_SPEED {
+        if self.deform <= 0.0 || (impact.speed <= crate::deform::CRASH_SPEED
+            && impact.slide.length_squared() <= crate::deform::SCRAPE_SPEED.powi(2)) {
             return;
         }
         // Колесо (посадка с прыжка, наезд на бордюр) кузов не мнёт: оно `owner_of` отдаётся шасси, а шасси — ближайшей
@@ -8865,7 +8875,7 @@ impl Drive {
             physics::Obstacle::Car(c) => self.owner_of(c).and_then(|(o, _)| self.unit(o)).map_or(1.0, |u| share(self.physics.car_mass(&u.car))),
             physics::Obstacle::Loose(other, halved) => share(other) * if halved { 0.5 } else { 1.0 },
         };
-        let Some(size) = crate::deform::crash(impact.speed, share, self.deform) else { return };
+        let Some(size) = crate::deform::crash(impact.speed, impact.slide, share, self.deform) else { return };
         self.dent_unit(victim, part, impact.middle, -impact.normal, size, false);
     }
 
