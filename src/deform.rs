@@ -33,12 +33,14 @@ const BOX_SHRINK: f32 = 0.3;
 /// Удар корпусом: вмятина начинается со сближения `CRASH_SPEED` м/с, глубина — `CRASH_DEPTH` м на каждый м/с сверх него.
 pub const CRASH_SPEED: f32 = 4.0;
 pub const SCRAPE_SPEED: f32 = 5.0;
-const CRASH_DEPTH: f32 = 0.012;
+const CRASH_DEPTH: f32 = 0.008;
 const FULL_CRUSH_SPEED: f32 = 32.0;
-/// Складки удара корпусом (`Dent::fold`): поперечный сдвиг — доля глубины, длина волны складки вдоль удара ~0,6 м.
-/// Широкая вмятина без складок двигает всю морду почти ровно — машина выглядит короче, а не смятой (№125).
+/// Вытеснение жести поперёк удара (`Dent::fold`).
 const CRASH_FOLD: f32 = 0.8;
-const FOLD_WAVE: f32 = 10.0;
+/// Бюджет отношения суммы глубин к радиусам. У (1−t²)² наибольший наклон 8/(3√3).
+/// Ограничение сохраняет порядок близких вершин при перекрытии следов.
+const FRAME_SLOPE_BUDGET: f32 = 0.40;
+const PANEL_SLOPE_BUDGET: f32 = 0.16;
 /// Снаряд вида `BLAST` и взрывная волна (у волны — у самого центра, к краю шара волны слабеет).
 const SHELL_DEPTH: f32 = 0.03;
 const SHELL_RADIUS: f32 = 0.3;
@@ -50,7 +52,7 @@ pub struct Dent {
     pub center: Vec3,
     pub push: Vec3,
     pub radius: f32,
-    /// Складки (доля глубины): у удара корпусом жесть сминается гармошкой поперёк удара, у снаряда и волны — 0.
+    /// Доля выпучивания жести поперёк удара. У снаряда и волны — 0.
     pub fold: f32,
     /// Ось эллипсоида, умноженная на sqrt(1 − (короткая полуось / длинная)²); ноль у шара.
     pub stretch: Vec3,
@@ -91,7 +93,7 @@ pub fn full_crush_speed(top_speed: f32, alignment: f32) -> f32 {
     if !top_speed.is_finite() || top_speed <= 0.0 {
         return FULL_CRUSH_SPEED;
     }
-    let longitudinal = (0.90 * top_speed).clamp(13.0, FULL_CRUSH_SPEED);
+    let longitudinal = (0.90 * top_speed).clamp(27.0, FULL_CRUSH_SPEED);
     FULL_CRUSH_SPEED + (longitudinal - FULL_CRUSH_SPEED) * alignment.clamp(0.0, 1.0).powi(2)
 }
 
@@ -102,7 +104,7 @@ pub fn crash(speed: f32, slide: Vec3, share: f32, power: f32, full_crush_speed: 
     let scrape = ((tangential - SCRAPE_SPEED).max(0.0) * speed * 0.0015).min(0.035);
     let share = share.clamp(0.0, 1.0);
     let depth = crush.max(scrape) * share * power;
-    let start = (full_crush_speed * 0.5).max(9.0);
+    let start = (full_crush_speed * 0.37).max(9.0);
     let frame = ((speed * speed * share - start * start) / (full_crush_speed * full_crush_speed - start * start)).clamp(0.0, 1.0);
     (depth > 0.0).then(|| {
         let glancing = (tangential / (speed + tangential).max(1e-3)).clamp(0.0, 1.0);
@@ -137,7 +139,7 @@ pub fn wave(near: f32, power: f32) -> Size {
 
 /// Широкая зона смятия затухает вглубь корпуса, по направлению удара.
 pub fn crumple(center: Vec3, dir: Vec3, radius: f32, strength: f32, up: Vec3) -> Dent {
-    Dent { center, push: dir * (radius * 0.82).min(MAX_CRUSH) * strength, radius,
+    Dent { center, push: dir * (radius * 0.60).min(MAX_CRUSH) * strength, radius,
         fold: 0.36, stretch: dir * MAX_STRETCH, crush: true, crush_up: up }
 }
 
@@ -251,19 +253,10 @@ impl Surface {
 /// Складка удара корпусом в точке `r` от середины вмятины: поперёк удара, от его оси наружу, волной вдоль удара —
 /// капот и крылья за мятой мордой встают гармошкой. На оси удара — ноль (направления «наружу» там нет); фаза — по
 /// середине вмятины, у каждой своя.
-fn fold(dent: &Dent, r: Vec3) -> Vec3 {
-    let depth = dent.push.length();
-    let n = dent.push / depth;
-    let along = r.dot(n);
-    let side = r - n * along;
-    let off = side.length();
-    if off < 1e-4 {
-        return Vec3::ZERO;
-    }
-    let seed = dent.center.dot(Vec3::new(1.7, 2.3, 3.1));
-    let wave = (along * FOLD_WAVE + off * 3.0 + seed).sin();
-    let ramp = (off / (0.25 * dent.radius)).min(1.0);
-    side / off * (depth * dent.fold * wave * ramp)
+fn panel_bulge(dent: &Dent, r: Vec3) -> Vec3 {
+    let axis = dent.push.normalize_or_zero();
+    let side = r - axis * r.dot(axis);
+    side * (0.21 * dent.fold.min(1.0) * dent.push.length() / dent.radius)
 }
 
 /// Точка модели в шаре `reach` вокруг `c`, дальше всех выступающая против вдавливания `push` (что преграда встречает
@@ -316,7 +309,14 @@ impl Dents {
         }
         let dir = push.normalize();
         let limit = if crush { MAX_CRUSH } else { self.limit };
-        if let Some(d) = self.list.iter_mut().find(|d| d.crush == crush && d.center.distance_squared(center) < (d.radius.min(radius) * 0.5).powi(2) && d.push.normalize_or_zero().dot(dir) > 0.5) {
+        let structural = crush || fold > 0.0;
+        if let Some(d) = self.list.iter_mut().find(|d| {
+            let delta = d.center - center;
+            let delta = delta - d.crush_up * delta.dot(d.crush_up);
+            d.crush == crush && (d.fold > 0.0) == (fold > 0.0)
+                && delta.length_squared() < (d.radius.min(radius) * 0.5).powi(2)
+                && d.push.normalize_or_zero().dot(dir) > 0.5
+        }) {
             let old = *d;
             if crush {
                 if push.length_squared() > d.push.length_squared() {
@@ -326,10 +326,10 @@ impl Dents {
                 }
                 return *d != old;
             }
-            if scrape && push.length_squared() <= d.push.length_squared() {
+            if (scrape || structural) && push.length_squared() <= d.push.length_squared() {
                 return false;
             }
-            d.push = (if scrape { push } else { d.push + push }).clamp_length_max(limit);
+            d.push = (if scrape || structural { push } else { d.push + push }).clamp_length_max(limit);
             d.radius = d.radius.max(radius);
             d.fold = d.fold.max(fold);
             if scrape || stretch.length_squared() > d.stretch.length_squared() {
@@ -351,18 +351,19 @@ impl Dents {
 
     /// Смещение точки части.
     pub fn offset(&self, p: Vec3) -> Vec3 {
-        offset_in(&self.list, self.limit, p)
+        offset_in(&self.list, self.limit, crush_scales(&self.list), p)
     }
 
     /// Перенос основы подвески. Мелкие вмятины и складки жести сюда не входят.
     pub fn frame_offset(&self, p: Vec3) -> Vec3 {
+        let frame_scale = crush_scales(&self.list).0;
         self.list.iter().filter(|d| d.crush).map(|d| {
             // Продольное смятие от удара выше колёс передаётся вниз на лонжероны.
             let r = p - d.center;
             let r = if d.crush_up == Vec3::ZERO { r * Vec3::new(1.0, 0.40, 1.0) } else { r };
             d.push * dent_weight(d, r)
         })
-            .sum::<Vec3>().clamp_length_max(MAX_CRUSH)
+            .sum::<Vec3>() * frame_scale
     }
 
     /// Вершины меша под вмятинами: место и нормаль (нормаль — по смещённым соседним точкам касательной плоскости).
@@ -392,7 +393,8 @@ impl Dents {
         if near.is_empty() {
             return;
         }
-        let offset = |p: Vec3| offset_in(&near, self.limit, p);
+        let scales = crush_scales(&self.list);
+        let offset = |p: Vec3| offset_in(&near, self.limit, scales, p);
         for v in vertices {
             let p = Vec3::from(v.pos);
             let d = offset(p);
@@ -421,11 +423,23 @@ fn dent_weight(dent: &Dent, r: Vec3) -> f32 {
     if t2 >= 1.0 { 0.0 } else { bump(t2) }
 }
 
-fn offset_in(list: &[Dent], limit: f32, p: Vec3) -> Vec3 {
-    let mut d = Vec3::ZERO;
+fn crush_scales(list: &[Dent]) -> (f32, f32) {
+    let mut frame = 0.0;
+    let mut panel = 0.0;
+    for dent in list {
+        if dent.crush {
+            frame += dent.push.length() / dent.radius;
+        } else if dent.fold > 0.0 {
+            panel += dent.push.length() / dent.radius;
+        }
+    }
+    (FRAME_SLOPE_BUDGET / frame.max(FRAME_SLOPE_BUDGET), PANEL_SLOPE_BUDGET / panel.max(PANEL_SLOPE_BUDGET))
+}
+
+fn offset_in(list: &[Dent], limit: f32, (frame_scale, panel_scale): (f32, f32), p: Vec3) -> Vec3 {
+    let mut local = Vec3::ZERO;
+    let mut panel = Vec3::ZERO;
     let mut frame = Vec3::ZERO;
-    let mut axial = Vec3::ZERO;
-    let mut panel_folds = Vec3::ZERO;
     for dent in list {
         let r = p - dent.center;
         let k = dent_weight(dent, r);
@@ -433,28 +447,14 @@ fn offset_in(list: &[Dent], limit: f32, p: Vec3) -> Vec3 {
             continue;
         }
         if dent.crush {
-            if dent.crush_up == Vec3::ZERO {
-                frame += (dent.push + fold(dent, r)) * k;
-            } else {
-                axial += dent.push * k;
-                panel_folds += fold(dent, r) * k;
-            }
-            continue;
-        }
-        // Рябь жести: ±25% по точке, неподвижная на детали; у мятой складками — сильнее.
-        let w = 1.0 + (0.25 + 0.35 * dent.fold) * (r.x * 11.0 + r.z * 7.0).sin() * (r.y * 9.0 - r.x * 5.0).sin();
-        d += dent.push * k * w;
-        if dent.fold > 0.0 {
-            d += fold(dent, r) * k;
+            frame += dent.push * k;
+        } else if dent.fold > 0.0 {
+            panel += (dent.push + panel_bulge(dent, r)) * k;
+        } else {
+            local += dent.push * k;
         }
     }
-    let mut panel = d.clamp_length_max(limit);
-    if let Some(axis) = axial.try_normalize() {
-        // Смятие всего сечения поглощает продольную часть локальной вмятины.
-        let travel = axial.length();
-        panel -= axis * panel.dot(axis).clamp(-travel, travel);
-    }
-    panel + (frame + axial).clamp_length_max(MAX_CRUSH) + panel_folds.clamp_length_max(0.5)
+    frame * frame_scale + (panel * panel_scale + local).clamp_length_max(limit)
 }
 
 /// Коробка корпуса части после вмятин: середина и полуразмеры в осях машины. `local` — место части в машине. Каждая
@@ -465,7 +465,8 @@ pub fn shrink_box(dents: &Dents, local: Mat4, center: Vec3, half: Vec3) -> (Vec3
         return (center, half);
     }
     let inv = local.inverse();
-    let crushed = dents.list.iter().filter(|d| d.crush).map(|d| d.push.length()).fold(0.0, f32::max) / MAX_CRUSH;
+    let scales = crush_scales(&dents.list);
+    let crushed = dents.list.iter().filter(|d| d.crush).map(|d| d.push.length()).fold(0.0, f32::max) * scales.0 / MAX_CRUSH;
     let box_limit = BOX_SHRINK + 0.28 * crushed;
     let (mut c, mut h) = (center, half);
     for k in 0..3 {
@@ -479,7 +480,7 @@ pub fn shrink_box(dents: &Dents, local: Mat4, center: Vec3, half: Vec3) -> (Vec3
                     q[k] += s * half[k];
                     q[a] += (i as f32 * 0.5 - 1.0) * half[a];
                     q[b] += (j as f32 * 0.5 - 1.0) * half[b];
-                    let d = local.transform_vector3(dents.offset(inv.transform_point3(q)));
+                    let d = local.transform_vector3(offset_in(&dents.list, dents.limit, scales, inv.transform_point3(q)));
                     let inward = (-s * d[k]).max(0.0);
                     sum += inward;
                     max = max.max(inward);
@@ -691,7 +692,7 @@ mod tests {
             pts.iter().map(|&p| d.offset(p).y.abs()).fold(0.0f32, f32::max)
         };
         assert!(lift(0.0) < 1e-6, "гладкая вмятина капот не поднимает");
-        assert!(lift(super::CRASH_FOLD) > 0.05, "складки: {}", lift(super::CRASH_FOLD));
+        assert!(lift(super::CRASH_FOLD) > 0.006, "подъём капота: {}", lift(super::CRASH_FOLD));
         assert_eq!(crash(10.0, Vec3::ZERO, 1.0, 1.0, FULL_CRUSH_SPEED).map(|s| s.fold), Some(super::CRASH_FOLD));
         assert_eq!(shell(1.0).fold, 0.0);
     }
@@ -767,14 +768,14 @@ mod tests {
         let dent = crumple(Vec3::ZERO, Vec3::X, 1.8, full.crush, Vec3::ZERO);
         assert!(d.add(dent, false));
         assert!(!d.add(dent, false));
-        assert!(d.frame_offset(p).length() > 1.0);
+        assert!(d.frame_offset(p).length() > 0.6);
         let mut rt = crate::formats::xml::Element::new("Runtime");
         write(&d, &mut rt);
         let mut saved = read(&rt);
         assert!(saved.list[0].crush);
         assert!(saved.frame_offset(p).distance(d.frame_offset(p)) < 1e-3);
         saved.relax(0.5);
-        assert!(saved.frame_offset(p).distance(d.frame_offset(p) * 0.5) < 1e-3);
+        assert!(saved.frame_offset(p).length() < d.frame_offset(p).length());
         saved.relax(0.0);
         assert_eq!(saved.frame_offset(p), Vec3::ZERO);
     }
@@ -784,8 +785,8 @@ mod tests {
         let scout = full_crush_speed(55.0 / 3.6, 1.0);
         let bug = full_crush_speed(90.0 / 3.6, 1.0);
         let severity = |speed, reference| crash(speed, Vec3::ZERO, 1.0, 1.0, reference).unwrap().crush;
-        assert!(severity(13.3, scout) > 0.80);
-        assert!(severity(18.5, bug) > 0.50);
+        assert!((0.11..0.15).contains(&severity(13.3, scout)));
+        assert!((0.36..0.40).contains(&severity(18.5, bug)));
         assert_eq!(severity(8.0, scout), 0.0);
         assert_eq!(full_crush_speed(55.0 / 3.6, 0.0), FULL_CRUSH_SPEED);
         assert_eq!(full_crush_speed(0.0, 1.0), FULL_CRUSH_SPEED);
@@ -798,13 +799,34 @@ mod tests {
         let axis = Vec3::new(0.0, -0.12, -1.0).normalize();
         let crush = crumple(Vec3::new(0.0, 1.0, 0.0), axis, 1.8, 0.7, Vec3::Y);
         let mut d = Dents::new(Vec3::ONE);
-        d.add(round(upper, axis * 0.15, 0.8, 0.35), false);
         d.add(crush, false);
         let trace = |p| d.offset(p).dot(axis);
         assert!((trace(upper) - trace(lower)).abs() < 1e-5);
         assert!((trace(upper) - d.frame_offset(lower).dot(axis)).abs() < 1e-5);
         let mut rt = crate::formats::xml::Element::new("Runtime");
         write(&d, &mut rt);
-        assert_eq!(read(&rt).list[1].crush_up, Vec3::Y);
+        assert_eq!(read(&rt).list[0].crush_up, Vec3::Y);
+    }
+
+    #[test]
+    fn overlapping_old_crashes_preserve_edge_direction() {
+        let mut dents = Dents::new(Vec3::ONE);
+        for i in 0..5 {
+            let center = Vec3::new(0.04 * i as f32, 0.2 * i as f32, 0.19 * i as f32);
+            let axis = Vec3::new(0.08 * i as f32, -0.1, -1.0).normalize();
+            dents.list.push(Dent { center, push: axis * 1.2, radius: 1.3, fold: 0.36,
+                stretch: axis * MAX_STRETCH, crush: true, crush_up: Vec3::Y });
+            dents.list.push(round(center, axis * 0.28, 0.55, 0.8));
+        }
+        for x in -10..10 {
+            for z in -20..20 {
+                let p = Vec3::new(x as f32 * 0.09, 0.42, z as f32 * 0.09);
+                for edge in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE.normalize()] {
+                    let edge = edge * 0.06;
+                    let deformed = edge + dents.offset(p + edge) - dents.offset(p);
+                    assert!(edge.dot(deformed) > 0.3 * edge.length_squared(), "{p}, {edge}: {deformed}");
+                }
+            }
+        }
     }
 }
