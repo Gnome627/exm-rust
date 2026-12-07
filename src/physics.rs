@@ -3832,6 +3832,13 @@ impl Physics {
             .collect()
     }
 
+    /// Крепление для модели в мастерской с учётом смятия и схождения.
+    pub fn wheel_model_mount(&self, car: &Car, index: usize) -> Option<Mat4> {
+        let wheel = self.car_wheels.get(&car.body)?.get(index)?.as_ref()?;
+        let (scale, rot, at) = wheel.mount.to_scale_rotation_translation();
+        Some(Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(wheel.toe) * rot, at))
+    }
+
     /// Ход колёс вверх от точки крепления в осях машины.
     pub fn wheel_rise(&self, car: &Car, places: &[Mat4]) -> Vec<f32> {
         let inv = self.car_transform(car).inverse();
