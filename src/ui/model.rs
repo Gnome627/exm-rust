@@ -421,7 +421,8 @@ impl ModelWnd {
             let gun = guns.contains(&i);
             // Часть машины на том же месте сборки и той же модели — её вид.
             let seen = look.and_then(|l| l.parts.get(i)).filter(|l| l.model.eq_ignore_ascii_case(&p.model));
-            let at = if gun { Mat4::from_translation(p.local.w_axis.truncate()) } else { p.local };
+            let local = seen.map_or(p.local, |l| l.local);
+            let at = if gun { Mat4::from_translation(local.w_axis.truncate()) } else { local };
             let at = Mat4::from_translation(seen.map_or(Vec3::ZERO, |l| l.shift)) * at;
             // Габариты — по частям (`m_pGeoms[0]`) и орудиям со стволами; подвеска и прочие детали без своего тела
             // в них не входят.
@@ -432,9 +433,10 @@ impl ModelWnd {
             let decals = seen.filter(|_| !gun).and_then(|l| l.decals.clone());
             nodes.push(Node { model: p.model.clone(), skin: skin_of(&p.model), cfg: seen.map_or(0, |l| l.cfg), belong: Some(belong), at, dents: seen.and_then(|l| l.dents.clone()), decals });
         }
-        for w in &spec.wheels {
-            embrace(&w.model, w.mount);
-            nodes.push(Node { belong: Some(belong), ..Node::plain(w.model.clone(), skin_of(&w.model), 0, w.mount) });
+        for (i, w) in spec.wheels.iter().enumerate() {
+            let at = look.and_then(|look| look.wheel_mounts.get(i).copied().flatten()).unwrap_or(w.mount);
+            embrace(&w.model, at);
+            nodes.push(Node { belong: Some(belong), ..Node::plain(w.model.clone(), skin_of(&w.model), 0, at) });
         }
         if nodes.is_empty() || lo.x > hi.x {
             self.nodes.clear();

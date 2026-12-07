@@ -608,8 +608,8 @@ pub struct Unit {
     /// Удары, ждущие разбора по мешам в `sync` (`BreakModel`): часть, попадание, износ прочности (`None` — только
     /// декаль: попадание в призрака сети, меши ему ломает владелец).
     breaks: Vec<(usize, HitAt, Option<f32>)>,
-    /// Подвеска каждого колеса: номер детали в `parts` и `SuspensionRange`.
-    suspensions: Vec<Option<(usize, f32)>>,
+    /// Подвеска каждого колеса: номер детали в `parts`, `SuspensionRange` и исходная матрица `LP_SSP`.
+    suspensions: Vec<Option<(usize, f32, Mat4)>>,
     guns: Vec<Gun>,
     /// Здоровье машины — `MaxHealth` шасси.
     pub health: f32,
@@ -730,6 +730,7 @@ pub struct PartLook {
     pub cfg: usize,
     pub dents: Option<std::sync::Arc<crate::deform::Dents>>,
     pub shift: Vec3,
+    pub local: Mat4,
     /// Декали части в осях её модели (№204: у оригинала окно рисует узлы части с детьми, `SgDecalsNode` — ребёнок).
     pub decals: Option<std::sync::Arc<crate::decals::Local>>,
 }
@@ -739,6 +740,8 @@ pub struct PartLook {
 pub struct VehicleLook {
     pub rev: u64,
     pub parts: Vec<PartLook>,
+    /// Положение колёс без хода пружины и вращения, заполнено при смятой раме.
+    pub wheel_mounts: Vec<Option<Mat4>>,
 }
 
 static LOOK_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -898,7 +901,7 @@ impl Unit {
             parts,
             wheels,
             breaks: Vec::new(),
-            suspensions: spec.wheels.iter().map(|w| w.suspension.map(|p| (p, w.suspension_range))).collect(),
+            suspensions: spec.wheels.iter().map(|w| w.suspension.map(|p| (p, w.suspension_range, spec.parts[p].local))).collect(),
             guns: spec.guns.iter().map(|g| Gun::new(g, g.base, g.barrel)).collect(),
             health: spec.max_health.max(1.0),
             max_health: spec.max_health.max(1.0),
@@ -1329,7 +1332,7 @@ impl Unit {
                 }
                 for i in 0..self.wheels.len() {
                     // Подвеска — `SetProperty(8704, гибель)`; колесо отлетает или играет гибель само.
-                    if let Some((s, _)) = self.suspensions.get(i).copied().flatten() {
+                    if let Some((s, ..)) = self.suspensions.get(i).copied().flatten() {
                         self.parts[s].action = Some(death_action(seed));
                     }
                     if coin(seed) {
@@ -1354,7 +1357,7 @@ impl Unit {
                     }
                 }
                 for i in 0..self.wheels.len() {
-                    if let Some((s, _)) = self.suspensions.get(i).copied().flatten() {
+                    if let Some((s, ..)) = self.suspensions.get(i).copied().flatten() {
                         self.parts[s].action = Some(death_action(seed));
                     }
                     if self.wheels[i].attached() {
@@ -1689,23 +1692,37 @@ impl Unit {
             let (c, hh) = crate::deform::shrink_box(&p.dents, Mat4::from_translation(p.shift) * p.local, center + p.shift, half);
             physics.set_car_box(h, c, hh);
         }
-        let frame = self.parts.iter().find(|p| p.role == Role::Chassis && p.attached());
-        let bent = frame.is_some_and(|p| p.dents.list.iter().any(|d| d.crush));
+        let frame = self.parts.iter().position(|p| p.role == Role::Chassis && p.attached());
+        let bent = frame.is_some_and(|i| self.parts[i].dents.list.iter().any(|d| d.crush));
         if self.bent_suspension || bent {
             self.bent_suspension = bent;
+            self.look_dirty = true;
             let frame = frame.filter(|_| bent);
-            let frame_pos = frame.map_or(Mat4::IDENTITY, |p| Mat4::from_translation(p.shift) * p.local);
+            let frame_pos = frame.map_or(Mat4::IDENTITY, |i| {
+                let p = &self.parts[i];
+                Mat4::from_translation(p.shift) * p.local
+            });
             let to_frame = frame_pos.inverse();
-            let shift = |at| frame.map_or(Vec3::ZERO, |p| frame_pos.transform_vector3(p.dents.frame_offset(to_frame.transform_point3(at))));
             for (i, wheel) in self.wheels.iter().enumerate() {
+                let shift = |at| frame.map_or(Vec3::ZERO, |j| {
+                    frame_pos.transform_vector3(self.parts[j].dents.frame_offset(to_frame.transform_point3(at)))
+                });
                 let at = wheel.local.w_axis.truncate();
                 let cap = (wheel.half.y * 0.9).min(0.85);
                 let travel = shift(at).clamp_length_max(cap);
                 let side = shift(at + 0.35 * Vec3::Z).x - shift(at - 0.35 * Vec3::Z).x;
                 let toe = (side / 0.7).atan().clamp(-0.16, 0.16);
                 physics.set_wheel_mount(&mut self.car, i, at + travel, toe);
+                let suspension = self.suspensions[i].map(|(part, _, rest)| {
+                    let local = suspension_after_crush(rest, at, travel, toe);
+                    self.parts[part].local = local;
+                    (part, local.w_axis.truncate() - rest.w_axis.truncate())
+                });
                 if (travel.length_squared() > 1e-4 || toe.abs() > 0.01) && std::env::var_os("EXM_DEBUG_CRASH").is_some() {
                     println!("  крепление колеса {i}: смещение {:.3?} м, схождение {:.1}°", travel.to_array(), toe.to_degrees());
+                    if let Some((part, delta)) = suspension {
+                        println!("  подвеска колеса {i} ({}): смещение {:.3?} м", self.parts[part].model, delta.to_array());
+                    }
                 }
             }
         }
@@ -1898,7 +1915,7 @@ impl Unit {
         // Те же позы нужны и подвескам, и рендеру: не искать тела колёс второй раз.
         let rise = physics.wheel_rise(&self.car, &places);
         for (w, wheel) in self.wheels.iter().enumerate() {
-            let Some((p, range)) = self.suspensions.get(w).copied().flatten() else { continue };
+            let Some((p, range, _)) = self.suspensions.get(w).copied().flatten() else { continue };
             let Some(h) = self.parts.get(p).filter(|p| p.attached()).and_then(|p| p.handle) else { continue };
             renderer.set_dynamic_manual(h, true);
             if wheel.attached() && range > 0.0 {
@@ -1921,13 +1938,13 @@ impl Unit {
             renderer.add_vehicle_sky(self.car.body().into_raw_parts(), chassis, handles);
         }
         if std::mem::take(&mut self.look_dirty) {
-            self.look = std::sync::Arc::new(self.make_look(game));
+            self.look = std::sync::Arc::new(self.make_look(game, physics));
         }
         lap(3);
     }
 
     /// Вид частей для окон с моделью: вариант групп, вмятины, сдвиг на мятой точке крепления.
-    fn make_look(&mut self, game: &Game) -> VehicleLook {
+    fn make_look(&mut self, game: &Game, physics: &physics::Physics) -> VehicleLook {
         let cat = crate::decals::catalog(game);
         let parts = self
             .parts
@@ -1941,10 +1958,42 @@ impl Unit {
                     .filter(|_| matches!(p.fate, Fate::Attached) && !p.decals.is_empty())
                     .and_then(|m| crate::decals::local(&cat, &m, cfg, &mut p.decals, (!p.dents.is_empty()).then_some(&p.dents)))
                     .map(std::sync::Arc::new);
-                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift, decals }
+                PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift, local: p.local, decals }
             })
             .collect();
-        VehicleLook { rev: LOOK_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, parts }
+        let wheel_mounts = if self.bent_suspension {
+            (0..self.wheels.len()).map(|i| physics.wheel_model_mount(&self.car, i)).collect()
+        } else {
+            Vec::new()
+        };
+        VehicleLook { rev: LOOK_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, parts, wheel_mounts }
+    }
+}
+
+/// Смятая подвеска переносит точку колеса и поворачивается вокруг неё на угол схождения.
+fn suspension_after_crush(rest: Mat4, wheel: Vec3, travel: Vec3, toe: f32) -> Mat4 {
+    if toe == 0.0 {
+        return Mat4::from_translation(travel) * rest;
+    }
+    Mat4::from_rotation_translation(Quat::from_rotation_y(toe), wheel + travel) * Mat4::from_translation(-wheel) * rest
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    use super::*;
+
+    #[test]
+    fn suspension_visual_keeps_wheel_attachment_after_crush() {
+        let rest = Mat4::from_rotation_translation(Quat::from_rotation_z(0.2), Vec3::new(0.7, 1.0, 1.5));
+        let wheel = Vec3::new(1.0, 0.4, 1.6);
+        let end_in_suspension = rest.inverse().transform_point3(wheel);
+        let travel = Vec3::new(-0.12, -0.11, -0.38);
+        let toe = -0.13;
+        let damaged = suspension_after_crush(rest, wheel, travel, toe);
+        assert!(damaged.transform_point3(end_in_suspension).distance(wheel + travel) < 1e-5);
+        let expected = Quat::from_rotation_y(toe) * rest.transform_vector3(Vec3::X);
+        assert!(damaged.transform_vector3(Vec3::X).distance(expected) < 1e-5);
+        assert_eq!(suspension_after_crush(rest, wheel, Vec3::ZERO, 0.0), rest);
     }
 }
 
