@@ -1,4 +1,4 @@
-# Релиз для тестировщиков: пуш в master с новым номером `RELEASE` (src/main.rs) -> сборка на Windows ->
+# Публичная альфа: пуш в master с новым номером `RELEASE` (src/main.rs) -> сборка на Windows ->
 # GitHub Release `v<номер>` с exm-rust.exe, английскими строками движка (lang/exm-rust_strings_en.xml) и списком
 # коммитов с прошлого релиза (без доски и записок агентов — только коммиты, меняющие не одни .md).
 # Номер не поднят — релиз уже есть, сборка не запускается (минуты Actions приватного репо платные, Windows x2).
@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/master'
     runs-on: windows-latest
     defaults:
       run:
@@ -33,14 +34,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ver=$(grep -oP 'pub const RELEASE: &str = "[^"]*v \K[0-9.]+' src/main.rs)
-          test -n "$ver"
-          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
-          echo "title=$(grep -oP 'pub const RELEASE: &str = "\K[^"]+' src/main.rs)" >> "$GITHUB_OUTPUT"
-          if gh release view "v$ver" >/dev/null 2>&1; then
-            echo "Релиз v$ver уже есть — номер RELEASE не поднят, сборку пропускаю"
-            echo "skip=1" >> "$GITHUB_OUTPUT"
+          title=$(grep -oP '^pub const RELEASE: &str = "\K[^"]+(?=";$)' src/main.rs)
+          if [[ ! "$title" =~ ^Ex\ Machina\ on\ Rust\ public\ alpha\ v\ (0\.([1-9][0-9]*)\.(0|[1-9][0-9]*)\.0)$ ]]; then
+            echo "::error::Ожидается Ex Machina on Rust public alpha v 0.x.h.0 (x ≥ 1, h — номер хотфикса или 0)"
+            exit 1
           fi
+          tag="v${BASH_REMATCH[1]}"
+          series="${BASH_REMATCH[2]}"
+          hotfix="${BASH_REMATCH[3]}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Релиз $tag уже есть, сборку пропускаю"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$hotfix" != 0 ]]; then
+            if [[ "$((hotfix))" != "$hotfix" ]]; then
+              echo "::error::Слишком большой номер хотфикса в $tag"
+              exit 1
+            fi
+            previous="v0.$series.$((hotfix - 1)).0"
+            if [[ "$(gh release view "$previous" --json isDraft --jq '.isDraft')" != false ]]; then
+              echo "::error::Перед $tag нужно опубликовать $previous"
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.ver.outputs.skip != '1'
@@ -59,7 +78,7 @@ jobs:
           TAG: ${{ steps.ver.outputs.tag }}
           TITLE: ${{ steps.ver.outputs.title }}
         run: |
-          prev=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          prev=$(git describe --first-parent --tags --abbrev=0 --exclude "$TAG" 2>/dev/null || true)
           {
             echo "Положить \`exm-rust.exe\` в корень игры (рядом с \`data/\`) и запустить."
             echo
