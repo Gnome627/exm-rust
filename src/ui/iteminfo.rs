@@ -77,7 +77,7 @@ const PANE_FLAGS: i32 = 7;
 
 /// Типы стрельбы (`l_firingType2Str`) и урона (`l_damageType2Str` прототипа и `DamageType2Str` окна).
 const FIRING_TYPES: &[&str] = &["MachineGun", "Cannon", "ShotGun", "Laser", "Plasma", "Rocket", "Artillery", "Thunderbolt", "Mine", "Nail", "Turbo", "Oil", "Type_Smoke"];
-const DAMAGE_TYPES: &[(&str, &str)] = &[("PIERCING", "Piercing"), ("BLAST", "Blast"), ("ENERGY", "Energy"), ("WATER", "Water")];
+const DAMAGE_TYPES: [&str; 4] = ["Piercing", "Blast", "Energy", "Water"];
 
 /// Строка окна: что это, флаги, текст.
 #[derive(Clone, Debug)]
@@ -337,9 +337,8 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
             if damage == 0.0 {
                 return None;
             }
-            let attr = game.prototype_attr(gun_proto(world, proto), "DamageType").unwrap_or("");
-            let kind = if attr.is_empty() { Some("Piercing") } else { DAMAGE_TYPES.iter().find(|d| d.0 == attr).map(|d| d.1) };
-            format!("{}{}", prefix(format!("{} ({})", loc(ui, "Damage"), loc(ui, kind.unwrap_or("")))), worn((damage as i32).to_string(), ((damage * k) as i32).to_string()))
+            let kind = DAMAGE_TYPES[crate::vehicle::weapon_damage_type(game, gun_proto(world, proto))];
+            format!("{}{}", prefix(format!("{} ({})", loc(ui, "Damage"), loc(ui, kind))), worn((damage as i32).to_string(), ((damage * k) as i32).to_string()))
         }
         Prop::FiringRate if gun => {
             let rate = gun_num(world, obj, proto, affix::FIRING_RATE);
@@ -360,7 +359,7 @@ fn row(ui: &Ui, game: &Game, world: &World, ctx: &Context, obj: i32, prop: Prop)
         }
         Prop::Resistance if is_part(class) => {
             let coeffs: Vec<f32> = game.prototype_attr(proto, "DurCoeffsForDamageTypes").map(|v| crate::generator::tokens(v, "(), ;\t").map(|t| t.parse().unwrap_or(0.0)).collect()).unwrap_or_default();
-            let kinds: Vec<String> = DAMAGE_TYPES[..3].iter().map(|d| loc(ui, d.1)).collect();
+            let kinds: Vec<String> = DAMAGE_TYPES[..3].iter().map(|kind| loc(ui, kind)).collect();
             let values: Vec<String> = (0..3).map(|i| format!("{:.3}", coeffs.get(i).copied().unwrap_or(0.0))).collect();
             format!("{}{}", prefix(format!("{} ({})", loc(ui, "Resistance"), kinds.join("/"))), values.join("/"))
         }
@@ -533,6 +532,20 @@ mod tests {
     use super::*;
     use crate::combat::Rand;
     use crate::world::Counter;
+
+    #[test]
+    fn rocket_tooltip_shows_blast_damage() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
+        let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        let parts = HashMap::new();
+        let ctx = Context { town: None, vehicle: None, vehicle_proto: "", parts: &parts, money: 0 };
+        for (prototype, damage_type) in [("hurricane01", "Blast"), ("pkt01", "Piercing")] {
+            let gun = world.create(prototype);
+            let damage = row(&ui, &game, &world, &ctx, gun, Prop::Damage).expect(prototype);
+            assert!(damage.text.contains(&format!("({})", loc(&ui, damage_type))), "{}", damage.text);
+        }
+    }
 
     /// №238: у изношенного пулемёта урон, темп, точность ниже, перезарядка дольше — числа × k (k = 0,75 при половине
     /// прочности) и красным; у целого — прежние строки без цвета.

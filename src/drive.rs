@@ -2447,6 +2447,7 @@ struct ExtPath {
     points: Vec<Vec3>,
     next: usize,
     index: i32,
+    cinematic: Option<pilot::CinematicPilot>,
 }
 
 /// Чем заменить машину игрока и её части в проверочном прогоне (`--vehicle`, `--part`).
@@ -3796,7 +3797,7 @@ impl Drive {
             self.enter_town(t);
             return;
         }
-        let index = self.set_ext_path(Who::Player, &town.entry.vehicle, level);
+        let index = self.set_ext_path(Who::Player, &town.entry.vehicle, level, false);
         self.towns[t].player_path = index;
         self.towns[t].entering = 2;
         self.open_gate(t);
@@ -3919,7 +3920,7 @@ impl Drive {
             return;
         }
         self.put_on_path(&town.exit.vehicle, level);
-        let index = self.set_ext_path(Who::Player, &town.exit.vehicle, level);
+        let index = self.set_ext_path(Who::Player, &town.exit.vehicle, level, false);
         self.towns[t].player_path = index;
         if quick {
             self.place_to_end_of_path(Who::Player, level, None);
@@ -4054,11 +4055,13 @@ impl Drive {
     }
 
     /// `Vehicle::SetExternalPath`: машина едет по точкам; номер пути.
-    fn set_ext_path(&mut self, who: Who, path: &[glam::Vec2], level: &Level) -> i32 {
+    fn set_ext_path(&mut self, who: Who, path: &[glam::Vec2], level: &Level, cinematic: bool) -> i32 {
         self.path_index += 1;
         let points = self.path_points(path, level);
         if let Some(id) = self.entity_of(who) {
-            self.ext_paths.insert(id, ExtPath { points, next: 0, index: self.path_index });
+            self.ext_paths.insert(id, ExtPath {
+                points, next: 0, index: self.path_index, cinematic: cinematic.then(pilot::CinematicPilot::default),
+            });
             if let Some(unit) = self.unit_mut(who) {
                 unit.pilot.reset();
             }
@@ -4136,8 +4139,16 @@ impl Drive {
         let unit = self.unit(who)?;
         let place = self.physics.car_transform(&unit.car);
         let (pos, size, cruise) = (place.w_axis.truncate(), unit.size, unit.cruising);
-        let speed = self.physics.car_velocity(&unit.car).with_y(0.0).length();
+        let velocity = self.physics.car_velocity(&unit.car);
+        let speed = velocity.with_y(0.0).length();
         let path = self.ext_paths.get_mut(&id)?;
+        if let Some(driver) = path.cinematic.as_mut() {
+            if let Some(input) = driver.drive(place, velocity, size, &path.points, &mut path.next) {
+                return Some(input);
+            }
+            self.path_done(id, None);
+            return Some(physics::Input { auto_brake: true, ..Default::default() });
+        }
         while path.next < path.points.len() {
             let point = path.points[path.next];
             let previous = path.next.checked_sub(1).map(|i| path.points[i]);
@@ -6165,7 +6176,9 @@ impl Drive {
             let (Some((points, next, index)), Some(Some(id))) = (v.path.as_ref(), self.entities.get(n + 1)) else { continue };
             let pts = self.path_points(points, level);
             self.path_index = self.path_index.max(*index);
-            self.ext_paths.insert(*id, ExtPath { points: pts, next: (*next).min(points.len().saturating_sub(1)), index: *index });
+            self.ext_paths.insert(*id, ExtPath {
+                points: pts, next: (*next).min(points.len().saturating_sub(1)), index: *index, cinematic: None,
+            });
         }
         // Следы машин из сейва: последняя запись — «сейчас», прочие — на свой возраст раньше.
         for (vehicle, items) in std::mem::take(&mut w.saved_recollections) {
@@ -7112,7 +7125,7 @@ impl Drive {
                 }
                 Command::ExternalPath(id, path) => {
                     if let Some(who) = self.who_of(id).filter(|w| matches!(w, Who::Player | Who::Other(_))) {
-                        self.set_ext_path(who, &path, level);
+                        self.set_ext_path(who, &path, level, self.cinematic_mode());
                     }
                 }
                 Command::PlaceToEndOfPath(id, seq) => {

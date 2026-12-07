@@ -143,6 +143,11 @@ pub(super) struct Material {
 impl Material {
     pub(super) fn load(factory: &mut MaterialFactory<'_>, model: &gam::Model, material: &gam::Material, stats: &mut Stats) -> Option<Self> {
         let shader = material.shader.to_ascii_lowercase();
+        // `rope.fx` отдаёт FOG через состояние D3D9. Встроенный проход моделей
+        // рассчитывает туман сцены сам, включая объёмный туман «Ультра».
+        if shader == "rope" {
+            return None;
+        }
         // Эти материалы уже имеют реализации, связанные с улучшенными опциями рендера.
         let has_override = shader.starts_with("tree") || matches!(shader.as_str(), "diffuse" | "diffuse_vc" | "diffuse_detail" |
             "diffuse_detail_vc" | "diffuseao" | "skinned" | "lightmap_detail" | "bump" | "bump_vc" |
