@@ -754,7 +754,22 @@ impl WorldActions<'_> {
                 }
                 let Param::Vec(to) = ai.sub_state_param(0) else { return Param::Id(2) };
                 let middle = sh.world.get(vehicles[(vehicles.len() - 1) / 2]).map_or(Vec3::ZERO, |e| e.pos);
-                let found = sh.passmap.as_ref().map(|m| m.find_path(glam::Vec2::new(middle.x, middle.z), glam::Vec2::new(to.x, to.z), 10.0, 0xFA));
+                let arrival = sh.world.get(id).filter(|e| e.prototype.eq_ignore_ascii_case("caravanTeam")).and_then(|_| {
+                    sh.world.dynamic.quests.values().find(|q| {
+                        q.kind == crate::dynquests::Type::Convoy && q.status == crate::dynquests::Status::Processing && q.caravan == id
+                    }).and_then(|q| sh.world.get(q.location)).filter(|l| l.pos == to && l.radius > 0.0)
+                });
+                let in_arrival_area = |p: glam::Vec2| arrival.is_some_and(|l| {
+                    if p.distance_squared(glam::Vec2::new(to.x, to.z)) >= l.radius * l.radius {
+                        return false;
+                    }
+                    let y = sh.terrain.as_ref().map_or(to.y, |t| t.height(p.x, p.y));
+                    l.pos.distance_squared(Vec3::new(p.x, y, p.y)) < l.radius * l.radius
+                });
+                let area = arrival.map(|_| &in_arrival_area as &dyn Fn(glam::Vec2) -> bool);
+                let found = sh.passmap.as_ref().map(|m| m.find_path(
+                    glam::Vec2::new(middle.x, middle.z), glam::Vec2::new(to.x, to.z), 10.0, 0xFA, area,
+                ));
                 let team = sh.teams.get_mut(&id).expect("команда");
                 team.formation.pos = Vec3::new(middle.x, 0.0, middle.z);
                 team.formation.set_path(None);
@@ -3305,6 +3320,21 @@ impl Script {
             for id in going {
                 if let Some(q) = sh.world.dynamic.quests.get(&id) {
                     sh.journal.dynamic_info(q, &sh.world, &mut sh.rand);
+                    // Старый сейв мог застать караван после неудачного поиска пути. Команда уже
+                    // опустела, а поручение ещё активно. Повторяем отправление при загрузке.
+                    if q.kind == crate::dynquests::Type::Convoy
+                        && !sh.teams.get(&q.caravan).is_some_and(|t| t.formation.path.is_some())
+                        && !sh.team_members(q.caravan).is_empty()
+                    {
+                        if let (Some(dest), Some(ai)) = (sh.world.get(q.location), sh.ais.get_mut(&q.caravan)) {
+                            let target = Param::Vec(dest.pos);
+                            let searching = ai.command_processed && ai.commands.get(ai.cur_command)
+                                .is_some_and(|c| c.num == 1 && c.params.first() == Some(&target));
+                            if ai.commands.is_empty() || searching {
+                                ai.put_command(1, vec![target]);
+                            }
+                        }
+                    }
                 }
             }
         }
