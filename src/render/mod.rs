@@ -2893,8 +2893,7 @@ impl Renderer {
                 self.queue.write_buffer(&p.decal_vertices.as_ref().expect("заведён выше").0, 0, bytes);
             }
             // `SetTargetTextureLens`: 45° по длинной стороне текстуры, ближняя и дальняя плоскости 1 и 1000,
-            // Камера в начале координат смотрит вдоль +Z. Цвета света из `SetShaderParams` оригинала:
-            // рассеянный 0,5, направленный 0,7, блик 1. Тумана и теней нет, альфа — 1 (`weather.w`).
+            // Камера в начале координат смотрит вдоль +Z. Тумана и теней нет, альфа — 1 (`weather.w`).
             let aspect = px.0 as f32 / px.1 as f32;
             let half = 0.785_398_2f32 * 0.5;
             let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
@@ -2905,11 +2904,12 @@ impl Renderer {
             g.clip_origin = projection.w_axis.into();
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
-            // `sun` указывает к источнику: светим со стороны камеры, немного сверху и сбоку.
-            g.sun = Vec3::new(0.45, 0.65, -1.0).normalize().extend(0.0).into();
-            g.ambient = [0.5, 0.5, 0.5, 1.0];
-            g.diffuse = [0.7, 0.7, 0.7, 1.0];
-            g.specular = [1.0; 4];
+            // Тёплый свет сбоку и сверху со стороны камеры. Прохладный рассеянный свет
+            // сохраняет детали в тени, а приглушённый блик меньше выбеливает стёкла и металл.
+            g.sun = Vec3::new(0.75, 0.55, -1.0).normalize().extend(0.0).into();
+            g.ambient = [0.43, 0.46, 0.52, 1.0];
+            g.diffuse = [0.78, 0.67, 0.54, 1.0];
+            g.specular = [0.71, 0.64, 0.55, 1.0];
             g.trace[3] = self.graphics.high_materials as u8 as f32;
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
