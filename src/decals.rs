@@ -515,7 +515,7 @@ mod tests {
         let cached = list.local.as_ref().unwrap().vertices.as_ptr();
         check(&mut list, Mat4::from_translation(Vec3::new(20.0, 3.0, 9.0)), Some(Mat4::IDENTITY), None);
         assert_eq!(cached, list.local.as_ref().unwrap().vertices.as_ptr());
-        dents.list.push(crate::deform::Dent { center: Vec3::new(0.5, 0.0, 0.0), push: -Vec3::Z * 0.1, radius: 1.0, fold: 0.5, stretch: Vec3::X * 0.67, crush: false });
+        dents.list.push(crate::deform::Dent { center: Vec3::new(0.5, 0.0, 0.0), push: -Vec3::Z * 0.1, radius: 1.0, fold: 0.5, stretch: Vec3::X * 0.67, crush: false, crush_up: Vec3::ZERO });
         check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), Some(&dents));
         dents.list[0].push *= 2.0;
         check(&mut list, Mat4::IDENTITY, Some(Mat4::IDENTITY), Some(&dents));

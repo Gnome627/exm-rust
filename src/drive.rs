@@ -1606,7 +1606,7 @@ impl Unit {
         } else {
             Vec3::ZERO
         };
-        if !piece.dents.add(crate::deform::Dent { center: c, push: d * depth, radius, fold, stretch, crush: false }, scrape) {
+        if !piece.dents.add(crate::deform::Dent { center: c, push: d * depth, radius, fold, stretch, crush: false, crush_up: Vec3::ZERO }, scrape) {
             return None;
         }
         piece.dents_dirty = true;
@@ -1624,13 +1624,15 @@ impl Unit {
         if dir.dot(Vec3::new(-contact.x, 0.0, -contact.z)) < 0.0 {
             dir = -dir;
         }
+        let up = if dir.z.abs() >= 0.72 { Vec3::Y } else { Vec3::ZERO };
         let radius = (self.size.x * 0.66).clamp(1.05, 2.3);
         let mut changed = false;
         for p in self.parts.iter_mut().filter(|p| p.attached() && matches!(p.role, Role::Chassis | Role::Cabin | Role::Basket)) {
             let to_local = (Mat4::from_translation(p.shift) * p.local).inverse();
             let center = to_local.transform_point3(contact);
             let axis = to_local.transform_vector3(dir).normalize_or_zero();
-            let dent = crate::deform::crumple(center, axis, radius, severity);
+            let up = to_local.transform_vector3(up).normalize_or_zero();
+            let dent = crate::deform::crumple(center, axis, radius, severity, up);
             if p.dents.add(dent, false) {
                 p.dents_dirty = true;
                 changed = true;

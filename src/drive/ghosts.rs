@@ -331,14 +331,14 @@ fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
 }
 
 /// Вмятина для сети: координаты в миллиметрах, коэффициенты в тысячных. Знак складок отмечает смятие рамы.
-fn dent_code(d: &crate::deform::Dent) -> [i16; 11] {
+fn dent_code(d: &crate::deform::Dent) -> [i16; 14] {
     let mm = |v: f32| (v * 1000.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
     let fold = if d.crush { -mm(d.fold).max(1) } else { mm(d.fold) };
-    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), fold, mm(d.stretch.x), mm(d.stretch.y), mm(d.stretch.z)]
+    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), fold, mm(d.stretch.x), mm(d.stretch.y), mm(d.stretch.z), mm(d.crush_up.x), mm(d.crush_up.y), mm(d.crush_up.z)]
 }
 
 /// Вмятина из сети (`dent_code`).
-fn dent_of(c: &[i16; 11]) -> crate::deform::Dent {
+fn dent_of(c: &[i16; 14]) -> crate::deform::Dent {
     let m = |v: i16| v as f32 / 1000.0;
     crate::deform::Dent {
         center: Vec3::new(m(c[0]), m(c[1]), m(c[2])),
@@ -347,6 +347,7 @@ fn dent_of(c: &[i16; 11]) -> crate::deform::Dent {
         fold: m(c[7]).abs(),
         stretch: crate::deform::bounded_stretch(Vec3::new(m(c[8]), m(c[9]), m(c[10]))),
         crush: c[7] < 0,
+        crush_up: Vec3::new(m(c[11]), m(c[12]), m(c[13])).normalize_or_zero(),
     }
 }
 
