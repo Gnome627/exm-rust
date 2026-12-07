@@ -449,7 +449,14 @@ mod tests {
             }
             let mut dents = crate::deform::Dents::new((hi - lo) * 0.5);
             for (k, v) in model.meshes.iter().flat_map(|m| m.vertices.iter().step_by(97)).take(12).enumerate() {
-                dents.add(Vec3::from(v.pos), Vec3::new(0.1, -0.2, 0.15) * (k as f32 % 3.0 + 1.0) * 0.3, 0.4, if k % 2 == 0 { 0.8 } else { 0.0 });
+                dents.add(crate::deform::Dent {
+                    center: Vec3::from(v.pos),
+                    push: Vec3::new(0.1, -0.2, 0.15) * (k as f32 % 3.0 + 1.0) * 0.3,
+                    radius: 0.4,
+                    fold: if k % 2 == 0 { 0.8 } else { 0.0 },
+                    stretch: Vec3::ZERO,
+                    crush: false,
+                }, false);
             }
             for mesh in animated_meshes(&model) {
                 let m = &model.meshes[mesh];

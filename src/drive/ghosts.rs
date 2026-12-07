@@ -330,16 +330,24 @@ fn outfit_parts(u: &Unit) -> Vec<(String, String)> {
     parts
 }
 
-/// Вмятина для сети: миллиметры (`net::WearPart::dents`).
-fn dent_code(d: &crate::deform::Dent) -> [i16; 8] {
+/// Вмятина для сети: координаты в миллиметрах, коэффициенты в тысячных. Знак складок отмечает смятие рамы.
+fn dent_code(d: &crate::deform::Dent) -> [i16; 11] {
     let mm = |v: f32| (v * 1000.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), mm(d.fold)]
+    let fold = if d.crush { -mm(d.fold).max(1) } else { mm(d.fold) };
+    [mm(d.center.x), mm(d.center.y), mm(d.center.z), mm(d.push.x), mm(d.push.y), mm(d.push.z), mm(d.radius), fold, mm(d.stretch.x), mm(d.stretch.y), mm(d.stretch.z)]
 }
 
 /// Вмятина из сети (`dent_code`).
-fn dent_of(c: &[i16; 8]) -> crate::deform::Dent {
+fn dent_of(c: &[i16; 11]) -> crate::deform::Dent {
     let m = |v: i16| v as f32 / 1000.0;
-    crate::deform::Dent { center: Vec3::new(m(c[0]), m(c[1]), m(c[2])), push: Vec3::new(m(c[3]), m(c[4]), m(c[5])), radius: m(c[6]).max(0.01), fold: m(c[7]).max(0.0) }
+    crate::deform::Dent {
+        center: Vec3::new(m(c[0]), m(c[1]), m(c[2])),
+        push: Vec3::new(m(c[3]), m(c[4]), m(c[5])),
+        radius: m(c[6]).max(0.01),
+        fold: m(c[7]).abs(),
+        stretch: crate::deform::bounded_stretch(Vec3::new(m(c[8]), m(c[9]), m(c[10]))),
+        crush: c[7] < 0,
+    }
 }
 
 /// Броня для позы (№216): прочность кабин и кузовов машины.
@@ -377,10 +385,12 @@ fn fnv(b: &[u8]) -> u32 {
 /// Износ владельца — на юнит призрака: прочность частей, варианты групп мешей (разбитые меши), дым разрушенных групп
 /// (появился — вешается на часть, починили — снимается).
 fn apply_wear(game: &Game, renderer: &mut Renderer, unit: &mut Unit, wear: &net::Wear, deform: bool) {
-    // Вмятины владельца (№108): список целиком; своя опция «Деформация машин» выключена — гладко, как своя машина.
+    // Вмятины владельца (№108). Смятие рамы определяет положение физических колёс у всех участников.
     let mut dented = false;
     for piece in unit.parts.iter_mut().filter(|p| !p.slot.is_empty()) {
-        let list = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)).filter(|_| deform).map_or(Vec::new(), |w| w.dents.iter().map(dent_of).collect());
+        let list = wear.parts.iter().find(|w| w.slot.eq_ignore_ascii_case(&piece.slot)).map_or(Vec::new(), |w| {
+            w.dents.iter().map(dent_of).filter(|d| deform || d.crush).collect()
+        });
         if piece.dents.list != list {
             piece.dents.list = list;
             piece.dents_dirty = true;
