@@ -54,22 +54,24 @@ struct VsIn {
 
 struct VsOut {
     @builtin(position) @invariant clip: vec4<f32>,
-    @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) color: vec4<f32>,
-    @location(4) uv1: vec2<f32>,
+    // Тонкая грань в MSAA может покрыть выборку без центра пикселя. Интерполируем внутри её покрытия:
+    // экстраполяция за грань давала чёрные точки и полосы после сведения выборок.
+    @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
+    @location(2) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(3) @interpolate(perspective, centroid) color: vec4<f32>,
+    @location(4) @interpolate(perspective, centroid) uv1: vec2<f32>,
     // Трава (№197, решение пользователя 09.11.2026): x — доля солнца (тень × облака), y — доля тумана, посчитанные по
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
     // z — доля лужи под травой (`puddle_grass`, №319).
-    @location(5) grass: vec3<f32>,
+    @location(5) @interpolate(perspective, centroid) grass: vec3<f32>,
     // Трава: цвет тумана «Ультра» из той же выборки, что и доля тумана, со светом фонарей и фар до вершины.
-    @location(6) fog_tint: vec3<f32>,
+    @location(6) @interpolate(perspective, centroid) fog_tint: vec3<f32>,
     // Третий набор UV — деталь `lightmap_detail` (№320).
-    @location(7) uv2: vec2<f32>,
+    @location(7) @interpolate(perspective, centroid) uv2: vec2<f32>,
     // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
-    @location(8) rain_pos: vec2<f32>,
-    @location(9) rain_view: vec3<f32>,
+    @location(8) @interpolate(perspective, centroid) rain_pos: vec2<f32>,
+    @location(9) @interpolate(perspective, centroid) rain_view: vec3<f32>,
 };
 
 // Нормаль из карты нормалей (`bump()` шаблона CR: RGB*2−1 в осях касательная, бинормаль, нормаль). Касательные —
