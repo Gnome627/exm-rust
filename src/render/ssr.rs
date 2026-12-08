@@ -36,12 +36,21 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
+fn reflection_color(px: vec2<i32>) -> vec3<f32> {
+    // До №447 цвет сцены ограничивал 8-битный UNORM. С плавающей точкой выход за этот диапазон,
+    // включая NaN, попадает в отражение и через историю переносится на следующие кадры.
+    let color = textureLoad(scene, px, 0).rgb;
+    let magnitude = bitcast<vec3<u32>>(color) & vec3<u32>(0x7fffffffu);
+    let clean = select(color, vec3<f32>(0.0), magnitude > vec3<u32>(0x7f800000u));
+    return clamp(clean, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // История — в половину кадра: точка истории — середина клетки 2×2 кадра (цвет — среднее четырёх, глубина — одна).
     let px = vec2<i32>(pos.xy) * 2;
-    let color = (textureLoad(scene, px, 0).rgb + textureLoad(scene, px + vec2<i32>(1, 0), 0).rgb
-        + textureLoad(scene, px + vec2<i32>(0, 1), 0).rgb + textureLoad(scene, px + vec2<i32>(1, 1), 0).rgb) * 0.25;
+    let color = (reflection_color(px) + reflection_color(px + vec2<i32>(1, 0))
+        + reflection_color(px + vec2<i32>(0, 1)) + reflection_color(px + vec2<i32>(1, 1))) * 0.25;
     let d = textureLoad(depth, px, 0);
     if (d >= 1.0) {
         return vec4<f32>(color, SKY);
