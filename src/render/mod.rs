@@ -688,7 +688,7 @@ fn group_commands<'a>(
     cutout: Option<bool>,
     group: &'a [ModelGpu],
     visible: &'a [Vec<std::ops::Range<u32>>],
-    game_target: Option<(&'a wgpu::Device, wgpu::TextureFormat, u32, bool)>,
+    game_target: Option<(&'a wgpu::Device, wgpu::TextureFormat, u32)>,
 ) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
     [false, true].into_iter().zip(pipelines).flat_map(move |(two_sided, pipeline)| {
         group.iter().zip(visible).filter(|(_, ranges)| !ranges.is_empty()).flat_map(move |(model, ranges)| {
@@ -3004,7 +3004,7 @@ impl Renderer {
                             continue;
                         }
                         #[cfg(windows)]
-                        if let Some(game) = material.game.as_ref().filter(|game| game.ready(mesh, p.game_globals.trace[3] > 0.0)) {
+                        if let Some(game) = material.game.as_ref().filter(|game| game.ready(mesh)) {
                             if game.draw(&mut pass, &self.device, SCENE_FORMAT, self.samples, mesh, std::iter::once(item.world), &p.game_globals) {
                                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
                                 pass.set_bind_group(0, bind, &[]);
@@ -5078,7 +5078,7 @@ impl Renderer {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
                     let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..],
-                        (gi != 2).then_some((&self.device, SCENE_FORMAT, self.samples, self.graphics.high_materials)));
+                        (gi != 2).then_some((&self.device, SCENE_FORMAT, self.samples)));
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, commands)
                 };
                 if let Some(o) = self.overdraw.as_mut() {
@@ -5094,7 +5094,7 @@ impl Renderer {
                 if let Some(cache) = self.static_profile.as_mut().filter(|_| split_static) {
                     let label = "статика: альфа-тест";
                     let commands = group_commands(pipelines, opaque, foliage, Some(true), group, &visible[first..],
-                        Some((&self.device, SCENE_FORMAT, self.samples, self.graphics.high_materials)));
+                        Some((&self.device, SCENE_FORMAT, self.samples)));
                     let bundle = cache.prepare(&self.device, label, target, &self.globals_bind, commands);
                     if let Some(o) = self.overdraw.as_mut() {
                         o.begin(&mut pass, overdraw::STATIC_CUTOUT);
