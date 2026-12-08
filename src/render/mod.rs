@@ -56,6 +56,8 @@ use crate::graphics::CloudPlacement;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Цвет мира и постэффектов до вывода в окно. В 8 бит переводим после коррекции яркости.
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Сторона слоя в массиве тайлов: большинство тайлов игры 512x512.
 const TILE_TEXTURE_SIZE: u32 = 512;
 /// Туман оригинала при lsViewDistanceDivider = 1: 12 патчей по 128 юнитов.
@@ -1066,13 +1068,12 @@ pub async fn create_device(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
     Ok((adapter, device, queue))
 }
 
-/// Числа выборок MSAA, которые устройство умеет для всех целей сцены: цвет кадра (окно — `Bgra8Unorm` или
-/// `Rgba8Unorm`, снимок — `Rgba8Unorm`) и глубина.
+/// Числа выборок MSAA, которые устройство умеет для цвета и глубины сцены и маски размытия.
 fn sample_counts(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Vec<u32> {
     if !device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
         return vec![1, 4];
     }
-    let formats = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm, DEPTH_FORMAT];
+    let formats = [SCENE_FORMAT, DEPTH_FORMAT, wgpu::TextureFormat::Rgba8Unorm];
     crate::graphics::SAMPLE_COUNTS
         .into_iter()
         .filter(|&n| formats.iter().all(|&f| {
@@ -2062,7 +2063,7 @@ impl Renderer {
             (pipeline("shadow", "vs_mat"), pipeline("shadow thin", "vs_thin"), depth)
         };
         let ScenePipelines { sky: sky_pipeline, stars: stars_pipeline, terrain: terrain_pipeline, model: model_pipeline, model_two_sided: model_pipeline_two_sided, opaque_model, foliage_model, grass: grass_pipeline, road: road_pipeline, road_underlay: road_underlay_pipeline, tracer: tracer_pipeline } =
-            scene_pipelines(&device, format, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
+            scene_pipelines(&device, SCENE_FORMAT, samples, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout }, rt_reflections);
 
         let filtering = graphics.filtering;
         let repeat_sampler = world_sampler(&device, wgpu::AddressMode::Repeat, filtering);
@@ -2236,7 +2237,7 @@ impl Renderer {
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
         let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, &vehicle_sky_buffer, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
-        let water = water::WaterPass::new(&device, &queue, format, &globals_layout, (samples, rt_reflections), game, level, &water_reflection.view, &refraction);
+        let water = water::WaterPass::new(&device, &queue, SCENE_FORMAT, &globals_layout, (samples, rt_reflections), game, level, &water_reflection.view, &refraction);
         let tracer_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tracers"),
             size: (MAX_TRACERS * 6 * 12) as u64,
@@ -2245,9 +2246,9 @@ impl Renderer {
         });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
-        let particle_pass = particles::ParticlePass::new(&device, &queue, format, &globals_layout, samples);
-        let contour = contour::ContourPass::new(&device, format, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
-        let god_rays = godrays::GodRays::new(&device, format, &globals_layout, samples);
+        let particle_pass = particles::ParticlePass::new(&device, &queue, SCENE_FORMAT, &globals_layout, samples);
+        let contour = contour::ContourPass::new(&device, SCENE_FORMAT, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
+        let god_rays = godrays::GodRays::new(&device, SCENE_FORMAT, &globals_layout, samples);
         let split_static = std::env::var_os("EXM_PROFILE_STATIC").is_some_and(|v| v == "1");
         let mut renderer = Self {
             prof: [0.0; RENDER_PARTS],
@@ -2274,7 +2275,7 @@ impl Renderer {
             grass_order,
             anim_prof: [0.0; 2],
             depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
-            color: (samples > 1).then(|| attachment(&device, format, width, height, samples)),
+            color: (samples > 1).then(|| attachment(&device, SCENE_FORMAT, width, height, samples)),
             samples,
             format,
             size: (width, height),
@@ -2404,10 +2405,10 @@ impl Renderer {
             post: crate::posteffects::PostEffects::load(&game.root),
             shake: crate::camerashake::Shake::load(game),
             post_frame: Default::default(),
-            post_pass: post::PostPass::new(&device, format, width, height, game),
+            post_pass: post::PostPass::new(&device, SCENE_FORMAT, width, height, game),
             motion_blur: None,
             driving_velocity: Vec3::ZERO,
-            film: film::FilmPass::new(&device, &queue, format, &game.root, width, height),
+            film: film::FilmPass::new(&device, &queue, SCENE_FORMAT, &game.root, width, height),
             graphics,
             grade: grade::GradePass::new(&device, format, width, height),
             ssr,
@@ -2783,7 +2784,7 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: self.format,
+                    format: SCENE_FORMAT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
@@ -2797,7 +2798,7 @@ impl Renderer {
                 });
                 let preview = Preview {
                     size: px,
-                    color: (self.samples > 1).then(|| attachment(&self.device, self.format, px.0, px.1, self.samples)),
+                    color: (self.samples > 1).then(|| attachment(&self.device, SCENE_FORMAT, px.0, px.1, self.samples)),
                     depth: attachment(&self.device, DEPTH_FORMAT, px.0, px.1, self.samples),
                     resolve,
                     globals,
@@ -3004,7 +3005,7 @@ impl Renderer {
                         }
                         #[cfg(windows)]
                         if let Some(game) = material.game.as_ref().filter(|game| game.ready(mesh, p.game_globals.trace[3] > 0.0)) {
-                            if game.draw(&mut pass, &self.device, self.format, self.samples, mesh, std::iter::once(item.world), &p.game_globals) {
+                            if game.draw(&mut pass, &self.device, SCENE_FORMAT, self.samples, mesh, std::iter::once(item.world), &p.game_globals) {
                                 pass.set_pipeline(if two_sided { &self.model_pipeline_two_sided } else { &self.model_pipeline });
                                 pass.set_bind_group(0, bind, &[]);
                                 pass.set_vertex_buffer(1, item.instances.slice(..));
@@ -4263,7 +4264,7 @@ impl Renderer {
         if width > 0 && height > 0 && (width, height) != self.size {
             self.size = (width, height);
             self.depth = attachment(&self.device, DEPTH_FORMAT, width, height, self.samples);
-            self.color = (self.samples > 1).then(|| attachment(&self.device, self.format, width, height, self.samples));
+            self.color = (self.samples > 1).then(|| attachment(&self.device, SCENE_FORMAT, width, height, self.samples));
             self.film.resize(&self.device, width, height);
             self.post_pass.resize(&self.device, width, height);
             self.motion_blur = None;
@@ -4322,27 +4323,27 @@ impl Renderer {
         self.samples = samples;
         self.motion_blur = None;
         self.depth = attachment(device, DEPTH_FORMAT, width, height, samples);
-        self.color = (samples > 1).then(|| attachment(device, self.format, width, height, samples));
-        let p = scene_pipelines(device, self.format, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
+        self.color = (samples > 1).then(|| attachment(device, SCENE_FORMAT, width, height, samples));
+        let p = scene_pipelines(device, SCENE_FORMAT, samples, &SceneLayouts { globals: &self.globals_layout, sky: &self.sky_layout, terrain: &self.terrain_layout, material: &self.material_layout }, self.rt_reflections);
         (self.sky_pipeline, self.stars_pipeline, self.terrain_pipeline) = (p.sky, p.stars, p.terrain);
         (self.model_pipeline, self.model_pipeline_two_sided) = (p.model, p.model_two_sided);
         self.opaque_model = p.opaque_model;
         self.foliage_model = p.foliage_model;
         self.grass_pipeline = p.grass;
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
-        self.particle_pass.set_samples(device, self.format, &self.globals_layout, samples);
-        self.water.set_samples(device, self.format, &self.globals_layout, samples, self.rt_reflections);
-        self.contour = contour::ContourPass::new(device, self.format, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
+        self.particle_pass.set_samples(device, SCENE_FORMAT, &self.globals_layout, samples);
+        self.water.set_samples(device, SCENE_FORMAT, &self.globals_layout, samples, self.rt_reflections);
+        self.contour = contour::ContourPass::new(device, SCENE_FORMAT, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
         self.ssr_camera = None;
         self.ao = ao::AoPass::new(device, samples);
-        self.god_rays = godrays::GodRays::new(device, self.format, &self.globals_layout, samples);
+        self.god_rays = godrays::GodRays::new(device, SCENE_FORMAT, &self.globals_layout, samples);
         self.refraction = refraction::Refraction::new(device, samples);
         self.water.rebind(device, &self.water_reflection.view, &self.refraction);
         self.rebuild_globals_bind();
         // Окна с моделями уже поставлены на этот кадр (`set_model_views`) — их цели меняются на месте.
         for p in self.previews.values_mut() {
-            p.color = (samples > 1).then(|| attachment(&self.device, self.format, p.size.0, p.size.1, samples));
+            p.color = (samples > 1).then(|| attachment(&self.device, SCENE_FORMAT, p.size.0, p.size.1, samples));
             p.depth = attachment(&self.device, DEPTH_FORMAT, p.size.0, p.size.1, samples);
         }
     }
@@ -4843,8 +4844,7 @@ impl Renderer {
         self.globals.fog_grid[2] = (light_count - headlight_count) as f32;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
-        // Яркость не на середине — кадр (после плёнки) сводится в текстуру прохода яркости, а в цель его пишет он. С SSR
-        // туда же и при середине: из этой текстуры кадр берёт история.
+        // Проход вывода применяет яркость и дизеринг после всех постэффектов.
         let gamma = self.graphics.gamma();
         // Постэффекты: сцена сводится в текстуру прохода `post`, плёнка — после него в свою.
         let post_frame = self.post_frame;
@@ -4858,12 +4858,11 @@ impl Renderer {
         let blur_on = blur_travel != Vec3::ZERO;
         if blur_on && self.motion_blur.is_none() {
             self.motion_blur = Some(motion_blur::MotionBlur::new(
-                &self.device, self.format, self.size, self.samples, &self.depth, &self.globals_layout, &self.material_layout,
+                &self.device, SCENE_FORMAT, self.size, self.samples, &self.depth, &self.globals_layout, &self.material_layout,
             ));
         }
-        // Преломлению воды нужен сведённый кадр, который можно читать (не цель окна), — как истории SSR.
         let fxaa = self.graphics.fxaa();
-        let grade_on = fxaa || (gamma - 1.0).abs() > 0.005 || ((ssr_on || refract) && !post_on);
+        let scene_out = if post_on { &self.post_pass.scene } else { &self.grade.scene };
         lap(5, &mut self.prof);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -4985,15 +4984,8 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "маска обводки"); }
         }
         {
-            // С постэффектами кадр сводится в текстуру их прохода, а в цель его рисует он. Без MSAA сводить нечего —
-            // сцена рисуется туда сразу.
-            let final_out = if post_on {
-                &self.post_pass.scene
-            } else if grade_on {
-                &self.grade.scene
-            } else {
-                target
-            };
+            // С постэффектами кадр сводится в их текстуру, иначе сразу в текстуру прохода вывода.
+            let final_out = scene_out;
             let blur = self.motion_blur.as_mut().filter(|_| blur_on);
             let out = blur.as_ref().map_or(final_out, |blur| &blur.scene);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5042,7 +5034,7 @@ impl Renderer {
                 (&self.grass, self.models.len() + self.dynamic.len(), "трава"),
             ];
             // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
-            let target = (Some(self.format), DEPTH_FORMAT, self.samples);
+            let target = (Some(SCENE_FORMAT), DEPTH_FORMAT, self.samples);
             let ordered = self.grass_order.enabled;
             if ordered {
                 let first = self.models.len() + self.dynamic.len();
@@ -5086,7 +5078,7 @@ impl Renderer {
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
                 } else {
                     let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..],
-                        (gi != 2).then_some((&self.device, self.format, self.samples, self.graphics.high_materials)));
+                        (gi != 2).then_some((&self.device, SCENE_FORMAT, self.samples, self.graphics.high_materials)));
                     self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, commands)
                 };
                 if let Some(o) = self.overdraw.as_mut() {
@@ -5102,7 +5094,7 @@ impl Renderer {
                 if let Some(cache) = self.static_profile.as_mut().filter(|_| split_static) {
                     let label = "статика: альфа-тест";
                     let commands = group_commands(pipelines, opaque, foliage, Some(true), group, &visible[first..],
-                        Some((&self.device, self.format, self.samples, self.graphics.high_materials)));
+                        Some((&self.device, SCENE_FORMAT, self.samples, self.graphics.high_materials)));
                     let bundle = cache.prepare(&self.device, label, target, &self.globals_bind, commands);
                     if let Some(o) = self.overdraw.as_mut() {
                         o.begin(&mut pass, overdraw::STATIC_CUTOUT);
@@ -5117,7 +5109,7 @@ impl Renderer {
                 }
                 #[cfg(windows)]
                 if gi != 2 {
-                    game_material::draw(&mut pass, &self.device, self.format, self.samples, group, &visible[first..],
+                    game_material::draw(&mut pass, &self.device, SCENE_FORMAT, self.samples, group, &visible[first..],
                         (gi == 1).then_some(self.dynamic_world.as_slice()), &self.globals);
                 }
             }
@@ -5312,15 +5304,8 @@ impl Renderer {
         let rays = self.god_rays_color(&camera, aspect);
         if let Some((color, strength)) = rays {
             self.god_rays.ensure(&self.device, self.size);
-            let out = if post_on {
-                &self.post_pass.scene
-            } else if grade_on {
-                &self.grade.scene
-            } else {
-                target
-            };
             let vp = camera.view_proj(aspect);
-            self.god_rays.draw(&self.device, &self.queue, &mut encoder, out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player, Vec3::from_slice(&self.globals.sun[..3]));
+            self.god_rays.draw(&self.device, &self.queue, &mut encoder, scene_out, &self.depth, self.terrain_shadow.heights(), &self.globals_bind, vp.inverse(), camera.pos, camera.forward(), color, strength, self.rays_player, Vec3::from_slice(&self.globals.sun[..3]));
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "сумеречные лучи");
             }
@@ -5329,10 +5314,8 @@ impl Renderer {
         if post_on {
             let out = if post_frame.film.is_some() {
                 &self.film.scene
-            } else if grade_on {
-                &self.grade.scene
             } else {
-                target
+                &self.grade.scene
             };
             self.post_pass.draw(&self.device, &self.queue, &mut encoder, out, &post_frame, &self.graphics, sun_flare, 0.5 / (0.5 * camera.fov_y().to_radians()).tan());
             if let Some(t) = self.gpu_timer.as_mut() {
@@ -5340,16 +5323,14 @@ impl Renderer {
             }
         }
         if let Some(film) = &post_frame.film {
-            self.film.draw(&self.device, &self.queue, &mut encoder, if grade_on { &self.grade.scene } else { target }, film, post_frame.sepia_film);
+            self.film.draw(&self.device, &self.queue, &mut encoder, &self.grade.scene, film, post_frame.sepia_film);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "плёнка");
             }
         }
-        if grade_on {
-            self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
-            if let Some(t) = self.gpu_timer.as_mut() {
-                t.mark(&mut encoder, "яркость");
-            }
+        self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.mark(&mut encoder, "яркость и вывод сцены");
         }
         if !self.ui.sprites.is_empty() {
             self.draw_previews(&mut encoder);
