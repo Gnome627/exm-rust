@@ -82,9 +82,9 @@ const MAX_PUPIL_BLUR = 0.36;
 // `post_downsample_ps20`: уменьшенная копия и яркость за порогом в альфе.
 @fragment
 fn fs_down(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(scene, lin, in.uv);
-    let a = (dot(c.rgb, LUM) + 0.15 - params.bloom.w) * 4.0;
-    return clamp(vec4<f32>(c.rgb, a), vec4<f32>(0.0), vec4<f32>(1.0));
+    let c = sat(textureSample(scene, lin, in.uv).rgb);
+    let a = (dot(c, LUM) + 0.15 - params.bloom.w) * 4.0;
+    return vec4<f32>(c, clamp(a, 0.0, 1.0));
 }
 
 fn scene_peak(uv: vec2<f32>) -> f32 {
@@ -182,6 +182,8 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
         c.r = textureSample(scene, lin, in.uv + shift).r;
         c.b = textureSample(scene, lin, in.uv - shift).b;
     }
+    // Сложение света в float может выйти за диапазон LDR, на который рассчитаны эти эффекты.
+    c = sat(c);
     if (params.on.x > 0.0) {
         c = sat(mix(c, textureSample(history, lin, in.uv).rgb, params.on.x));
     }

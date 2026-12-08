@@ -1,12 +1,10 @@
-//! Яркость кадра (`graphics::Graphics::brightness`): полноэкранный проход из своей текстуры кадра в цель,
-//! `цвет^(1/гамма)` — темнота поднимается или опускается, белое остаётся белым, без пересвета. Интерфейс рисуется
-//! после прохода и яркости не меняет. На середине ползунка проход не идёт вовсе, и кадр сводится прямо в цель.
-//! Здесь же сглаживание FXAA (№312): один проход на оба, интерфейс он не размывает.
+//! Вывод сцены с коррекцией яркости, FXAA (№312) и дизерингом (№447).
+//! Дизеринг применяется при квантовании готового кадра. Интерфейс рисуется после этого прохода.
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
-// x — 1/гамма, y — FXAA (1 — вкл).
+// x — 1/гамма, y — FXAA, z — шаг квантования цвета цели, w — цель кодирует sRGB.
 @group(0) @binding(2) var<uniform> params: vec4<f32>;
 
 struct VsOut {
@@ -127,15 +125,26 @@ fn fxaa(uv: vec2<f32>, px: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let px = 1.0 / vec2<f32>(textureDimensions(scene));
-    let uv = in.clip.xy * px;
     var c: vec3<f32>;
     if params.y > 0.5 {
-        c = fxaa(uv, px);
+        let px = 1.0 / vec2<f32>(textureDimensions(scene));
+        c = fxaa(in.clip.xy * px, px);
     } else {
-        c = at(uv);
+        c = textureLoad(scene, vec2<i32>(in.clip.xy), 0).rgb;
     }
-    return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(params.x)), 1.0);
+    c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if params.x != 1.0 {
+        c = pow(c, vec3<f32>(params.x));
+    }
+    // Шум градиента Хименеса, общий для RGB и закреплённый за пикселем: ±половина шага цвета.
+    let noise = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715)))) - 0.5;
+    var step = vec3<f32>(params.z);
+    if params.w > 0.5 {
+        // Переводим один кодовый шаг sRGB в линейную величину по производной кривой.
+        let slope = select(vec3<f32>(12.92), (1.055 / 2.4) * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4 - 1.0)), c > vec3<f32>(0.0031308));
+        step /= slope;
+    }
+    return vec4<f32>(c + noise * step, 1.0);
 }
 "#;
 
@@ -144,13 +153,13 @@ pub struct GradePass {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
-    format: wgpu::TextureFormat,
+    quantization: [f32; 2],
     /// Кадр сцены (и плёнки), сведённый для прохода.
     pub scene: wgpu::TextureView,
     bind: wgpu::BindGroup,
 }
 
-fn scene_texture(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::TextureView {
+fn scene_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("grade scene"),
@@ -158,7 +167,7 @@ fn scene_texture(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format,
+            format: super::SCENE_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
@@ -196,9 +205,16 @@ impl GradePass {
         // Кадр того же размера, что цель: в серединах точек линейная выборка — точка в точку; FXAA берёт и между ними.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("grade"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let scene = scene_texture(device, format, width, height);
+        let scene = scene_texture(device, width, height);
         let bind = Self::bind(device, &layout, &scene, &sampler, &params);
-        GradePass { pipeline, layout, sampler, params, format, scene, bind }
+        let step = match format {
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb => 1.0 / 255.0,
+            wgpu::TextureFormat::Rgb10a2Unorm => 1.0 / 1023.0,
+            _ => 0.0,
+        };
+        let quantization = [step, format.is_srgb() as u8 as f32];
+        GradePass { pipeline, layout, sampler, params, quantization, scene, bind }
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, scene: &wgpu::TextureView, sampler: &wgpu::Sampler, params: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -214,13 +230,15 @@ impl GradePass {
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        self.scene = scene_texture(device, self.format, width, height);
+        self.scene = scene_texture(device, width, height);
         self.bind = Self::bind(device, &self.layout, &self.scene, &self.sampler, &self.params);
     }
 
     /// Кадр из `scene` — в `target` с гаммой `gamma`, со сглаживанием FXAA при `fxaa`.
     pub fn draw(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, gamma: f32, fxaa: bool) {
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[1.0 / gamma, fxaa as u32 as f32, 0.0, 0.0]));
+        let inv_gamma = if (gamma - 1.0).abs() > 0.005 || fxaa { 1.0 / gamma } else { 1.0 };
+        let [step, srgb] = self.quantization;
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[inv_gamma, fxaa as u8 as f32, step, srgb]));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("grade"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
