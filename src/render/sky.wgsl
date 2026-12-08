@@ -80,37 +80,35 @@ fn cloud_sunlight(color: vec3<f32>, opacity: f32, dir: vec3<f32>) -> vec3<f32> {
     return max(sun_tint() * opacity - color, vec3<f32>(0.0)) * glow;
 }
 
-// Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Основная камера — карта облаков прохода
-// (`vclouds.rs`: точка середины слоя на высоте `vclouds.y` в системе облаков — мир + снос ветром `vsky.w`, повтор через
-// `vclouds.z` м — сэмплер с повтором);
-// другая камера (зеркало воды, куб окружения) — плоские облака на высоте купола по карте облаков.
+// Объёмные облака в точке купола: rgb — их свет, a — доля неба за ними. Пересечение луча с мировой серединой слоя
+// определяет точку выборки в системе облаков (мир + снос ветром). Отражения берут покрытие на той же высоте.
 fn vol_clouds(in: VsOut) -> vec4<f32> {
-    var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    if (g.vclouds.x < 1.5) {
-        let d = normalize(in.dir);
-        let t = dome_t(d, g.vclouds.y);
-        let r = length(d.xz) * t;
-        if (t > 0.0 && r < g.vclouds.w) {
-            let p = g.camera.xz + d.xz * t + vec2<f32>(g.vsky.w);
-            // Прежняя и новая карты (№309): купол переходит с одной на другую за круг пересчёта — без полос и скачков.
-            let uv = p / g.vclouds.z;
-            c = mix(textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.y), 0.0), textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.z), 0.0), g.vblend.x);
-            // Карта — в долях цвета неба (№248): нынешний цвет со вспышкой молнии ложится на все облака разом.
-            c = vec4<f32>(c.rgb * g.sky.rgb, c.a);
-            // К краю круга облака тают в чистое небо: слой выше купола, и его край виден раньше, чем купол растворится
-            // в тумане (пользователь 11.11.2026: «шов между небом с облаками и туманом»).
-            let k = 1.0 - smoothstep(0.45 * g.vclouds.w, g.vclouds.w, r);
-            c = vec4<f32>(c.rgb * k, mix(1.0, c.a, k));
-        }
-    } else {
-        let d = normalize(in.dir);
-        let t = dome_t(d, g.clouds.z);
-        if (t > 0.0) {
-            let m = cloud_map_at(g.camera.xz + d.xz * t);
-            c = vec4<f32>(m.rgb * g.sky.rgb * 2.0 * m.a, 1.0 - m.a);
-        }
+    let d = normalize(in.dir);
+    let clear = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (abs(d.y) < 1.0e-6) {
+        return clear;
     }
-    return c;
+    let t = (g.vclouds.y - g.camera.y) / d.y;
+    let offset = d.xz * t;
+    let r = length(offset);
+    if (t <= 0.0 || r >= g.vclouds.w) {
+        return clear;
+    }
+    let world = g.camera.xz + offset;
+    var c: vec4<f32>;
+    if (g.vclouds.x < 1.5) {
+        // Прежняя и новая карты (№309): купол переходит с одной на другую за круг пересчёта — без полос и скачков.
+        let uv = (world + vec2<f32>(g.vsky.w)) / g.vclouds.z;
+        c = mix(textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.y), 0.0), textureSampleLevel(clouds_vol, clouds_sampler, uv, i32(g.vblend.z), 0.0), g.vblend.x);
+        // Карта — в долях цвета неба (№248): нынешний цвет со вспышкой молнии ложится на все облака разом.
+        c = vec4<f32>(c.rgb * g.sky.rgb, c.a);
+    } else {
+        let m = cloud_map_at(world);
+        c = vec4<f32>(m.rgb * g.sky.rgb * 2.0 * m.a, 1.0 - m.a);
+    }
+    // К краю круга облака тают в чистое небо, чтобы на горизонте не было шва.
+    let k = 1.0 - smoothstep(0.45 * g.vclouds.w, g.vclouds.w, r);
+    return mix(clear, c, k);
 }
 
 // Рассеяние перед куполом. Под его краем остаётся цвет горизонта, а выше туман редеет по тому же профилю, что на земле.
