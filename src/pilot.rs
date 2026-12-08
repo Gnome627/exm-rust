@@ -9,6 +9,8 @@ use std::path::Path;
 
 mod bypass;
 use bypass::Bypass;
+mod recovery;
+pub(crate) use recovery::{RecoveryFrame, RECOVERY_BUDGET};
 
 const PLAN_STEPS: u64 = 8;
 const BRAKE_DECEL: f32 = 3.0;
@@ -24,6 +26,7 @@ pub struct Pilot {
     imminent: Option<Traffic>,
     bypass_stop: Option<f32>,
     bypass: Option<Bypass>,
+    recovery: recovery::Recovery,
 }
 
 pub struct Target {
@@ -192,6 +195,7 @@ struct Probe<'a> {
     origin: Vec3,
     ground: f32,
     player: bool,
+    strict: bool,
 }
 
 impl Probe<'_> {
@@ -258,7 +262,7 @@ impl Probe<'_> {
             if self.player && crate::drive::Drive::pass_wall_hit(self.level, to, self.size.x * 0.6) {
                 return;
             }
-            let fraction = self.world.pilot_clearance(self.car, from, to, self.hull, route.reverse);
+            let fraction = self.world.pilot_clearance(self.car, from, to, self.hull, route.reverse, self.strict);
             route.distance += step * fraction;
             if fraction < 1.0 {
                 return;
@@ -280,15 +284,22 @@ impl Pilot {
         self.imminent = None;
         self.bypass_stop = None;
         self.bypass = None;
+        self.recovery = recovery::Recovery::default();
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn drive(&mut self, world: &physics::Physics, level: &Level, car: &physics::Car, size: Vec3, target: Target, tick: u64, key: usize) -> physics::Input {
+    pub fn drive(&mut self, world: &physics::Physics, level: &Level, car: &physics::Car, size: Vec3, target: Target, tick: u64, key: usize, recovery_frame: Option<RecoveryFrame<'_>>) -> physics::Input {
         let place = world.car_transform(car);
         let pos = place.w_axis.truncate();
         let forward = flat(place.z_axis.truncate()).normalize_or_zero();
         let velocity = flat(world.car_velocity(car));
         let speed = velocity.length();
+        let goal = target.point;
+        let was_detouring = self.recovery.active();
+        let alternative = self.recovery.target(&target, pos, speed, size);
+        let detouring = alternative.is_some();
+        if was_detouring && !detouring { self.plan = None; }
+        let target = alternative.unwrap_or(target);
         let to = flat(target.point - pos);
         let distance = to.length();
         let heading = target.path_aim.as_ref().map_or(to, |a| flat(a.point - pos)).normalize_or_zero();
@@ -296,6 +307,34 @@ impl Pilot {
         if target.cruise <= 0.0 || forward == Vec3::ZERO || heading == Vec3::ZERO || (target.stop && distance < 0.30) {
             self.reset();
             return input;
+        }
+
+        if let Some(frame) = recovery_frame {
+            let traffic = self.plan.and_then(|p| p.traffic);
+            let waiting = distance < stop_radius(size) + 1.0 || traffic.is_some_and(|t| !t.parked && t.gap < 14.0);
+            if !self.recovery.searching() && self.recovery.stalled(pos, target.point, tick, waiting) {
+                let parked = traffic.filter(|t| t.parked).and_then(|t| self.vehicles.get(t.index))
+                    .map(|v| (v.center, v.half.x.max(v.half.z) + size.x * 0.55));
+                self.recovery.begin(pos, forward, goal, parked);
+                self.plan = None;
+                self.bypass = None;
+                self.bypass_stop = None;
+                self.imminent = None;
+                self.progress = None;
+                self.reverse_until = 0;
+            }
+            if self.recovery.searching() {
+                if speed < 0.8 && frame.budget.get() > 0 {
+                    if let Some(ground) = world.pilot_ground(pos + Vec3::Y * 0.25, size.y.max(1.0) + 2.0) {
+                        let hull = world.pilot_hull(car, size);
+                        let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: false, strict: false };
+                        self.recovery.search(frame, &probe, goal, tick);
+                    } else {
+                        self.recovery.cancel(tick);
+                    }
+                }
+                return input;
+            }
         }
 
         if self.bypass.is_some_and(|path| path.finished(pos)) {
@@ -307,9 +346,11 @@ impl Pilot {
         {
             let aim = (heading + flat(target.bias).clamp_length_max(0.45)).normalize_or_zero();
             let recovery = self.reverse_until > tick;
-            let close_behind = distance < size.z * 2.2 && forward.dot(aim) < -0.38;
-            let reversing = self.plan.is_some_and(|p| p.reverse) && velocity.dot(forward) < -0.8;
-            let reverse = self.bypass.is_none() && (recovery || (close_behind && (speed < 2.0 || reversing)));
+            let was_reversing = self.plan.is_some_and(|p| p.reverse);
+            let reversing = was_reversing && velocity.dot(forward) < -0.8;
+            let reverse_threshold = if detouring && was_reversing { 0.15 } else { -0.38 };
+            let close_behind = (detouring || distance < size.z * 2.2) && forward.dot(aim) < reverse_threshold;
+            let reverse = self.bypass.is_none() && (recovery || (close_behind && (detouring || speed < 2.0 || reversing)));
             let nose = if reverse { -forward } else { forward };
             let sector = if speed > 7.0 { 0.58 } else { 1.15 };
             let yaw_error = angle(nose, aim);
@@ -330,7 +371,7 @@ impl Pilot {
             let hull = world.pilot_hull(car, size);
             let traffic_range = if reverse { horizon } else { horizon.max(34.0) };
             world.pilot_vehicles(car, pos, traffic_range + hull.half.z * 2.0 + 14.0, &mut self.vehicles);
-            let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: key == 0 };
+            let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: key == 0, strict: false };
             let trace = |yaw| {
                 let direction = Quat::from_rotation_y(yaw) * nose;
                 let mut route = probe.trace(direction, local, reverse);

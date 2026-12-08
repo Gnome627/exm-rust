@@ -1,15 +1,40 @@
 //! VehicleUpdater оригинала: вне ODE машина едет как материальная точка по грунту.
 use super::*;
+use rapier3d::parry::{query::ShapeCastOptions, shape::Cuboid};
 
 #[derive(Default)]
 pub(super) struct OwnUpdate {
     pub active: bool,
     pub velocity: Vec3,
+    pub bounds: Option<Aabb>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_vehicle_stops_at_fence_without_climbing_onto_it() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        let mut p = Physics::new(&terrain);
+        p.colliders.insert_with_parent(
+            ColliderBuilder::cuboid(8.0, 0.36, 0.08).translation(Vector3::new(100.0, 0.36, 112.0)),
+            p.world_body, &mut p.bodies,
+        );
+        let mut car = p.add_car(&spec, Vec3::new(100.0, 1.5, 100.0), Quat::IDENTITY);
+        p.refresh_queries(true);
+        p.set_body_updating(car.body, false);
+        car.pilot = Some(Input { throttle: 1.0, ..Default::default() });
+        for _ in 0..360 { p.step(&mut [], &mut [&mut car]); }
+        let stopped = p.car_transform(&car).w_axis.truncate();
+        assert!((103.0..110.2).contains(&stopped.z) && stopped.y < 1.2, "{stopped}");
+        assert!(p.car_velocity(&car).length() < 0.2);
+        car.pilot = Some(Input { throttle: -1.0, ..Default::default() });
+        for _ in 0..90 { p.step(&mut [], &mut [&mut car]); }
+        assert!(p.car_transform(&car).w_axis.z < stopped.z - 1.0);
+    }
 
     #[test]
     fn point_vehicle_drives_brakes_and_returns_with_wheels() {
@@ -102,7 +127,7 @@ mod tests {
         let target = Vec3::new(300.0,0.0,300.0);
         for tick in 0..600 {
             let goal = crate::pilot::Target { point: target, path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise };
-            car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
+            car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1, None));
             p.step(&mut [],&mut [&mut car]);
         }
         let at = p.car_transform(&car).w_axis.truncate();
@@ -127,7 +152,7 @@ mod tests {
                 let goal = crate::pilot::Target {
                     point: Vec3::new(256.0, 0.0, 1600.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise,
                 };
-                car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1));
+                car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1, None));
                 p.step(&mut [], &mut [&mut car]);
             }
             let speed = p.car_velocity(&car).length();
@@ -183,6 +208,48 @@ mod tests {
 impl Physics {
     pub fn own_active(&self, body: RigidBodyHandle) -> bool {
         self.own_updates.get(&body).is_some_and(|v| v.active)
+    }
+
+    /// Проверка перемещения тягача и прицепа без контактного решателя (решение пользователя 09.12.2026).
+    fn point_vehicle_blocked(&self, body: RigidBodyHandle, next: Isometry3<f32>, hover: f32) -> bool {
+        let trailer = self.tows.get(&body).copied();
+        let passable = self.passable.contains(&body);
+        let solid = |h: ColliderHandle, c: &Collider| {
+            self.terrain != Some(h) && !self.roads.contains(&h) && !c.is_sensor()
+                && c.collision_groups().filter != Group::NONE
+                && self.breakable_colliders.get(&h).is_none_or(|&i| !self.breakables[i].removed)
+                && c.parent().is_none_or(|other| {
+                    let root = self.spaces.get(&other).copied().unwrap_or(other);
+                    root != body && Some(root) != trailer && Some(other) != self.pass_body
+                        && !self.flyers.contains(&root)
+                        && (self.bodies[other].is_fixed() || !(passable || self.passable.contains(&other)))
+                })
+        };
+        let options = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, ..Default::default() };
+        std::iter::once(body).chain(trailer).any(|root| {
+            let Some(bounds) = self.own_updates.get(&root).and_then(|state| state.bounds) else { return false };
+            let from = self.bodies[root].position();
+            let to = if root == body { next } else { next * self.bodies[body].position().inv_mul(from) };
+            let mut center = bounds.center();
+            // Выступающие колёса встречают низкий забор раньше подрезанного днища.
+            let trimmed = bounds.mins.y + 0.18_f32.min(bounds.half_extents().y);
+            let bottom = if root == body { trimmed.min(0.30 - hover) } else { trimmed };
+            center.y = (bottom + bounds.maxs.y) * 0.5;
+            let travel = to.transform_point(&center) - from.transform_point(&center);
+            let mut half = bounds.half_extents();
+            // Страхуем вынос углов при повороте. Подрезка низа оставляет место для опорного настила.
+            let angular = half.norm() * from.rotation.angle_to(&to.rotation) * 0.5;
+            half.x += angular;
+            half.z += angular;
+            half.y = bounds.maxs.y - center.y;
+            let mid = from.rotation.slerp(&to.rotation, 0.5);
+            let at = Isometry3::from_parts(from.transform_point(&center).coords.into(), mid);
+            let shape = Cuboid::new(half);
+            let filter = QueryFilter::default().predicate(&solid);
+            [&self.query, &self.query_moving].into_iter().any(|query| {
+                query.cast_shape(&self.bodies, &self.colliders, &at, &travel, &shape, options, filter).is_some()
+            })
+        })
     }
 
     /// _UpdateForceAndVelocity + Update, vehicleupdater.cpp (0x7BFC60/0x7C0C10).
@@ -255,6 +322,15 @@ impl Physics {
         // чтобы далёкая машина могла ехать по настилу и оставаться под крышей в тоннеле.
         let support = self.pilot_ground(next.with_y(ground.y + 0.85), 2.5);
         let height = support.as_ref().map_or_else(|| self.ground.surface(next.x, next.z), |s| s.height);
+        let travel = (next - ground).with_y(0.0).length();
+        // Луч над узким забором может принять его верх за опору. Настил допустим при
+        // непрерывном подъёме, дорожная сетка может лежать ступенькой над грунтом.
+        if travel > 0.001 && height - ground.y > 0.10 + travel * 0.65
+            && support.as_ref().is_some_and(|s| !s.landscape && !s.road)
+        {
+            self.own_updates.get_mut(&car.body).unwrap().velocity = Vec3::ZERO;
+            return;
+        }
         let water = self.water_surface.as_ref().map_or(0.0, |w| w.level_at(next.x,next.z));
         let normal = if water > height { Vec3::Y } else { support.map_or(Vec3::Y, |s| s.normal) };
         let z = (dir-normal*dir.dot(normal)).normalize_or_zero();
@@ -274,6 +350,10 @@ impl Physics {
             }
         }
         let place = Vec3::new(next.x, height.max(water) + hover, next.z);
+        if travel > 0.001 && self.point_vehicle_blocked(car.body, iso(place, rot), hover) {
+            self.own_updates.get_mut(&car.body).unwrap().velocity = Vec3::ZERO;
+            return;
+        }
         let roots = std::iter::once(car.body).chain(self.tows.get(&car.body).copied());
         let previous: Vec<_> = roots.flat_map(|b| std::iter::once(b).chain(self.wheel_bodies(b))).filter_map(|b| self.prev_poses.get(&b).map(|p| (b,*p))).collect();
         self.place_car(car.body,place,Some(rot));

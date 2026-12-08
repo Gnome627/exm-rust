@@ -21,6 +21,12 @@ pub struct PassMap {
 const OUT_OF_BOUNDS: u8 = 0xFF;
 
 impl PassMap {
+    pub(crate) fn navigation_cost(&self, p: Vec2) -> Option<u8> {
+        let (x, z) = self.index(p);
+        let cost = self.value(x, z);
+        (cost < 0xFA).then_some(cost)
+    }
+
     /// `passmap.raw` карты: сторона мира и размер ячейки (`PASSMAPCELLSIZE`, по умолчанию 16 м).
     pub fn load(file: &FsPath, world: f32, cell: f32) -> Option<Self> {
         let bytes = std::fs::read(file).ok()?;

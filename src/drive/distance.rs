@@ -30,10 +30,10 @@ impl Drive {
                 self.physics.set_body_updating(body,false);
             } else if distance < limits.0 && own {
                 if std::env::var_os("EXM_DEBUG_DISTANCE").is_some() { println!("дистанционная физика: {} -> ODE, {distance:.1} м", u.prototype); }
-                // Упрощённая машина уже стоит на нужном слое настила или тоннеля.
+                // Упрощённая машина уже стоит на своём слое, в том числе на грунте под сводом.
                 let hover = u.car.hover_height().unwrap_or(u.size.y * 0.5);
                 let support = self.physics.pilot_ground(pos + Vec3::Y * 0.25, hover + 0.7);
-                if support.is_some_and(|s| !s.landscape && (pos.y - hover - s.height).abs() < 0.25) {
+                if support.is_some_and(|s| (pos.y - hover - s.height).abs() < 0.25) {
                     let rot = Quat::from_mat4(&self.physics.car_transform(&u.car));
                     if !self.physics.car_hull_blocked(&u.car, pos, rot, 0.0, 0.25) {
                         self.physics.set_body_updating(body, true);
@@ -50,8 +50,15 @@ impl Drive {
                 let lifted = pos+Vec3::Y*0.5;
                 let free = self.valid_position_obstacles(level,lifted,radius,&taken,false);
                 self.physics.set_body_updating(body,true);
-                if let Some(free) = free { self.put_on_ground(level,i+1,free); }
-                else {
+                if let Some(free) = free {
+                    // Начинаем поиск снизу от прежнего слоя. Луч сверху мог переставить машину на крышу.
+                    let support = self.physics.pilot_ground(free, hover + 2.5);
+                    if let Some((body, at, rot)) = support.and_then(|s| self.ground_pose(level, i + 1, free, s.height)) {
+                        self.physics.place_car(body, at, rot);
+                    } else {
+                        self.physics.place_car(body, free, None);
+                    }
+                } else {
                     println!("дистанционная физика: не найдено свободное место при включении ODE");
                     self.physics.place_car(body,lifted,None);
                 }

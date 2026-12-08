@@ -43,7 +43,7 @@ impl Physics {
         })
     }
 
-    fn pilot_body_bounds(&self, body: RigidBodyHandle, relative: Isometry3<f32>) -> Option<Aabb> {
+    pub(super) fn pilot_body_bounds(&self, body: RigidBodyHandle, relative: Isometry3<f32>) -> Option<Aabb> {
         let hull = self.bodies[body].colliders().iter().filter_map(|&h| {
             let c = self.colliders.get(h)?;
             if !c.is_enabled() || !self.pilot_solid(h, c) {
@@ -139,8 +139,21 @@ impl Physics {
             && self.breakable_colliders.get(&h).is_none_or(|&i| !self.breakables[i].removed)
     }
 
+    /// Дополнительная проверка ребра резервного пути из положения вплотную к стене.
+    /// Коробка, повёрнутая по ребру, уже может перекрывать стену в начале sweep.
+    pub(crate) fn pilot_center_clear(&self, from: Vec3, to: Vec3) -> bool {
+        let at = from + Vec3::Y * 0.55;
+        let delta = to - from;
+        let ray = Ray::new(Point3::new(at.x, at.y, at.z), Vector3::new(delta.x, delta.y, delta.z));
+        let solid = |h: ColliderHandle, c: &Collider| {
+            self.terrain != Some(h) && !self.roads.contains(&h) && self.pilot_solid(h, c)
+                && (self.pass_body.is_none() || c.parent() != self.pass_body)
+        };
+        self.query.cast_ray(&self.bodies, &self.colliders, &ray, 1.0, false, QueryFilter::default().predicate(&solid)).is_none()
+    }
+
     /// Коридор корпуса над найденной опорой. Рельеф проверяется по опоре и её уклону.
-    pub(crate) fn pilot_clearance(&self, car: &Car, from: Vec3, to: Vec3, hull: PilotHull, reverse: bool) -> f32 {
+    pub(crate) fn pilot_clearance(&self, car: &Car, from: Vec3, to: Vec3, hull: PilotHull, reverse: bool, strict: bool) -> f32 {
         let travel = to - from;
         let direction = travel.normalize_or_zero();
         let side = Vec3::Y.cross(direction).normalize_or_zero();
@@ -157,12 +170,12 @@ impl Physics {
         let solid = |h: ColliderHandle, c: &Collider| {
             self.terrain != Some(h) && self.pilot_solid(h, c) && c.parent().is_none_or(|b| {
                 let space = self.spaces.get(&b).copied().unwrap_or(b);
-                space != car.body && b != car.body && !self.car_wheels.contains_key(&space)
+                space != car.body && b != car.body && Some(b) != self.pass_body && !self.car_wheels.contains_key(&space)
                     && (self.bodies[b].is_fixed() || !(my_passable || self.passable.contains(&b)))
             })
         };
         let filter = QueryFilter::default().predicate(&solid);
-        let mut options = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, ..Default::default() };
+        let mut options = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: strict, ..Default::default() };
         if let Some((h, hit)) = self.query.cast_shape(&self.bodies, &self.colliders, &pose, &velocity, &shape, options, filter) {
             if hull.road_step > 0.0 && self.roads.contains(&h) {
                 // Полотно между двумя проверенными опорами может подняться под передние
@@ -197,6 +210,44 @@ impl Physics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_leaves_dead_end_and_reaches_goal_in_both_physics_modes() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        level.water.levels.fill(0);
+        let origin = Vec3::new(240.0, 1.5, 246.0);
+        let goal = Vec3::new(240.0, 0.0, 302.0);
+        for simplified in [false, true] {
+            let mut world = Physics::new(&level.terrain);
+            for (x, z, w, l) in [(240.0, 270.0, 14.0, 0.3), (226.0, 250.0, 0.3, 20.0), (254.0, 250.0, 0.3, 20.0)] {
+                world.colliders.insert_with_parent(
+                    ColliderBuilder::cuboid(w, 1.0, l).translation(Vector3::new(x, 1.0, z)),
+                    world.world_body, &mut world.bodies,
+                );
+            }
+            let mut car = world.add_car(&spec, origin, Quat::IDENTITY);
+            world.refresh_queries(true);
+            if simplified { world.set_body_updating(car.body, false); }
+            let mut pilot = crate::pilot::Pilot::default();
+            let mut furthest_back = origin.z;
+            let mut at = origin;
+            for tick in 0..4800 {
+                let budget = std::cell::Cell::new(crate::pilot::RECOVERY_BUDGET);
+                let frame = crate::pilot::RecoveryFrame { map: None, budget: &budget };
+                let target = crate::pilot::Target { point: goal, path_aim: None, bias: Vec3::ZERO, stop: true, cruise: 9.0 };
+                car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), target, tick, 1, Some(frame)));
+                world.step(&mut [], &mut [&mut car]);
+                at = world.car_transform(&car).w_axis.truncate();
+                furthest_back = furthest_back.min(at.z);
+                if (at - goal).with_y(0.0).length() < 2.5 { break; }
+            }
+            assert!(furthest_back < 230.0 && (at - goal).with_y(0.0).length() < 2.5,
+                "упрощённая физика {simplified}, машина {at}, отход до {furthest_back}");
+        }
+    }
 
     #[test]
     fn pilot_uses_deck_and_ignores_overhead_surface() {
@@ -236,16 +287,16 @@ mod tests {
             world.world_body, &mut world.bodies,
         );
         world.refresh_queries(true);
-        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.5);
-        assert_eq!(world.pilot_clearance(&car, from - Vec3::X * 3.0, to - Vec3::X * 3.0, hull, false), 1.0);
+        assert!(world.pilot_clearance(&car, from, to, hull, false, false) < 0.5);
+        assert_eq!(world.pilot_clearance(&car, from - Vec3::X * 3.0, to - Vec3::X * 3.0, hull, false, false), 1.0);
         world.colliders.remove(wall, &mut world.islands, &mut world.bodies, true);
         let other = world.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(64.0, 1.0, 69.0)));
         world.colliders.insert_with_parent(ColliderBuilder::cuboid(0.8, 0.8, 0.8), other, &mut world.bodies);
         world.refresh_queries(true);
-        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.5);
+        assert!(world.pilot_clearance(&car, from, to, hull, false, false) < 0.5);
         world.set_passable(other);
         world.refresh_queries(false);
-        assert_eq!(world.pilot_clearance(&car, from, to, hull, false), 1.0);
+        assert_eq!(world.pilot_clearance(&car, from, to, hull, false, false), 1.0);
     }
 
     #[test]
@@ -266,15 +317,15 @@ mod tests {
             world.world_body, &mut world.bodies,
         );
         world.refresh_queries(true);
-        assert!(world.pilot_clearance(&car, from, to, hull, false) < 0.25);
+        assert!(world.pilot_clearance(&car, from, to, hull, false, false) < 0.25);
         world.roads.insert(raised);
-        let wall_hit = world.pilot_clearance(&car, from, to, hull, false);
+        let wall_hit = world.pilot_clearance(&car, from, to, hull, false, false);
         assert!((0.45..0.65).contains(&wall_hit));
         world.roads.insert(far_wall);
-        assert!((world.pilot_clearance(&car, from, to, hull, false) - wall_hit).abs() < 0.001);
+        assert!((world.pilot_clearance(&car, from, to, hull, false, false) - wall_hit).abs() < 0.001);
         world.colliders.remove(far_wall, &mut world.islands, &mut world.bodies, true);
         world.refresh_queries(true);
-        assert_eq!(world.pilot_clearance(&car, from, to, hull, false), 1.0);
+        assert_eq!(world.pilot_clearance(&car, from, to, hull, false, false), 1.0);
     }
 
     #[test]
@@ -320,7 +371,7 @@ mod tests {
             let goal = crate::pilot::Target {
                 point: Vec3::new(200.0, 0.0, 380.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise,
             };
-            car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), goal, tick, 1));
+            car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), goal, tick, 1, None));
             world.step(&mut [], &mut [&mut car, &mut blocker]);
             assert!(world.impacts.iter().all(|hit| !matches!(hit.obstacle, Obstacle::Car(_))), "удар на шаге {tick}");
         }
