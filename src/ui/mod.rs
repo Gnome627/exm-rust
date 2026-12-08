@@ -1667,6 +1667,19 @@ impl Ui {
         out.push(Sprite { texture, rect: v, uv: [u0, v0, u1, v1], color, quad: None });
     }
 
+    /// Картинки уже созданных окон, включая скрытые, и все состояния элементов темы.
+    pub fn texture_paths<'a>(&'a self, game: &'a Game) -> impl Iterator<Item = PathBuf> + 'a {
+        self.wnds.iter().flat_map(|w| {
+            w.back.iter().chain(&w.image).chain(w.progress.iter().filter_map(|p| p.texture.as_ref())).cloned()
+                .chain(["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].into_iter()
+                    .filter_map(|key| w.attr(key).and_then(|path| game_path(game, path))))
+        })
+            .chain(self.backgrounds.iter().filter_map(|b| b.texture.clone()))
+            .chain(self.frames.iter().flat_map(|f| f.textures.iter().flatten().cloned()))
+            .chain(self.fonts.iter().flat_map(|font| font.pages.iter().cloned()))
+            .chain(self.cursor.iter().map(|(path, ..)| path.clone()))
+    }
+
     /// Размер текстуры, точек (`GetDims`).
     pub fn texture_size(&self, path: &PathBuf) -> (f32, f32) {
         if let Some(s) = self.texture_sizes.borrow().get(path) {

@@ -137,7 +137,6 @@ pub(super) struct Material {
     repeat: Sampler,
     clamp: Sampler,
     diffuse: [f32; 4],
-    has_override: bool,
 }
 
 impl Material {
@@ -148,10 +147,14 @@ impl Material {
         if shader == "rope" {
             return None;
         }
-        // Эти материалы уже имеют реализации, связанные с улучшенными опциями рендера.
-        let has_override = shader.starts_with("tree") || matches!(shader.as_str(), "diffuse" | "diffuse_vc" | "diffuse_detail" |
+        // Штатный проход сохраняет альфа-тест, качание листвы и пакетную отрисовку при обоих
+        // уровнях качества. Уровень качества меняет освещение внутри встроенного шейдера.
+        if shader.starts_with("tree") || matches!(shader.as_str(), "diffuse" | "diffuse_vc" | "diffuse_detail" |
             "diffuse_detail_vc" | "diffuseao" | "skinned" | "lightmap_detail" | "bump" | "bump_vc" |
-            "bumpdiffuse_envalphagloss_spec" | "bumpdiffuse_envalphagloss_nospec" | "specular" | "specular_vc" | "specularao");
+            "bumpdiffuse_envalphagloss_spec" | "bumpdiffuse_envalphagloss_nospec" | "specular" | "specular_vc" | "specularao")
+        {
+            return None;
+        }
         if shader.is_empty() || shader.contains(['/', '\\', ':']) || shader == ".." { return None; }
         let program = factory.textures.game_fx.entry(shader).or_insert_with(|| {
             let path = factory.game.resolve(&format!("data/shaders/{}.fx", material.shader));
@@ -176,17 +179,17 @@ impl Material {
             };
             Some((binding, view))
         }).collect();
-        Some(Self { program, textures, repeat: factory.repeat.clone(), clamp: factory.clamp.clone(), diffuse: material.diffuse, has_override })
+        Some(Self { program, textures, repeat: factory.repeat.clone(), clamp: factory.clamp.clone(), diffuse: material.diffuse })
     }
 
     pub(super) fn wants_tangents(&self) -> bool { self.program.tangent.is_some() }
 
-    pub(super) fn ready(&self, mesh: &MeshGpu, enhanced: bool) -> bool {
-        !(enhanced && self.has_override) && (!self.wants_tangents() || mesh.tangents.is_some())
+    pub(super) fn ready(&self, mesh: &MeshGpu) -> bool {
+        !self.wants_tangents() || mesh.tangents.is_some()
     }
 
-    pub(super) fn available(&self, mesh: &MeshGpu, (device, format, samples, enhanced): (&Device, TextureFormat, u32, bool)) -> bool {
-        self.ready(mesh, enhanced) && self.program.pipeline(device, format, samples).is_some()
+    pub(super) fn available(&self, mesh: &MeshGpu, (device, format, samples): (&Device, TextureFormat, u32)) -> bool {
+        self.ready(mesh) && self.program.pipeline(device, format, samples).is_some()
     }
 }
 
@@ -243,7 +246,7 @@ pub(super) fn draw(pass: &mut RenderPass<'_>, device: &Device, format: TextureFo
     models: &[ModelGpu], visible: &[Vec<Range<u32>>], dynamic: Option<&[Mat4]>, globals: &Globals) {
     for (i, (model, ranges)) in models.iter().zip(visible).enumerate().filter(|(_, (_, r))| !r.is_empty()) {
         for mesh in &model.meshes {
-            let Some(material) = model.materials[mesh.material].game.as_ref().filter(|m| m.ready(mesh, globals.trace[3] > 0.0)) else { continue };
+            let Some(material) = model.materials[mesh.material].game.as_ref().filter(|m| m.ready(mesh)) else { continue };
             let worlds = ranges.iter().flat_map(|r| r.clone()).filter_map(|index|
                 dynamic.and_then(|w| w.get(i).copied()).or_else(|| model.cpu.get(index as usize).map(Mat4::from_cols_array)));
             material.draw(pass, device, format, samples, mesh, worlds, globals);

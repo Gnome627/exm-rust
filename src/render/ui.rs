@@ -3,9 +3,9 @@
 //! читаются по пути один раз; не найденная не рисуется.
 
 use crate::formats::dds;
-use crate::ui::Sprite;
+use crate::ui::{Sprite, Ui};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -65,8 +65,9 @@ pub struct UiPass {
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
     /// Текстуры по пути: привязка со сэмплером «до края» и с повтором.
-    textures: HashMap<PathBuf, Option<(wgpu::BindGroup, wgpu::BindGroup)>>,
+    textures: HashMap<PathBuf, Option<Texture>>,
     repeat_sampler: wgpu::Sampler,
+    font_sampler: wgpu::Sampler,
     /// Текстуры, нарисованные на видеокарте (окна с моделями): ключ спрайта и привязка.
     pub gpu: HashMap<PathBuf, wgpu::BindGroup>,
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
@@ -75,6 +76,12 @@ pub struct UiPass {
     /// Текстура кадра ролика (`CTextureRenderer`): спрайт `VIDEO_SPRITE`. Здесь, а не в рендере карты: ролики
     /// запуска идут до загрузки меню (№314), когда рендера ещё нет.
     video: Option<wgpu::Texture>,
+}
+
+struct Texture {
+    clamp: wgpu::BindGroup,
+    repeat: wgpu::BindGroup,
+    size: (f32, f32),
 }
 
 const VIDEO_SPRITE: &str = "video:frame";
@@ -162,9 +169,17 @@ impl UiPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui font atlas"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            lod_max_clamp: 2.0,
+            ..Default::default()
+        });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
+        UiPass { pipeline, layout, sampler, repeat_sampler, font_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
     }
 
     /// Кадр ролика `w`×`h` RGBA — в текстуру `VIDEO_SPRITE` (`mVideoPlayer::Update`: спрайт во всё пространство интерфейса).
@@ -216,6 +231,65 @@ impl UiPass {
         })
     }
 
+    /// Подготовить текстуры скрытых окон в том же кэше, который используется при отрисовке.
+    pub fn preload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ui: &Ui, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut sizes = ui.texture_sizes.borrow_mut();
+        for path in paths {
+            if !self.textures.contains_key(&path) {
+                let loaded = self.load_texture(device, queue, &path, true);
+                if let std::task::Poll::Ready(texture) = loaded {
+                    self.textures.insert(path.clone(), texture);
+                }
+            }
+            if let Some(texture) = self.textures.get(&path) {
+                sizes.insert(path, texture.as_ref().map_or((1.0, 1.0), |t| t.size));
+            }
+        }
+    }
+
+    fn load_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, preload: bool) -> std::task::Poll<Option<Texture>> {
+        use std::task::Poll;
+
+        let name = path.to_str().unwrap_or_default();
+        let bitmap_font = name.strip_prefix("font:").map(Path::new);
+        let is_font = bitmap_font.is_some() || name.starts_with("mem:font/");
+        let bind = |tex: &dds::Texture| {
+            let view = super::upload_texture(device, queue, tex);
+            let (clamp, repeat) = if is_font {
+                (&self.font_sampler, &self.font_sampler)
+            } else {
+                (&self.sampler, &self.repeat_sampler)
+            };
+            Texture {
+                clamp: Self::bind(device, &self.layout, clamp, &view),
+                repeat: Self::bind(device, &self.layout, repeat, &view),
+                size: (tex.width as f32, tex.height as f32),
+            }
+        };
+        if let Some(tex) = memory_texture(path) {
+            return Poll::Ready(Some(bind(&tex)));
+        }
+        let file = bitmap_font.unwrap_or(path);
+        // Динамические картинки по-прежнему читаются фоном при первом запросе в кадре.
+        let loaded = crate::perf::disk(crate::perf::Disk::Ui, || {
+            if preload { Poll::Ready(super::loader::texture_sync(file)) } else { super::loader::texture(file) }
+        });
+        loaded.map(|result| match result {
+            Ok(tex) if bitmap_font.is_some() => {
+                // В игровых атласах между знаками меньше места, чем в атласе Windows.
+                // Один уменьшенный уровень фильтрует мелкий текст и не усредняет целые соседние знаки.
+                let mut atlas = dds::Texture::from_rgba(tex.width, tex.height, tex.decode_rgba());
+                atlas.mips.truncate(2);
+                Some(bind(&atlas))
+            }
+            Ok(tex) => Some(bind(&tex)),
+            Err(e) => {
+                eprintln!("интерфейс: {}: {e:#}", path.display());
+                None
+            }
+        })
+    }
+
     /// Подготовить текстуры спрайтов (загрузка — один раз на путь).
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Ok(mut r) = REMOVED.lock() {
@@ -228,24 +302,9 @@ impl UiPass {
             if self.textures.contains_key(path) || self.gpu.contains_key(path) {
                 continue;
             }
-            let pair = |tex: &dds::Texture| {
-                let view = super::upload_texture(device, queue, tex);
-                (Self::bind(device, &self.layout, &self.sampler, &view), Self::bind(device, &self.layout, &self.repeat_sampler, &view))
-            };
-            if let Some(tex) = memory_texture(path) {
-                self.textures.insert(path.clone(), Some(pair(&tex)));
-                continue;
+            if let std::task::Poll::Ready(texture) = self.load_texture(device, queue, path, false) {
+                self.textures.insert(path.clone(), texture);
             }
-            // Фоном (`loader`): пока текстура читается, её спрайты не рисуются.
-            let std::task::Poll::Ready(loaded) = crate::perf::disk(crate::perf::Disk::Ui, || super::loader::texture(path)) else { continue };
-            let bind = match loaded {
-                Ok(tex) => Some(pair(&tex)),
-                Err(e) => {
-                    eprintln!("интерфейс: {}: {e:#}", path.display());
-                    None
-                }
-            };
-            self.textures.insert(path.clone(), bind);
         }
     }
 
@@ -294,7 +353,7 @@ impl UiPass {
         pass.set_vertex_buffer(0, buffer.slice(..));
         for (tex, repeat, range) in batches {
             let bind = match tex {
-                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref()).map(|(c, r)| if repeat { r } else { c })).unwrap_or(&self.white),
+                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref()).map(|t| if repeat { &t.repeat } else { &t.clamp })).unwrap_or(&self.white),
                 None => &self.white,
             };
             pass.set_bind_group(0, bind, &[]);

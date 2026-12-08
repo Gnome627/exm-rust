@@ -678,6 +678,14 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
 }
 
 impl Menu {
+    pub fn texture_paths<'a>(&'a self, game: &'a Game) -> impl Iterator<Item = PathBuf> + 'a {
+        self.ui.texture_paths(game)
+            .chain(self.slider_tex.iter().flatten().cloned())
+            .chain(self.scroll_pane.iter().filter_map(|p| p.thumb_tex.clone()))
+            .chain(["BindKeysLineBg", "CreditsBg", "CreditsPointer", "ExMachinaLogo", "SortArrow"].into_iter()
+                .filter_map(|name| self.ui.icons.get(name)).flatten().flatten().cloned())
+    }
+
     pub fn new(game: &Game, settings: Settings, bindings: Bindings) -> Menu {
         let mut ui = { let (w, h) = crate::ui::layout::space(); Ui::new(game, "mainmenu", w, h) };
         let list = game.config_str("pathToUiWindows").map(str::to_string).unwrap_or_else(|| "data\\if\\dialogs_16_9\\uiwindows.xml".into());

@@ -102,12 +102,16 @@ fn request(path: &Path, job: impl FnOnce(PathBuf) -> Job) -> bool {
 /// Текстура для кадра: в фоновом режиме — `Pending`, пока читается (первый вызов ставит её в очередь); иначе — сразу.
 pub fn texture(path: &Path) -> Poll<anyhow::Result<dds::Texture>> {
     if !is_async() {
-        return Poll::Ready(take_texture(path).unwrap_or_else(|| dds::load(path)));
+        return Poll::Ready(texture_sync(path));
     }
     if !request(path, Job::Texture) {
         return Poll::Pending;
     }
     take_texture(path).map_or(Poll::Pending, Poll::Ready)
+}
+
+pub fn texture_sync(path: &Path) -> anyhow::Result<dds::Texture> {
+    take_texture(path).unwrap_or_else(|| dds::load(path))
 }
 
 /// Попросить текстуру заранее; `true` — уже прочитана.

@@ -5,9 +5,8 @@
 //!
 //! Шрифт окна — номер в списке шрифтов, как его раскладывает `GfxServer`: сперва растры
 //! `fonts.xml`, потом четыре шрифта схемы (`uiSchema2.xml`: заголовок, окно, подсказка, прочее —
-//! Arial 16 и 14) встают на места 0–3 (`RearrangeFonts`). Шрифты схемы — TTF, их знаки рисует
-//! Windows (GDI), как `Font::CreateFromTtf`. Растр готовится для пространства 1920×1080 и
-//! растягивается вместе с интерфейсом (оригинал растеризует под размер экрана).
+//! Arial 16 и 14) встают на места 0–3 (`RearrangeFonts`). Шрифты Windows рисует GDI:
+//! метрики берутся в экранном кегле, контуры — в удвоенном разрешении.
 
 use super::{Rect, Sprite};
 use crate::formats::xml;
@@ -22,18 +21,18 @@ struct Glyph {
     c: f32,
     page: usize,
     uv: [f32; 4],
+    size: (f32, f32),
 }
 
 #[derive(Clone)]
 pub struct Font {
     /// Шрифт Windows: имя, начертание, высота в единицах интерфейса (для `GetFontId`).
     ttf: Option<(String, u32, u32)>,
-    /// Страницы текстуры (`_00.dds`, `_01.dds`…) и их размер.
-    pages: Vec<PathBuf>,
-    size: (f32, f32),
+    /// Страницы текстуры (`_00.dds`, `_01.dds`…).
+    pub(super) pages: Vec<PathBuf>,
     glyphs: HashMap<char, Glyph>,
     /// Точек растра на единицу интерфейса (`m_heightScaled / m_heightUnscaled`): у растров `fonts.xml` — 1, у шрифтов
-    /// Windows — `raster_scale()` на миг создания; знак на экране — прямоугольник текстуры, делённый на это.
+    /// Windows — `raster_scale()` на миг создания.
     texels: f32,
     /// Растр `fonts.xml`: имя (`name`), высота растра (`height`, `m_heightScaled`) и логическая (`heightVirtual`).
     bitmap: Option<(String, f32, f32)>,
@@ -62,9 +61,9 @@ impl Font {
         self.glyphs.get(&c)
     }
 
-    /// Размер знака на экране (`CalcGlyphSz`): его прямоугольник в текстуре.
+    /// Размер знака в единицах интерфейса (`CalcGlyphSz`).
     fn glyph_size(&self, g: &Glyph) -> (f32, f32) {
-        ((g.uv[2] - g.uv[0]) * self.size.0 / self.texels, (g.uv[3] - g.uv[1]) * self.size.1 / self.texels)
+        (g.size.0 / self.texels, g.size.1 / self.texels)
     }
 
     fn advance(&self, c: char) -> f32 {
@@ -121,12 +120,14 @@ pub fn load_fonts(game: &Game) -> Vec<Font> {
             }
             let page = tcs[0] as usize;
             pages = pages.max(page + 1);
-            glyphs.insert(c, Glyph { a: abc[0], b: abc[1], c: abc[2], page, uv: [tcs[1], tcs[2], tcs[3], tcs[4]] });
+            let uv = [tcs[1], tcs[2], tcs[3], tcs[4]];
+            let size = ((uv[2] - uv[0]) * size.0, (uv[3] - uv[1]) * size.1);
+            glyphs.insert(c, Glyph { a: abc[0], b: abc[1], c: abc[2], page, uv, size });
         }
         // Страницы — тот же файл с номером `_NN` в конце имени.
         let name = file.to_string_lossy().to_string();
-        let pages = (0..pages).map(|p| PathBuf::from(name.replace("_00.", &format!("_{p:02}.")))).collect();
-        out.push(Font { ttf: None, pages, size, glyphs, texels: 1.0, bitmap, derived: false });
+        let pages = (0..pages).map(|p| PathBuf::from(format!("font:{}", name.replace("_00.", &format!("_{p:02}."))))).collect();
+        out.push(Font { ttf: None, pages, glyphs, texels: 1.0, bitmap, derived: false });
     }
     schema_fonts(game, &mut out);
     out
@@ -272,17 +273,20 @@ fn bitmap_font_at(fonts: &[Font], name: &str, size: f32, k: f32) -> Option<Font>
     // Точек растра образца на единицу интерфейса: знак в единицах интерфейса — его точки × size / ph.
     let ratio = size / ph;
     let glyphs = p.glyphs.iter().map(|(&c, g)| (c, Glyph { a: g.a * ratio, b: g.b * ratio, c: g.c * ratio, ..*g })).collect();
-    Some(Font { ttf: None, pages: p.pages.clone(), size: p.size, glyphs, texels: ph / size, bitmap: Some((name.to_string(), ph, size)), derived: true })
+    Some(Font { ttf: None, pages: p.pages.clone(), glyphs, texels: ph / size, bitmap: Some((name.to_string(), ph, size)), derived: true })
 }
 
 /// Шрифт Windows (`Font::CreateFromTtf`): кегль — высота × 96/72 пикселей (высота знака, не
 /// ячейки; оригинал не знает о масштабе Windows и видит 96 точек на дюйм), знаки — белым на чёрном
-/// в 24-битную картинку слева направо рядами в пиксель зазором; в текстуре все четыре канала —
-/// синий байт. Знаки — всё, что есть в кодировке 1251.
+/// в 24-битную картинку слева направо рядами. Покрытие из GDI сохраняется в альфе.
+/// Знаки — всё, что есть в кодировке 1251.
 #[cfg(windows)]
 fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
     use windows_sys::Win32::Foundation::SIZE;
     use windows_sys::Win32::Graphics::Gdi::*;
+    const OVERSAMPLE: i32 = 2;
+    // Прозрачный зазор отделяет знаки при линейной выборке с уменьшенных уровней атласа.
+    const GUTTER: i32 = 4;
     // Растр — в точках экрана (`raster_scale`), метрики — обратно в единицы интерфейса.
     let k = raster_scale();
     let y = height * k;
@@ -295,24 +299,32 @@ fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
     } else {
         (512, 512)
     };
-    let pixel = (96.0 * y * 0.013_888_889f32).round_ties_even() as i32;
+    let tex = (tex.0 * OVERSAMPLE, tex.1 * OVERSAMPLE);
+    let pixel = ((96.0 * y * 0.013_888_889f32).round_ties_even() as i32).max(1);
     let name = std::ffi::CString::new(face).ok()?;
     let mut chars: Vec<char> = (0x20u8..=0xFF).filter_map(|b| encoding_rs::WINDOWS_1251.decode_without_bom_handling(&[b]).0.chars().next()).collect();
     chars.dedup();
-    let key = if k == 1.0 { format!("mem:font/{face}_{style}_{height}") } else { format!("mem:font/{face}_{style}_{height}_x{k}") };
-    let mut font = Font { ttf: None, pages: Vec::new(), size: (tex.0 as f32, tex.1 as f32), glyphs: HashMap::new(), texels: k, bitmap: None, derived: false };
+    let key = format!("mem:font/{face}_{style}_{height}_x{k}");
+    let mut font = Font { ttf: None, pages: Vec::new(), glyphs: HashMap::new(), texels: k, bitmap: None, derived: false };
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         if dc.is_null() {
             return None;
         }
         SetMapMode(dc, MM_TEXT);
-        let hfont = CreateFontA(-pixel, 0, 0, 0, if style & 1 != 0 { 700 } else { 400 }, (style >> 1) & 1, 0, 0, RUSSIAN_CHARSET as u32, 0, 0, 0, 2, name.as_ptr() as *const u8);
-        if hfont.is_null() {
+        let create_font = |px: i32, quality| {
+            CreateFontA(-px, 0, 0, 0, if style & 1 != 0 { 700 } else { 400 }, (style >> 1) & 1, 0, 0,
+                RUSSIAN_CHARSET as u32, 0, 0, quality, 2, name.as_ptr() as *const u8)
+        };
+        let metrics = create_font(pixel, DEFAULT_QUALITY as u32);
+        let raster = create_font(pixel * OVERSAMPLE, ANTIALIASED_QUALITY as u32);
+        if metrics.is_null() || raster.is_null() {
+            DeleteObject(metrics);
+            DeleteObject(raster);
             DeleteDC(dc);
             return None;
         }
-        SelectObject(dc, hfont);
+        let old_font = SelectObject(dc, metrics);
         SetTextColor(dc, 0xFF_FFFF);
         SetBkColor(dc, 0);
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -323,70 +335,88 @@ fn ttf(face: &str, height: f32, style: u32) -> Option<Font> {
         info.bmiHeader.biBitCount = 24;
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut page: HBITMAP = std::ptr::null_mut();
-        let (mut pen_x, mut pen_y, mut row_h) = (0i32, 0i32, 0i32);
-        // `UploadAtlasPage`: синий байт каждой точки — во все четыре канала.
-        let mut flush = |page: HBITMAP, bits: *mut std::ffi::c_void, font: &mut Font| {
+        let (mut pen_x, mut pen_y, mut row_h) = (GUTTER, GUTTER, 0i32);
+        let old_bitmap = GetCurrentObject(dc, OBJ_BITMAP as u32);
+        let flush = |page: HBITMAP, bits: *mut std::ffi::c_void, font: &mut Font| {
             if page.is_null() {
                 return;
             }
             GdiFlush();
             let n = (tex.0 * tex.1) as usize;
             let src = std::slice::from_raw_parts(bits as *const u8, n * 3);
-            let mut rgba = vec![0u8; n * 4];
+            let mut rgba = vec![255u8; n * 4];
             for i in 0..n {
-                rgba[i * 4..i * 4 + 4].fill(src[i * 3]);
+                rgba[i * 4 + 3] = src[i * 3];
             }
             let path = PathBuf::from(format!("{key}_{:02}", font.pages.len()));
             crate::render::ui::register_memory_texture(path.clone(), crate::formats::dds::Texture::from_rgba(tex.0 as u32, tex.1 as u32, rgba));
             font.pages.push(path);
+            SelectObject(dc, old_bitmap);
             DeleteObject(page);
         };
-        let mut open = |page: &mut HBITMAP, bits: &mut *mut std::ffi::c_void| -> bool {
+        let open = |page: &mut HBITMAP, bits: &mut *mut std::ffi::c_void| -> bool {
             *page = CreateDIBSection(dc, &info, DIB_RGB_COLORS, bits, std::ptr::null_mut(), 0);
             if page.is_null() {
                 return false;
             }
             SelectObject(dc, *page);
+            PatBlt(dc, 0, 0, tex.0, tex.1, BLACKNESS);
             true
         };
         if !open(&mut page, &mut bits) {
-            DeleteObject(hfont);
+            SelectObject(dc, old_font);
+            DeleteObject(metrics);
+            DeleteObject(raster);
             DeleteDC(dc);
             return None;
         }
         for c in chars {
             let mut wide = [0u16; 2];
             let units = c.encode_utf16(&mut wide).len();
-            let mut sz: SIZE = std::mem::zeroed();
-            GetTextExtentPoint32W(dc, wide.as_ptr(), units as i32, &mut sz);
-            sz.cy += 1;
-            let mut abc: ABC = std::mem::zeroed();
-            if GetCharABCWidthsW(dc, c as u32, c as u32, &mut abc) == 0 {
-                abc = ABC { abcA: 0, abcB: sz.cx as u32, abcC: 0 };
+            let measure = |handle| {
+                SelectObject(dc, handle);
+                let mut size: SIZE = std::mem::zeroed();
+                GetTextExtentPoint32W(dc, wide.as_ptr(), units as i32, &mut size);
+                let mut abc: ABC = std::mem::zeroed();
+                if GetCharABCWidthsW(dc, c as u32, c as u32, &mut abc) == 0 {
+                    abc = ABC { abcA: 0, abcB: size.cx as u32, abcC: 0 };
+                }
+                (size, abc)
+            };
+            let (size, abc) = measure(metrics);
+            let (raster_size, raster_abc) = measure(raster);
+            let body = abc.abcA + abc.abcB as i32;
+            let width = raster_abc.abcA + raster_abc.abcB as i32 + 2 * OVERSAMPLE;
+            let height = raster_size.cy + OVERSAMPLE;
+            if width <= 0 || height <= 0 || width + 2 * GUTTER > tex.0 || height + 2 * GUTTER > tex.1 {
+                continue;
             }
-            let width = abc.abcA + abc.abcB as i32 + 2;
-            if width + pen_x + 1 > tex.0 {
-                pen_y += row_h + 1;
-                pen_x = 0;
+            if width + pen_x + GUTTER > tex.0 {
+                pen_y += row_h + GUTTER;
+                pen_x = GUTTER;
                 row_h = 0;
             }
-            if pen_y + sz.cy > tex.1 {
+            if pen_y + height + GUTTER > tex.1 {
                 flush(page, bits, &mut font);
                 if !open(&mut page, &mut bits) {
                     break;
                 }
-                (pen_x, pen_y, row_h) = (0, 0, 0);
+                (pen_x, pen_y, row_h) = (GUTTER, GUTTER, 0);
             }
-            row_h = row_h.max(sz.cy);
-            let xa = if abc.abcA < 0 { pen_x - abc.abcA } else { pen_x };
-            ExtTextOutW(dc, xa, pen_y, ETO_OPAQUE, std::ptr::null(), wide.as_ptr(), units as u32, std::ptr::null());
+            row_h = row_h.max(height);
+            let xa = pen_x - raster_abc.abcA.min(0);
+            let clip = windows_sys::Win32::Foundation::RECT { left: pen_x, top: pen_y, right: pen_x + width, bottom: pen_y + height };
+            ExtTextOutW(dc, xa, pen_y, ETO_CLIPPED, &clip, wide.as_ptr(), units as u32, std::ptr::null());
             let (iw, ih) = (1.0 / tex.0 as f32, 1.0 / tex.1 as f32);
-            let uv = [pen_x as f32 * iw, pen_y as f32 * ih, (pen_x + width) as f32 * iw, (pen_y + sz.cy) as f32 * ih];
-            font.glyphs.insert(c, Glyph { a: abc.abcA as f32 / k, b: (width as f32 - 2.0) / k, c: abc.abcC as f32 / k, page: font.pages.len(), uv });
-            pen_x += width + 1;
+            let uv = [pen_x as f32 * iw, pen_y as f32 * ih, (pen_x + width) as f32 * iw, (pen_y + height) as f32 * ih];
+            let size = ((body + 2) as f32, (size.cy + 1) as f32);
+            font.glyphs.insert(c, Glyph { a: abc.abcA as f32 / k, b: body as f32 / k, c: abc.abcC as f32 / k, page: font.pages.len(), uv, size });
+            pen_x += width + GUTTER;
         }
         flush(page, bits, &mut font);
-        DeleteObject(hfont);
+        SelectObject(dc, old_font);
+        DeleteObject(metrics);
+        DeleteObject(raster);
         DeleteDC(dc);
     }
     Some(font)
@@ -617,9 +647,9 @@ mod tests {
         assert_eq!(vis[0].1, 0xFF00FF00);
         let mut glyphs = HashMap::new();
         for c in "abcd ".chars() {
-            glyphs.insert(c, Glyph { a: 0.0, b: 10.0, c: 0.0, page: 0, uv: [0.0, 0.0, 0.1, 0.1] });
+            glyphs.insert(c, Glyph { a: 0.0, b: 10.0, c: 0.0, page: 0, uv: [0.0, 0.0, 0.1, 0.1], size: (10.0, 10.0) });
         }
-        let font = Font { ttf: None, pages: vec![PathBuf::new()], size: (100.0, 100.0), glyphs, texels: 1.0, bitmap: None, derived: false };
+        let font = Font { ttf: None, pages: vec![PathBuf::new()], glyphs, texels: 1.0, bitmap: None, derived: false };
         let lines = wrap(&font, "ab cd|ab", 0.0, 0.0, 45.0);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["ab ", "cd", "ab"]);
@@ -632,8 +662,8 @@ mod tests {
         let item = |h: f32, hv: f32| {
             let mut glyphs = HashMap::new();
             // Знак «A» высотой в растр (h точек на текстуре 100×100), шириной 0,5·h, поля — h/12 (растут с кеглем).
-            glyphs.insert('A', Glyph { a: h / 12.0, b: h * 0.5, c: h / 12.0, page: 0, uv: [0.0, 0.0, h * 0.005, h * 0.01] });
-            Font { ttf: None, pages: vec![PathBuf::from(format!("t{h}"))], size: (100.0, 100.0), glyphs, texels: 1.0, bitmap: Some(("SM_Tahoma".into(), h, hv)), derived: false }
+            glyphs.insert('A', Glyph { a: h / 12.0, b: h * 0.5, c: h / 12.0, page: 0, uv: [0.0, 0.0, h * 0.005, h * 0.01], size: (h * 0.5, h) });
+            Font { ttf: None, pages: vec![PathBuf::from(format!("t{h}"))], glyphs, texels: 1.0, bitmap: Some(("SM_Tahoma".into(), h, hv)), derived: false }
         };
         let fonts = vec![item(12.0, 12.0), item(10.0, 10.0), item(9.375, 12.0), item(15.0, 12.0), item(18.75, 12.0)];
         let pick = |k: f32| bitmap_font_at(&fonts, "sm_tahoma", 12.0, k).unwrap();
