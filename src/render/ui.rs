@@ -67,6 +67,7 @@ pub struct UiPass {
     /// Текстуры по пути: привязка со сэмплером «до края» и с повтором.
     textures: HashMap<PathBuf, Option<(wgpu::BindGroup, wgpu::BindGroup)>>,
     repeat_sampler: wgpu::Sampler,
+    font_sampler: wgpu::Sampler,
     /// Текстуры, нарисованные на видеокарте (окна с моделями): ключ спрайта и привязка.
     pub gpu: HashMap<PathBuf, wgpu::BindGroup>,
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
@@ -162,9 +163,17 @@ impl UiPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui font atlas"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            lod_max_clamp: 2.0,
+            ..Default::default()
+        });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, repeat_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
+        UiPass { pipeline, layout, sampler, repeat_sampler, font_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
     }
 
     /// Кадр ролика `w`×`h` RGBA — в текстуру `VIDEO_SPRITE` (`mVideoPlayer::Update`: спрайт во всё пространство интерфейса).
@@ -228,17 +237,32 @@ impl UiPass {
             if self.textures.contains_key(path) || self.gpu.contains_key(path) {
                 continue;
             }
+            let name = path.to_str().unwrap_or_default();
+            let bitmap_font = name.strip_prefix("font:").map(std::path::Path::new);
+            let is_font = bitmap_font.is_some() || name.starts_with("mem:font/");
             let pair = |tex: &dds::Texture| {
                 let view = super::upload_texture(device, queue, tex);
-                (Self::bind(device, &self.layout, &self.sampler, &view), Self::bind(device, &self.layout, &self.repeat_sampler, &view))
+                let (clamp, repeat) = if is_font {
+                    (&self.font_sampler, &self.font_sampler)
+                } else {
+                    (&self.sampler, &self.repeat_sampler)
+                };
+                (Self::bind(device, &self.layout, clamp, &view), Self::bind(device, &self.layout, repeat, &view))
             };
             if let Some(tex) = memory_texture(path) {
                 self.textures.insert(path.clone(), Some(pair(&tex)));
                 continue;
             }
             // Фоном (`loader`): пока текстура читается, её спрайты не рисуются.
-            let std::task::Poll::Ready(loaded) = crate::perf::disk(crate::perf::Disk::Ui, || super::loader::texture(path)) else { continue };
+            let std::task::Poll::Ready(loaded) = crate::perf::disk(crate::perf::Disk::Ui, || super::loader::texture(bitmap_font.unwrap_or(path))) else { continue };
             let bind = match loaded {
+                Ok(tex) if bitmap_font.is_some() => {
+                    // В игровых атласах между знаками меньше места, чем в атласе Windows.
+                    // Один уменьшенный уровень фильтрует мелкий текст и не усредняет целые соседние знаки.
+                    let mut atlas = dds::Texture::from_rgba(tex.width, tex.height, tex.decode_rgba());
+                    atlas.mips.truncate(2);
+                    Some(pair(&atlas))
+                }
                 Ok(tex) => Some(pair(&tex)),
                 Err(e) => {
                     eprintln!("интерфейс: {}: {e:#}", path.display());
