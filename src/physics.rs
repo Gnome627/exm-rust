@@ -2450,7 +2450,12 @@ impl Physics {
             .chain(trailer.into_iter().flat_map(|t| std::iter::once(t).chain(self.wheel_bodies(t)).collect::<Vec<_>>())).collect();
         let car = self.car_wheels.contains_key(&body);
         for root in std::iter::once(body).chain(trailer) {
-            if self.car_wheels.contains_key(&root) { self.own_updates.entry(root).or_default().active = !updating; }
+            if self.car_wheels.contains_key(&root) {
+                let bounds = if updating { None } else { self.pilot_body_bounds(root, Isometry3::identity()) };
+                let state = self.own_updates.entry(root).or_default();
+                state.active = !updating;
+                state.bounds = bounds;
+            }
         }
         // Кинематические тела сохраняют геометрию вне интегратора. Они остаются в малом дереве
         // запросов: превращение дальних машин в static заставило бы пересобирать дерево всей карты.
