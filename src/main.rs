@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.1.5";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.1.6";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -852,6 +852,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     menu.start_game();
                 } else if net.as_ref().is_some_and(|n| n.session.is_host()) {
                     drive.net_players = Some(netsave::PlayerStates::default());
+                }
+                if render::loader::is_async() {
+                    preload_interface(game, &mut renderer, Some(&menu), Some((&hud, &drive)));
                 }
                 let mut input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                 // Импульсы раскладки (`GameImpulse`): `--press` нажимает их так же, как клавиши в окне.
@@ -2219,13 +2222,14 @@ impl App {
                 if drive.is_none() {
                     show_standing(game, level, &mut renderer, false);
                 }
+                let hud = drive.as_ref().map(|_| ui::hud::Hud::new(game, &level.name));
+                preload_interface(game, &mut renderer, self.menu.as_ref(), hud.as_ref().zip(drive.as_ref()));
                 loading::put(100, "InitWorld");
-                Ok((renderer, drive, camera))
+                Ok((renderer, drive, camera, hud))
             },
         );
-        let (renderer, drive, camera) = built?;
+        let (renderer, drive, camera, hud) = built?;
         let free = drive.is_none() || self.args.cam.is_some();
-        let hud = drive.as_ref().map(|_| ui::hud::Hud::new(&self.game, &self.level.name));
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None, sim_job: None, sim_alpha: None })
     }
 
@@ -3515,11 +3519,11 @@ impl App {
                     if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.load_ready = false; }
                     let map = save::read(&dir).map(|l| l.map).unwrap_or_default();
                     let fog = self.args.fog;
-                    match splash_load(&self.game, state, &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
-                        Ok((level, drive)) => {
+                    match splash_load(&self.game, state, self.menu.as_ref(), &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
+                        Ok((level, drive, hud)) => {
                             self.level = level;
                             if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&dir); }
-                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            state.hud = Some(hud);
                             if let Some(sc) = drive.script.as_ref() {
                                 let name = save::read(&dir).ok().map(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
                                 let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default"), self.net.is_some()).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
@@ -3540,10 +3544,10 @@ impl App {
                 // Новая игра или главное меню (`/map`): кадр заставки, карта, скрипты заново.
                 if let Some(Restart { name, from_console }) = state.restart.take() {
                     let fog = self.args.fog;
-                    match splash_load(&self.game, state, &name, LOAD_STAGES, |r| start_level(&self.game, r, &name, fog)) {
-                        Ok((level, drive)) => {
+                    match splash_load(&self.game, state, self.menu.as_ref(), &name, LOAD_STAGES, |r| start_level(&self.game, r, &name, fog)) {
+                        Ok((level, drive, hud)) => {
                             self.level = level;
-                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            state.hud = Some(hud);
                             state.drive = Some(drive);
                             state.free = false;
                             state.loading = None;
@@ -3575,10 +3579,10 @@ impl App {
                 if let Some(carry) = state.loading.take() {
                     let fog = self.args.fog;
                     let map = carry.passage.map.clone();
-                    match splash_load(&self.game, state, &map, LOAD_STAGES, |r| next_map(&self.game, r, carry, fog)) {
-                        Ok((level, drive)) => {
+                    match splash_load(&self.game, state, self.menu.as_ref(), &map, LOAD_STAGES, |r| next_map(&self.game, r, carry, fog)) {
+                        Ok((level, drive, hud)) => {
                             self.level = level;
-                            state.hud = Some(ui::hud::Hud::new(&self.game, &self.level.name));
+                            state.hud = Some(hud);
                             state.drive = Some(drive);
                             // Сеть: гости берут мир хоста на новой карте.
                             announce_world(&mut self.net, &self.level.name, false);
@@ -3664,8 +3668,7 @@ impl App {
                             *sum += now - before;
                         }
                         self.draw_diag.1 += 1;
-                        // Первый кадр после запуска и загрузок ждал свои картинки; дальше текстуры интерфейса и модели окон
-                        // читаются фоном (`render::loader`) — первое открытие окна не ждёт диска.
+                        // Динамические картинки и модели окон после загрузки карты читаются фоном.
                         render::loader::set_async(true);
                         let draw = drawing.elapsed().as_secs_f64();
                         self.meter.2 += draw;
@@ -3902,12 +3905,35 @@ fn first_level(game: &Game) -> String {
 /// инициализация уровня; у сейва ещё «Загрузка сохранённой игры».
 const LOAD_STAGES: i32 = 5;
 
+fn preload_interface(game: &Game, renderer: &mut Renderer, menu: Option<&ui::menu::Menu>, hud: Option<(&ui::hud::Hud, &Drive)>) {
+    let (device, queue) = (&renderer.device, &renderer.queue);
+    if let Some(menu) = menu {
+        renderer.ui.preload(device, queue, &menu.ui, menu.texture_paths(game));
+    }
+    if let Some((hud, drive)) = hud {
+        let chart = drive.script.as_ref().and_then(|script| {
+            let sh = script.shared.borrow();
+            sh.levels.info(&sh.world.level_name).and_then(|level| level.image0.clone())
+        });
+        let icons = hud.ui.icons.values().flatten().flatten().cloned();
+        renderer.ui.preload(device, queue, &hud.ui, hud.ui.texture_paths(game).chain(icons).chain(chart));
+    }
+    // Отправить копирование текстур на GPU, пока на экране ещё заставка.
+    queue.submit([]);
+}
+
 /// Загрузка под заставкой карты `map` (`StartSplashing(num)`, ход — `loading::put` → `ShowSplash`): `load` грузит
 /// карту рендером окна, а заставка рисуется своим проходом мимо него.
-fn splash_load<R>(game: &Game, state: &mut State, map: &str, num: i32, load: impl FnOnce(&mut Renderer) -> R) -> R {
+fn splash_load(game: &Game, state: &mut State, menu: Option<&ui::menu::Menu>, map: &str, num: i32, load: impl FnOnce(&mut Renderer) -> Result<(Level, Drive)>) -> Result<(Level, Drive, ui::hud::Hud)> {
     // Заставку рисуют редко и между долгими стадиями загрузки: её картинки ждём, а не читаем фоном. Первый кадр после
     // загрузки тоже ждёт (интерфейс карты целиком), фоновое чтение кадр окна включает после себя.
     render::loader::set_async(false);
+    let load = |renderer: &mut Renderer| {
+        let (level, drive) = load(renderer)?;
+        let hud = ui::hud::Hud::new(game, &level.name);
+        preload_interface(game, renderer, menu, Some((&hud, &drive)));
+        Ok((level, drive, hud))
+    };
     let main_menu = map.eq_ignore_ascii_case(&main_menu_level(game));
     let Some(splash) = ui::splash::Splash::new(game, map, num, main_menu) else { return load(&mut state.renderer) };
     let (device, queue) = (state.renderer.device.clone(), state.renderer.queue.clone());
