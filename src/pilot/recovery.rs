@@ -89,11 +89,11 @@ impl Recovery {
         tick.saturating_sub(p.since) >= STALLED_TICKS
     }
 
-    pub(super) fn begin(&mut self, pos: Vec3, goal: Vec3, parked: Option<(Vec3, f32)>) {
+    pub(super) fn begin(&mut self, pos: Vec3, forward: Vec3, goal: Vec3, parked: Option<(Vec3, f32)>) {
         self.path.clear();
         self.progress = None;
         self.goal = goal;
-        self.search = Some(Search::new(pos, goal, parked));
+        self.search = Some(Search::new(pos, forward, goal, parked));
     }
 
     pub(super) fn searching(&self) -> bool { self.search.is_some() }
@@ -133,6 +133,9 @@ struct Node {
 struct Search {
     origin: Vec3,
     goal: Vec3,
+    forward: Vec3,
+    end_point: Vec3,
+    approach_pending: bool,
     end: IVec2,
     parked: Option<(Vec3, f32)>,
     open: BinaryHeap<Reverse<(u32, u32, i32, i32)>>,
@@ -140,18 +143,18 @@ struct Search {
 }
 
 impl Search {
-    fn new(origin: Vec3, goal: Vec3, parked: Option<(Vec3, f32)>) -> Self {
+    fn new(origin: Vec3, forward: Vec3, goal: Vec3, parked: Option<(Vec3, f32)>) -> Self {
         let offset = (goal - origin) / GRID;
         let end = IVec2::new(offset.x.round() as i32, offset.z.round() as i32);
         Self {
-            origin, goal, end, parked,
+            origin, goal, forward, end_point: goal, approach_pending: true, end, parked,
             open: BinaryHeap::from([Reverse((0, 0, 0, 0))]),
             nodes: HashMap::from([(IVec2::ZERO, Node { cost: 0, prev: IVec2::ZERO, ground: origin.y })]),
         }
     }
 
     fn at(&self, k: IVec2) -> Vec3 {
-        if k == self.end && k != IVec2::ZERO { return self.goal; }
+        if k == self.end && k != IVec2::ZERO { return self.end_point; }
         self.origin + Vec3::new(k.x as f32 * GRID, 0.0, k.y as f32 * GRID)
     }
 
@@ -164,6 +167,36 @@ impl Search {
             }
             frame.map.map_or(Some(0), |map| map.navigation_cost(Vec2::new(p.x, p.z)))
         };
+        if self.approach_pending {
+            let room = (probe.size.z * 4.0).clamp(16.0, 42.0);
+            if flat(self.goal - self.origin).length_squared() < (room * 0.65).powi(2) {
+                if allowance < 16 { return None; }
+                frame.budget.set(frame.budget.get() - 16);
+                self.approach_pending = false;
+                // Близкую точку легко снова проехать сбоку. Отъезжаем вдоль курса на место,
+                // откуда к ней есть длинный прямой заход передним или задним ходом.
+                let side = if flat(self.origin - self.goal).dot(self.forward) < 0.0 { -1.0 } else { 1.0 };
+                let forward = self.forward * side;
+                let directions = [0, 4, 1, -1, 2, -2, 3, -3];
+                for turn in directions {
+                    let direction = Quat::from_rotation_y(turn as f32 * std::f32::consts::FRAC_PI_4) * forward;
+                    let staging = self.goal + direction * room;
+                    if cost_at(staging).is_none() { continue; }
+                    let Some(ground) = probe.world.pilot_ground(staging.with_y(probe.ground + 4.0), 8.0) else { continue; };
+                    let from = staging.with_y(ground.height);
+                    let edge = Probe { origin: from, ground: from.y, strict: true, ..*probe };
+                    let checked = edge.trace(-direction, room, false);
+                    if checked.clear && probe.world.pilot_center_clear(from, checked.ground) {
+                        self.end_point = staging;
+                        let offset = (staging - self.origin) / GRID;
+                        self.end = IVec2::new(offset.x.round() as i32, offset.z.round() as i32);
+                        break;
+                    }
+                }
+                return None;
+            }
+            self.approach_pending = false;
+        }
         while let Some(&Reverse((_, cost, x, z))) = self.open.peek() {
             let k = IVec2::new(x, z);
             let from = self.at(k).with_y(if k == IVec2::ZERO { probe.ground } else { self.nodes[&k].ground });
@@ -224,12 +257,18 @@ impl Search {
                 self.open.push(Reverse((new_cost + heuristic, new_cost, next.x, next.y)));
             }
         }
+        if self.end_point != self.goal {
+            // До площадки для захода тоже может не быть проезда. Возвращаемся к поиску к самой цели.
+            *self = Self::new(self.origin, self.forward, self.goal, self.parked);
+            self.approach_pending = false;
+            return None;
+        }
         Some(Vec::new())
     }
 
     fn route(&self, mut k: IVec2) -> Vec<Vec3> {
         let mut points = Vec::new();
-        if self.end == IVec2::ZERO { points.push(self.goal); }
+        if self.end == IVec2::ZERO || self.end_point != self.goal { points.push(self.goal); }
         let mut direction = IVec2::ZERO;
         while k != IVec2::ZERO {
             let prev = self.nodes[&k].prev;

@@ -315,7 +315,7 @@ impl Pilot {
             if !self.recovery.searching() && self.recovery.stalled(pos, target.point, tick, waiting) {
                 let parked = traffic.filter(|t| t.parked).and_then(|t| self.vehicles.get(t.index))
                     .map(|v| (v.center, v.half.x.max(v.half.z) + size.x * 0.55));
-                self.recovery.begin(pos, goal, parked);
+                self.recovery.begin(pos, forward, goal, parked);
                 self.plan = None;
                 self.bypass = None;
                 self.bypass_stop = None;
