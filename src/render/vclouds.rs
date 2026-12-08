@@ -12,7 +12,7 @@
 //!   флажком её же читают тени от облаков: тень там, где облако.
 //! * В режиме «Случайно» (№380) карта строится из шума и параметров класса погоды. Цвет чистого неба и толщина
 //!   слоя также задаются классом погоды. При переходе облака сгущаются на тех же местах и плывут с ветром.
-//! * Слой облаков — оболочка вокруг купола (та же высота над камерой `clouds.z` и та же кривизна `ATMO_RADIUS`), к краю
+//! * Слой облаков лежит на мировой высоте, заданной средней высотой рельефа и высотой купола погоды, к краю
 //!   купола растворяется в тумане, как купол. Форма — покрытие карты, вырезанное запечённым объёмным шумом
 //!   ([`noise`]: Перлин — Ворли и Ворли для краёв), шум плывёт вместе с картой (`m_cloudsOffset`).
 //! * Проход [`VClouds::draw`] (вычислительный, до сцены) считает облака не в кадр, а в карту полусферы неба вокруг
@@ -369,11 +369,10 @@ pub fn noise() -> &'static [u8] {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    /// x — период карты по миру, м; y, z — первая строка этого кадра и строка за последней; w — высота середины слоя над
-    /// камерой, м.
+    /// x — период карты по миру, м; y, z — первая строка этого кадра и строка за последней; w — мировая высота середины слоя.
     grid: [f32; 4],
     camera: [f32; 4],
-    /// x, y — низ и верх слоя над камерой (по куполу), м; z, w — где купол начинает растворяться и где кончается, м.
+    /// x, y — мировые высоты низа и верха слоя, м; z — радиус видимости облаков, м.
     slab: [f32; 4],
     /// x — сила солнца (0 — ночь, ненастье слабее), y — ослабление на метр при наибольшей плотности.
     light: [f32; 4],
@@ -417,15 +416,9 @@ fn cover_at(xz: vec2<f32>) -> vec4<f32> {
 @group(1) @binding(2) var noise_tex: texture_3d<f32>;
 @group(1) @binding(3) var noise_sampler: sampler;
 
-// Высота точки над камерой, отсчитанная от кривизны купола: оболочки слоя — поверхности постоянной такой высоты.
-fn slab_height(p: vec3<f32>) -> f32 {
-    let q = p.xz - vc.camera.xz;
-    return p.y - vc.camera.y + dot(q, q) / SKY_ATMO_RADIUS;
-}
-
-// Плотность 0…1 в точке `p` с высотой в слое `h` и покрытием карты `cover`; `detail` — с краями.
-fn density(p: vec3<f32>, h: f32, cover: f32, detail: bool) -> f32 {
-    let hf = (h - vc.slab.x) / (vc.slab.y - vc.slab.x);
+// Плотность 0…1 в мировой точке `p` с покрытием карты `cover`; `detail` — с краями.
+fn density(p: vec3<f32>, cover: f32, detail: bool) -> f32 {
+    let hf = (p.y - vc.slab.x) / (vc.slab.y - vc.slab.x);
     if (hf <= 0.0 || hf >= 1.0 || cover <= 0.01) {
         return 0.0;
     }
@@ -435,7 +428,7 @@ fn density(p: vec3<f32>, h: f32, cover: f32, detail: bool) -> f32 {
     if (shape <= 0.005) {
         return 0.0;
     }
-    let q = vec3<f32>(p.x + vc.noise.z, h, p.z + vc.noise.w);
+    let q = vec3<f32>(p.x + vc.noise.z, p.y, p.z + vc.noise.w);
     let n = textureSampleLevel(noise_tex, noise_sampler, q / vc.noise.x, 0.0).r;
     // Клубы при любом покрытии: шум равномерен, выше `1 − shape` — доля `shape` объёма. Форму облаков текстуры не
     // повторяем (решение пользователя 11.11.2026): прежняя полупрозрачная пелена слабого покрытия с цветом облака без
@@ -476,41 +469,36 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
     let world = (vec2<f32>(texel) + 0.5) / vec2<f32>(dims) * vc.grid.x - vc.noise.zw;
     let delta = world - vc.camera.xz - vc.grid.x * round((world - vc.camera.xz) / vc.grid.x);
     let r = length(delta);
-    if (r > vc.slab.w) {
+    if (r > vc.slab.z || abs(vc.grid.w - vc.camera.y) < 1.0e-6) {
         textureStore(vol_out, texel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    // Луч из камеры через эту точку середины слоя (купол опускается к краю на r²/радиус).
-    let dir = normalize(vec3<f32>(delta.x, vc.grid.w - r * r / SKY_ATMO_RADIUS, delta.y));
+    // Луч из камеры через эту точку середины слоя. Ограничиваем его границами слоя и кругом карты.
+    let dir = normalize(vec3<f32>(delta.x, vc.grid.w - vc.camera.y, delta.y));
+    let vertical = sign(dir.y) * max(abs(dir.y), 1.0e-9);
+    let t_bottom = (vc.slab.x - vc.camera.y) / vertical;
+    let t_top = (vc.slab.y - vc.camera.y) / vertical;
+    let t_in = max(min(t_bottom, t_top), 0.0);
+    let t_out = min(max(t_bottom, t_top), vc.slab.z / max(length(dir.xz), 1.0e-6));
     var trans = 1.0;
     var light = vec3<f32>(0.0);
-    let t_in = dome_t(dir, vc.slab.x);
-    if (t_in > 0.0 && length(dir.xz) * t_in < vc.slab.w) {
+    if (t_out > t_in) {
         let sun = normalize(vc.sun.xyz);
         // Цвета — без вспышки молнии (№248): карта пересчитывается по 1/32 строк за кадр, и строки, посчитанные во
         // вспышке, ложились на купол светлыми полосами к точке схода (строки — линии мира). Вспышку даёт купол.
         let tint = vc.diffuse.rgb / max(max(vc.diffuse.r, vc.diffuse.g), max(vc.diffuse.b, 0.001));
         let sun_k = vc.light.x;
         var dists = array<f32, 3>(15.0, 55.0, 160.0);
-        // Отрезки — между оболочками слоя, точка — посередине (без случайного сдвига: он давал зерно, мерцавшее при езде).
-        let jitter = 0.5;
+        // Точки посередине отрезков (без случайного сдвига: он давал зерно, мерцавшее при езде).
         var t_prev = t_in;
         for (var i = 1; i <= STEPS + 1; i = i + 1) {
-            let t_next = dome_t(dir, mix(vc.slab.x, vc.slab.y, min((f32(i) - 1.0 + jitter) / f32(STEPS), 1.0)));
-            // Совпала с прежней (сдвиг 0 у первой, верх у последней) — пустой отрезок.
-            if (t_next <= t_prev) {
-                continue;
-            }
+            let t_next = mix(t_in, t_out, min((f32(i) - 0.5) / f32(STEPS), 1.0));
             let t = 0.5 * (t_prev + t_next);
             let dt = t_next - t_prev;
             t_prev = t_next;
             let p = vc.camera.xyz + dir * t;
-            if (length(p.xz - vc.camera.xz) > vc.slab.w) {
-                break;
-            }
-            let h = slab_height(p);
             let m = cover_at(p.xz);
-            let d = density(p, h, m.a, true);
+            let d = density(p, m.a, true);
             if (d <= 0.0) {
                 continue;
             }
@@ -520,13 +508,13 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>) {
             for (var j = 0; j < 3; j = j + 1) {
                 let s = dists[j];
                 let q = p + sun * (0.5 * (s_prev + s));
-                od = od + density(q, slab_height(q), cover_at(q.xz).a, false) * (s - s_prev);
+                od = od + density(q, cover_at(q.xz).a, false) * (s - s_prev);
                 s_prev = s;
             }
             od = od * vc.light.y;
             // Многократное рассеяние — второй, пологий член ослабления.
             let ms = exp(-od) + 0.5 * exp(-od * 0.2);
-            let hf = clamp((h - vc.slab.x) / (vc.slab.y - vc.slab.x), 0.0, 1.0);
+            let hf = clamp((p.y - vc.slab.x) / (vc.slab.y - vc.slab.x), 0.0, 1.0);
             // Цвет облака оригинала (текстура × цвет неба × 2) — в среднем облако такое, как на куполе: рассеянный свет
             // снизу чуть темнее, сверху светлее; солнце высветляет освещённые бока. Рассеяние солнца — равномерное во все
             // стороны: лепесток вперёд (Хеньи — Гринстейн 0,6, у солнца ×5) давал облакам в стороне солнца пересвет
@@ -566,10 +554,11 @@ pub fn period(fade_end: f32) -> f32 {
     2.0 * (fade_end + MARGIN)
 }
 
-/// Низ и верх слоя над камерой, м: `dome` — высота купола, `thickness` — толщина слоя (доля купола).
-pub fn layer(dome: f32, thickness: f32) -> (f32, f32) {
+/// Мировые высоты низа и верха слоя: `ground` — средняя высота рельефа, `dome` — высота купола над землёй.
+pub fn layer(ground: f32, dome: f32, thickness: f32) -> (f32, f32) {
     let depth = dome * thickness;
-    (dome - depth * 0.35, dome + depth * 0.65)
+    let altitude = ground + dome;
+    (altitude - depth * 0.35, altitude + depth * 0.65)
 }
 
 /// Проход объёмных облаков: карта облаков ([`MAP_RES`]², `rgb` — свет облаков, `a` — доля неба за ними), точка карты —
@@ -769,12 +758,12 @@ impl VClouds {
         [self.shown, self.turn as f32, ((self.turn + 1) % 3) as f32, 0.0]
     }
 
-    /// Очередные строки набираемой карты. `globals` — группа 0 кадра (данные записаны); `slab` — низ и верх слоя над
-    /// камерой ([`layer`]), `fade` — радиусы растворения купола (дальний — край карты, [`period`]); `sun` — сила солнца;
+    /// Очередные строки набираемой карты. `globals` — группа 0 кадра (данные записаны); `slab` — мировые высоты низа и верха слоя
+    /// ([`layer`]), `range` — радиус видимости облаков; `sun` — сила солнца;
     /// `shift` — снос узора купола, м; `calm` — цвета неба и солнца без вспышки молнии; `sun_dir` — на солнце; `cover` —
     /// масштаб узора купола и доля новых облаков в плавной смене. Всё это берётся в начале круга и держится до конца.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), fade: (f32, f32), sun: f32, shift: f32, calm: (glam::Vec3, glam::Vec3), sun_dir: glam::Vec3, cover: (f32, f32)) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, camera: glam::Vec3, slab: (f32, f32), range: f32, sun: f32, shift: f32, calm: (glam::Vec3, glam::Vec3), sun_dir: glam::Vec3, cover: (f32, f32)) {
         if self.on && self.noise.is_none() {
             // Шум досчитан фоном — на видеокарту; до того облаков нет (карта пуста — небо чистое).
             let Some(ready) = noise_ready() else { return };
@@ -791,9 +780,9 @@ impl VClouds {
         }
         if full || self.row == 0 {
             let params = Params {
-                grid: [period(fade.1), 0.0, 0.0, 0.5 * (slab.0 + slab.1)],
+                grid: [period(range), 0.0, 0.0, 0.5 * (slab.0 + slab.1)],
                 camera: camera.extend(1.0).into(),
-                slab: [slab.0, slab.1, fade.0, fade.1],
+                slab: [slab.0, slab.1, range, 0.0],
                 light: [sun, EXTINCTION, 0.0, 0.0],
                 noise: [NOISE_SCALE, DETAIL_SCALE, shift, shift],
                 sky: calm.0.extend(1.0).into(),

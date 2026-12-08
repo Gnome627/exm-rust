@@ -184,7 +184,7 @@ struct Globals {
     /// w — высокое качество материалов.
     trace: [f32; 4],
     /// Объёмные облака (№226, `vclouds.rs`): x — 0 выкл, 1 карта облаков прохода, 2 плоские облака (другая камера);
-    /// y — высота середины слоя над камерой, м; z — период карты по миру, м; w — радиус, где купол растворяется, м.
+    /// y — мировая высота середины слоя, м; z — период карты по миру, м; w — радиус видимости облаков, м.
     vclouds: [f32; 4],
     /// Цвет чистого неба текстуры погоды (`vclouds::Sky::clear`, с прежним в плавной смене); w — снос облаков, м.
     vsky: [f32; 4],
@@ -4811,10 +4811,9 @@ impl Renderer {
         let (cur_sky, prev_sky) = self.cloud_skies;
         let fade = self.globals.blend[0].clamp(0.0, 1.0);
         let clear = std::array::from_fn::<f32, 3, _>(|i| prev_sky.clear[i] + (cur_sky.clear[i] - prev_sky.clear[i]) * fade);
-        let vol_slab = vclouds::layer(self.globals.clouds[2], prev_sky.thickness + (cur_sky.thickness - prev_sky.thickness) * fade);
-        // Купол растворяется от четверти до всего полуразмера `sky_dome_mesh` — там же кончаются облака.
-        let dome_fade = (self.sky_width * 0.3535 * 0.25, self.sky_width * 0.3535);
-        self.globals.vclouds = if vol { [1.0, 0.5 * (vol_slab.0 + vol_slab.1), vclouds::period(dome_fade.1), dome_fade.1] } else { [0.0; 4] };
+        let vol_slab = vclouds::layer(self.globals.fog_opts[1], self.globals.clouds[2], prev_sky.thickness + (cur_sky.thickness - prev_sky.thickness) * fade);
+        let cloud_range = self.sky_width * 0.3535;
+        self.globals.vclouds = if vol { [1.0, 0.5 * (vol_slab.0 + vol_slab.1), vclouds::period(cloud_range), cloud_range] } else { [0.0; 4] };
         // w — снос облаков ветром, м (`m_cloudsOffset` в метрах): карта облаков — в системе облаков (`vclouds.rs`).
         let vol_shift = self.globals.weather[0] / self.globals.clouds[1].max(1.0e-9);
         self.globals.vsky = [clear[0], clear[1], clear[2], vol_shift];
@@ -4934,7 +4933,7 @@ impl Renderer {
         if vol {
             let sun = Vec3::from_slice(&self.globals.sun[..3]);
             let cover = (self.globals.clouds[1], self.globals.blend[0].clamp(0.0, 1.0));
-            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, dome_fade, scatter, vol_shift, self.calm_light, sun, cover);
+            self.vclouds.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, camera.pos, vol_slab, cloud_range, scatter, vol_shift, self.calm_light, sun, cover);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "облака"); }
         }
         lap(8, &mut self.prof);
