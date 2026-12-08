@@ -303,13 +303,17 @@ impl WaterPass {
             }
         }
         let shoreline = level.dir.join(key("SHORELINE", "ShoreLine.bin"));
-        let lines = std::fs::read(&shoreline)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| read_shores(&b))
-            .unwrap_or_else(|e| {
-                eprintln!("прибой {}: {e:#}; строим по рельефу", shoreline.display());
-                generate_shores(level)
-            });
+        let lines = if level.terrain_only {
+            Vec::new()
+        } else {
+            std::fs::read(&shoreline)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| read_shores(&b))
+                .unwrap_or_else(|e| {
+                    eprintln!("прибой {}: {e:#}; строим по рельефу", shoreline.display());
+                    generate_shores(level)
+                })
+        };
         let vertices = shore_vertices(level, &lines);
         println!(
             "прибой: {} линий, {} треугольников, {} слоёв",

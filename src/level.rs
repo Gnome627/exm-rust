@@ -177,6 +177,8 @@ pub struct Wire {
 pub struct Level {
     pub name: String,
     pub dir: PathBuf,
+    /// Предпросмотр сетки без объектов, воды и других слоёв.
+    pub terrain_only: bool,
     pub keys: HashMap<String, String>,
     pub terrain: Terrain,
     pub water: Water,
@@ -767,6 +769,14 @@ fn inherit_settlement_belong(game: &Game, node: &mut xml::Element, forced: Optio
 
 impl Level {
     pub fn load(game: &Game, name: &str) -> Result<Self> {
+        Self::load_layers(game, name, false)
+    }
+
+    pub fn load_for_editor(game: &Game, name: &str) -> Result<Self> {
+        Self::load_layers(game, name, true)
+    }
+
+    fn load_layers(game: &Game, name: &str, editor: bool) -> Result<Self> {
         // Заставка: «ЗАГРУЗКА ...» (`Level::Load`, `LoadingDots`) — карта, рельеф, дороги, сцена.
         crate::loading::put(0, "LoadingDots");
         let ssl = game.root.join("data/maps").join(format!("{name}.ssl"));
@@ -794,7 +804,12 @@ impl Level {
         };
 
         let terrain = load_terrain(&file("HIGHMAP", "displace.bin"))?;
-        let water = load_water(&file("DETMAP", "water.raw"), terrain.n)?;
+        let water = if editor {
+            let side = terrain.n / 4;
+            Water { side, levels: vec![0; side * side] }
+        } else {
+            load_water(&file("DETMAP", "water.raw"), terrain.n)?
+        };
         let tiles = load_tiles(&file("TILES", "level.tile"), terrain.n)?;
 
         let weather = keys.get("WEATHERTYPE").cloned().unwrap_or_default();
@@ -808,6 +823,16 @@ impl Level {
         let patches = terrain.n as f32 / 16.0;
         let divider = keys.get("SKYDOMEDIVIDER").and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| *d > 0.0).unwrap_or(8.0);
         let sky_dome_height = sky_dome_width(patches) / (divider * light.sky_dome_factor);
+        if editor {
+            return Ok(Self {
+                name: name.to_string(), dir, terrain_only: true, keys, terrain, water, tiles, clouds, sky_dome_height, light,
+                lightmap: None, grass: PathBuf::new(), camera: None, player: None,
+                skins_to_load: HashMap::new(),
+                roads: Vec::new(), road_spots: Vec::new(), placements: Vec::new(), wires: Vec::new(),
+                sounds: Vec::new(), particles: Vec::new(), vehicles: Vec::new(), debris: Vec::new(),
+                targets: Vec::new(), pass_walls: Vec::new(),
+            });
+        }
         crate::loading::put(20, "LoadingDots");
         let (roads, road_spots) = crate::roads::build(game, &file("ROADSET", "roads.xml"), &file("ROADMAP", "levelroads.xml"), &terrain);
         crate::loading::put(40, "LoadingDots");
@@ -850,6 +875,7 @@ impl Level {
         let skins_to_load = skins_to_load(&dir);
         let pass_walls = load_pass_walls(&file("PLAYERPASSMAP", "player_passmap.bin"));
         Ok(Self {
+            terrain_only: false,
             pass_walls,
             skins_to_load,
             name: name.to_string(),
@@ -878,7 +904,7 @@ impl Level {
     }
 }
 
-fn load_terrain(path: &std::path::Path) -> Result<Terrain> {
+pub(crate) fn load_terrain(path: &std::path::Path) -> Result<Terrain> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
     let n = ((bytes.len() / 4) as f64).sqrt() as usize;
     ensure!(n >= 2 && n * n * 4 == bytes.len(), "{}: размер {} не квадрат float32", path.display(), bytes.len());

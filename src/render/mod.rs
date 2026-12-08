@@ -15,6 +15,8 @@ mod contour;
 mod godrays;
 mod froxel;
 mod terrainshadow;
+#[path = "../editor/render.rs"]
+mod editor;
 pub mod film;
 pub mod gputime;
 pub mod overdraw;
@@ -209,6 +211,8 @@ struct Globals {
     fog_grid: [f32; 4],
     /// Координаты камеры после чистой проекции, без матрицы вида.
     clip_origin: [f32; 4],
+    /// Редактор: центр кисти XZ, радиус (0 без кисти), w — предпросмотр высот.
+    editor_brush: [f32; 4],
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -882,6 +886,7 @@ pub struct Renderer {
     terrain_bind: wgpu::BindGroup,
     /// Из чего собрана `terrain_bind` (индекс клеток, массив тайлов, высоты) — для смены фильтрации.
     terrain_views: [wgpu::TextureView; 3],
+    terrain_heights: wgpu::Texture,
     /// Фильтрация, которой собраны сэмплеры мира (`graphics::FILTERING`).
     filtering: u32,
     terrain_vertices: wgpu::Buffer,
@@ -1748,6 +1753,7 @@ impl Renderer {
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             clip_origin: [0.0, 0.0, 0.0, 1.0],
+            editor_brush: [0.0; 4],
             camera: [0.0; 4],
             forward: [0.0; 4],
             sun: light.sun_dir.extend(0.0).into(),
@@ -1975,7 +1981,8 @@ impl Renderer {
         // Заставка: текстуры ландшафта — ещё часть загрузки карты (`LoadingDots`).
         crate::loading::put(60, "LoadingDots");
         let tile_index = tile_index_texture(&device, &queue, level);
-        let heights = height_texture(&device, &queue, level);
+        let terrain_heights = height_storage(&device, &queue, level);
+        let heights = terrain_heights.create_view(&Default::default());
         let puddle_basins = puddle_basin_texture(&device, &queue, game, level);
         let tile_array = tile_array_texture(&device, &queue, game, level, &mut stats);
         let ray = raytrace::supported(&device).then(|| raytrace::RayTrace::new(&device, &queue, [tile_index.clone(), tile_array.clone()]));
@@ -2198,7 +2205,8 @@ impl Renderer {
                     }
                 }
             }
-            Err(e) => eprintln!("трава: {e:#}"),
+            Err(e) if !level.terrain_only => eprintln!("трава: {e:#}"),
+            Err(_) => {}
         }
 
         let (mut road_batches, mut cliff_batches) = (Vec::new(), Vec::new());
@@ -2325,6 +2333,7 @@ impl Renderer {
             shadows_on: true,
             terrain_pipeline,
             terrain_bind,
+            terrain_heights,
             terrain_views: [tile_index.clone(), tile_array.clone(), heights.clone()],
             filtering,
             terrain_vertices,
@@ -2432,7 +2441,9 @@ impl Renderer {
             device,
             queue,
         };
-        renderer.preload(game);
+        if !level.terrain_only {
+            renderer.preload(game);
+        }
         Ok(renderer)
     }
 
@@ -5623,6 +5634,21 @@ fn sky_skirt(vertices: &mut Vec<SkyVertex>, indices: &mut Vec<u16>, w: f32) {
 /// Сторона блока рельефа для отсечения, клеток сетки высот (`CELL` = 8 м): 256 м, как клетки экземпляров.
 const TERRAIN_BLOCK: usize = 32;
 
+fn terrain_chunk_bounds(n: usize, heights: &[f32], col0: usize, row0: usize) -> (Vec3, f32) {
+    let row1 = (row0 + TERRAIN_BLOCK).min(n - 1);
+    let col1 = (col0 + TERRAIN_BLOCK).min(n - 1);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for row in row0..=row1 {
+        for &h in &heights[row * n + col0..=row * n + col1] {
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+    }
+    let min = Vec3::new(col0 as f32 * CELL, lo, row0 as f32 * CELL);
+    let max = Vec3::new(col1 as f32 * CELL, hi, row1 as f32 * CELL);
+    ((min + max) * 0.5, (max - min).length() * 0.5)
+}
+
 /// Сетка рельефа: вершины, индексы и блоки индексов с шарами (№197: кадр и зеркальная сцена воды рисуют только блоки в
 /// пирамиде камеры — раньше весь рельеф одним вызовом; на 2K вершины рельефа стоили до 0,3 мс в каждом проходе).
 fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Buffer, Vec<Chunk>) {
@@ -5648,16 +5674,8 @@ fn terrain_mesh(device: &wgpu::Device, level: &Level) -> (wgpu::Buffer, wgpu::Bu
                     indices.extend_from_slice(&[a, c, b, b, c, d]);
                 }
             }
-            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-            for row in row0..=row1 {
-                for &h in &heights[row * n + col0..=row * n + col1] {
-                    lo = lo.min(h);
-                    hi = hi.max(h);
-                }
-            }
-            let min = Vec3::new(col0 as f32 * CELL, lo, row0 as f32 * CELL);
-            let max = Vec3::new(col1 as f32 * CELL, hi, row1 as f32 * CELL);
-            chunks.push(Chunk { range: start..indices.len() as u32, center: (min + max) * 0.5, radius: (max - min).length() * 0.5 });
+            let (center, radius) = terrain_chunk_bounds(n, &heights, col0, row0);
+            chunks.push(Chunk { range: start..indices.len() as u32, center, radius });
         }
     }
     // Дно под водой за краем карты (#71) — своим блоком.
@@ -5774,6 +5792,10 @@ fn tile_index_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level)
 
 /// Сетка высот рельефа (`displace.bin`, вершины через `CELL`): по ней подложка дороги находит землю за полотном.
 fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::TextureView {
+    height_storage(device, queue, level).create_view(&Default::default())
+}
+
+fn height_storage(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> wgpu::Texture {
     let n = level.terrain.n as u32;
     device
         .create_texture_with_data(
@@ -5785,13 +5807,12 @@ fn height_texture(device: &wgpu::Device, queue: &wgpu::Queue, level: &Level) -> 
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&level.terrain.heights),
         )
-        .create_view(&Default::default())
 }
 
 /// Низины для луж (№319, решение пользователя 19.11.2026: в 0.0.14.8 лужи ложились и на выпуклости рельефа и дорог):

@@ -69,6 +69,7 @@ mod vehicle;
 mod skins;
 mod traces;
 mod console;
+mod editor;
 mod sound;
 mod music;
 mod audio;
@@ -144,6 +145,7 @@ exm [карта] [параметры]
   --save-to сек папка   записать сейв в папку на этой секунде прогона
   --load папка          начать с сейва (формат оригинала: папка с maps/currentmap.xml)
   -console              консоль, как у игры: клавиша ~, строка Lua или /команда (/conCmdList — список)
+  -editor               редактор рельефа выбранной карты (без имени открывает первую карту), включает консоль
   --con сек 'строка'    в прогоне: открыть консоль и набрать строку на этой секунде
   --host <порт>         принять игроков по сети на UDP-порту (listen-server: играет и хост); нужен --password
   --join <ip:порт>      присоединиться к хосту; нужен --password
@@ -166,6 +168,7 @@ exm [карта] [параметры]
 по нему, --press сек 'TEXT:строка' — набрать в поле ввода меню; без карты прогон начинается в главном меню.";
 
 struct Args {
+    editor: bool,
     map: String,
     /// Карта не задана: запуск в главное меню (`mainMenuLevelName`), как у игры.
     menu: bool,
@@ -225,7 +228,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0, avatar: String::new() };
+    let mut args = Args { editor: false, map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0, avatar: String::new() };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -240,6 +243,10 @@ fn parse_args() -> Result<Args> {
             "--scripts" => args.scripts = true,
             "--skip-intro" => args.skip_intro = true,
             "-console" | "--console" => args.console = true,
+            "-editor" | "--editor" => {
+                args.editor = true;
+                args.console = true;
+            }
             "--con" => {
                 let at = value("--con")?.parse().context("--con ждёт секунды и строку")?;
                 args.con.push((at, value("--con")?));
@@ -722,13 +729,21 @@ fn main() -> Result<()> {
     let started = Instant::now();
     let root = Game::locate(args.game.as_deref())?;
     // Записи движка до №321 (`exm_profile/`) — туда, где их держит оригинал; до чтения `config.cfg`.
-    settings::migrate(&root);
+    if !args.editor {
+        settings::migrate(&root);
+    }
     let game = Game::open(root)?;
     crash_log(&game.root);
     // Строки движка: `exm-rust_strings.xml` в корне игры (нет — выгрузить, есть — брать его).
     strings::init(&game.root);
     // Настройки игрока: сложность и прочее — сразу (`PP_DIFFICULTY_LEVEL` профиля).
     let settings = settings::Settings::load(&game);
+    if args.editor {
+        if args.map.is_empty() {
+            args.map = first_level(&game);
+        }
+        return editor::run(args, game, settings.graphics);
+    }
     game.difficulty.set(settings.difficulty);
     game.set_gravity(settings.gravity);
     if args.menu {

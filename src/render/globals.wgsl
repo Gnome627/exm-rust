@@ -85,6 +85,7 @@ struct Globals {
     puddle_tiles: array<vec4<u32>, 2>,
     fog_grid: vec4<f32>,
     clip_origin: vec4<f32>,
+    editor_brush: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 

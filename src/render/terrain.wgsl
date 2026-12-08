@@ -125,6 +125,9 @@ fn fs_mirror(in: VsOut) -> @location(0) vec4<f32> {
 
 fn ground_color(in: VsOut) -> vec3<f32> {
     let tile = tile_color(in.world);
+    if (g.editor_brush.w > 0.5) {
+        return editor_ground_color(in.world, tile);
+    }
     // Лайтмап — не ближе полутора текселей к краю (#71): крайний тексель в данных тёмный, у края карты сквозь воду шла
     // тёмная нить, а склон дна за горой у края (`water::seabed_beyond`) выходил чёрной каймой. За краем с удалением —
     // размытый мип: иначе цвет каждого столбца края тянется наружу полосой.
