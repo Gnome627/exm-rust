@@ -29,7 +29,7 @@ pub struct Font {
     /// Шрифт Windows: имя, начертание, высота в единицах интерфейса (для `GetFontId`).
     ttf: Option<(String, u32, u32)>,
     /// Страницы текстуры (`_00.dds`, `_01.dds`…).
-    pages: Vec<PathBuf>,
+    pub(super) pages: Vec<PathBuf>,
     glyphs: HashMap<char, Glyph>,
     /// Точек растра на единицу интерфейса (`m_heightScaled / m_heightUnscaled`): у растров `fonts.xml` — 1, у шрифтов
     /// Windows — `raster_scale()` на миг создания.
