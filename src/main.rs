@@ -2970,7 +2970,8 @@ impl App {
             // Справка — модальное окно: в одиночной игре мир стоит.
             let modal = waits || (!net_live && state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open()));
             // Пауза (`IM_PAUSE` → `CServer::SetPause`): мир не идёт, как под модальным окном.
-            if modal || (drive.paused && !net_live) {
+            let game_paused = drive.paused && !net_live;
+            if modal || game_paused {
                 state.pending = 0.0;
             }
             // Первый кадр карты, на который не пришлось шага мира: скрипты — с нулевым временем до отрисовки.
@@ -3021,7 +3022,9 @@ impl App {
             // Анимации моделей (`SgAnimatedModelNode::Think`) и частицы: в паузе стоят, в городе тоже — панель города
             // модальная и держит таймер (`MotherPanel` → `Pause()`); идут только под катсценой города.
             let town_cine = drive.in_town.is_some() && drive.cinematic_mode() && !waits;
-            state.anim_ms += if modal && !town_cine { 0.0 } else { dt * 1000.0 };
+            if !game_paused && (!modal || town_cine) {
+                state.anim_ms += dt * 1000.0;
+            }
             let whole = state.anim_ms.floor();
             state.anim_ms -= whole;
             state.renderer.animate(whole as u32);
