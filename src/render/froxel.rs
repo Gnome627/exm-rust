@@ -3,14 +3,13 @@
 //! Сетка воздуха по пирамиде камеры (froxel): [`SIZE`] ячеек — по экрану и по глубине, слои глубины растут
 //! показательно от [`NEAR`] до дальности отрисовки (`fog.w`). Вычислительные проходы идут после карт теней и до сцены.
 //!
-//! 1. **Набор** (`inject`) — средняя плотность обоих слоёв «Высокого» на отрезке ячейки (`fog_layer_mean`).
+//! 1. **Набор** (`inject`) — средняя плотность обоих слоёв «Высокого» на отрезке ячейки (`fog_layers_mean`).
 //!    Низовую дымку модулирует шум, который сносит ветер ([`NOISE_SCALE`], [`DRIFT`]). Свет — цвет тумана погоды
-//!    и сияние к солнцу (`fog_color_dir`), которое гасят тени рельефа, каскадов и облаков. Пишет `rgb` — рассеяние × свет, `a` —
-//!    ослабление на метр. Ореол фонаря считается отдельно, до глубины точки экрана (`air_glow`, №230).
+//!    и сияние к солнцу (`fog_color_dir`), которое гасят тени рельефа, каскадов и облаков. Пишет `rgb` — цвет воздуха,
+//!    `a` — долю света, которую забирает слой. Ореол фонаря считается отдельно, до глубины точки экрана (`air_glow`, №230).
 //! 2. **Сложение** (`integrate`) — по каждому столбцу от камеры вглубь: в слое `i` — свет воздуха до дальнего края
 //!    слоя (`rgb`) и доля, что доходит сквозь него (`a`). Шейдеры читают его одной выборкой (`fog_volume_at` в
-//!    `globals.wgsl`, привязка 20 группы 0) — `fog_amount`, `fog_color`, `apply_fog` сами берут сетку, поэтому её
-//!    видят модели, земля, вода, трава и частицы без своих правок.
+//!    `globals.wgsl`, привязка 20 группы 0). Сетку используют модели, земля, вода, трава и частицы.
 //! 3. **Фары** (№407) — отдельная сетка. В каждом узле считается свет до его глубины по тому же интегралу и
 //!    теням, что у отдельных точек экрана. Дальняя граница следует за дальностью действующих фар.
 //!
@@ -32,7 +31,6 @@ const NOISE_AMOUNT: f32 = 0.7;
 /// Снос шума ветром, м/с (по x и z мира).
 const DRIFT: [f32; 2] = [1.2, 0.5];
 
-const SCATTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const VOLUME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Данные проходов (`Froxel` в шейдерах).
@@ -76,7 +74,7 @@ fn cell_dir(uv: vec2<f32>) -> vec3<f32> {
 
 const INJECT: &str = r#"
 @group(1) @binding(0) var<uniform> fx: Froxel;
-@group(1) @binding(1) var scatter_out: texture_storage_3d<rgba32float, write>;
+@group(1) @binding(1) var scatter_out: texture_storage_3d<rgba16float, write>;
 
 fn hash3(p: vec3<f32>) -> f32 {
     let q = fract(p * 0.1031);
@@ -130,51 +128,49 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let dir = cell_dir(cell_uv(id.xy, dims.xy));
-    let cosf = max(dot(dir, fx.forward.xyz), 0.05);
-    let start = select(slice_depth(f32(id.z)), 0.0, id.z == 0u);
-    let end = slice_depth(f32(id.z + 1u));
-    let p = fx.camera.xyz + dir * ((start + end) * 0.5 / cosf);
-    let a = fx.camera.y + dir.y * start / cosf - g.fog_opts.y;
-    let b = fx.camera.y + dir.y * end / cosf - g.fog_opts.y;
-    let height = fog_height();
-    let layers = vec2<f32>(fog_layer_mean(a, b, FOG_FLOOR, height.x),
-        fog_layer_mean(a, b, 0.0, height.y) * clumps(p));
-    let sigma = dot(layers, fog_density());
+    let inv_cos = 1.0 / max(dot(dir, fx.forward.xyz), 0.05);
+    let start = select(slice_depth(f32(id.z)), 0.0, id.z == 0u) * inv_cos;
+    let end = slice_depth(f32(id.z + 1u)) * inv_cos;
+    let p = fx.camera.xyz + dir * ((start + end) * 0.5);
+    let eye = fx.camera.y - g.fog_opts.y;
+    let a = eye + dir.y * start;
+    let b = eye + dir.y * end;
+    let at_a = exp(-max(vec2<f32>(a), FOG_FLOOR) * g.fog_layer_shape.zw);
+    let layers = fog_layers_mean(a, b, at_a);
+    let sigma = dot(layers * vec2<f32>(1.0, clumps(p)), g.fog_layer_eye.zw);
+    let optical_depth = sigma * (end - start);
+    // У ближайших тонких слоёв вычитание из 1 теряет точность. Храним непрозрачность,
+    // чтобы округление fp16 сохраняло вклад каждого слоя.
+    var opacity = optical_depth * (1.0 - 0.5 * optical_depth);
+    if (optical_depth >= 0.001) {
+        opacity = 1.0 - exp(-optical_depth);
+    }
     // Свет тумана: его цвет и сияние к солнцу, которое гасят тени предметов и облаков.
-    let glow = fog_color_dir(dir) - g.fog.rgb;
+    let glow = fog_color_ray(dir, 1.0) - g.fog.rgb;
     var lit = g.fog.rgb;
     if (any(glow != vec3<f32>(0.0))) {
         lit = lit + glow * air_sun(p) * cloud_light(p);
     }
-    textureStore(scatter_out, id, vec4<f32>(lit * sigma, sigma));
+    textureStore(scatter_out, id, vec4<f32>(lit, opacity));
 }
 "#;
 
 const INTEGRATE: &str = r#"
-@group(0) @binding(0) var<uniform> fx: Froxel;
-@group(0) @binding(1) var scatter_in: texture_3d<f32>;
-@group(0) @binding(2) var volume_out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(0) var scatter_in: texture_3d<f32>;
+@group(0) @binding(1) var volume_out: texture_storage_3d<rgba16float, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<u32>(FOG_WIDTH, FOG_HEIGHT);
-    if (any(id.xy >= dims)) {
+    if (any(id.xy >= vec2<u32>(FOG_WIDTH, FOG_HEIGHT))) {
         return;
     }
-    let cosf = max(dot(cell_dir(cell_uv(id.xy, dims)), fx.forward.xyz), 0.05);
     var light = vec3<f32>(0.0);
     var through = 1.0;
-    var z0 = 0.0;
-    for (var z = 0u; z < u32(fx.volume.z); z = z + 1u) {
-        let z1 = slice_depth(f32(z + 1u));
-        let dt = (z1 - z0) / cosf;
-        z0 = z1;
+    for (var z = 0u; z < FOG_LAYERS; z = z + 1u) {
         let v = textureLoad(scatter_in, vec3<u32>(id.xy, z), 0);
-        // Слой с постоянным воздухом: свет `rgb/a·(1 − e^(−a·dt))`, при a → 0 — `rgb·dt`.
-        let ext = exp(-v.a * dt);
-        let gain = select((1.0 - ext) / v.a, dt, v.a < 1.0e-7);
-        light = light + through * v.rgb * gain;
-        through = through * ext;
+        let scattered = through * v.a;
+        light = light + scattered * v.rgb;
+        through = through - scattered;
         textureStore(volume_out, vec3<u32>(id.xy, z), vec4<f32>(light, through));
     }
 }
@@ -201,7 +197,7 @@ fn headlights(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn integrate_source() -> String {
-    format!("const FOG_WIDTH = {}u; const FOG_HEIGHT = {}u;\n{INTEGRATE}{COMMON}", SIZE.0, SIZE.1)
+    format!("const FOG_WIDTH = {}u; const FOG_HEIGHT = {}u; const FOG_LAYERS = {}u;\n{INTEGRATE}", SIZE.0, SIZE.1, SIZE.2)
 }
 
 fn volume_extent(size: (u32, u32, u32)) -> wgpu::Extent3d {
@@ -274,19 +270,18 @@ impl Froxel {
     pub fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
         let inject_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("froxel inject"),
-            entries: &[params_entry(0), storage_entry(1, SCATTER_FORMAT)],
+            entries: &[params_entry(0), storage_entry(1, VOLUME_FORMAT)],
         });
         let integrate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("froxel integrate"),
             entries: &[
-                params_entry(0),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
                     count: None,
                 },
-                storage_entry(2, VOLUME_FORMAT),
+                storage_entry(1, VOLUME_FORMAT),
             ],
         });
         let pipeline = |label: &str, source: String, entry: &str, layouts: &[&wgpu::BindGroupLayout]| {
@@ -323,7 +318,7 @@ impl Froxel {
 
     fn textures(device: &wgpu::Device, on: bool, headlights: bool) -> (wgpu::TextureView, wgpu::Texture) {
         let size = if on { SIZE } else { (1, 1, 1) };
-        let scatter = volume_texture(device, "froxel scatter", size, SCATTER_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
+        let scatter = volume_texture(device, "froxel scatter", size, VOLUME_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
         // Последние слои держат свет фар без дополнительной текстурной привязки группы 0.
         let (size, copy) = if headlights {
             ((SIZE.0, SIZE.1, SIZE.2 + HEADLIGHT_SIZE.2), wgpu::TextureUsages::COPY_DST)
@@ -383,9 +378,8 @@ impl Froxel {
                 label: Some("froxel integrate"),
                 layout: &self.integrate_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.scatter) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.volume_view) },
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.scatter) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.volume_view) },
                 ],
             });
             (inject, integrate)
