@@ -979,8 +979,6 @@ pub struct Renderer {
     particle_models: HashMap<String, Vec<usize>>,
     /// Эффекты, прикреплённые к подвижной модели в своей точке (`AddChild` узла заготовки): номер узла и место.
     attached: HashMap<usize, Vec<(u64, Mat4)>>,
-    /// Место камеры последнего кадра: к нему бой ведёт лучи свечений (`Particles::trace_glows`).
-    pub eye: Vec3,
     /// Постэффекты (`posteffects.rs`): переменные и модели — `post`, их снимок кадра — `post_frame` (`post_tick`),
     /// рисуют `post_pass` (размытие движения, блум, лист, сепия) и плёнка `film`.
     pub post: crate::posteffects::PostEffects,
@@ -2400,7 +2398,6 @@ impl Renderer {
             },
             particle_pass,
             particle_models: HashMap::new(),
-            eye: Vec3::ZERO,
             attached: HashMap::new(),
             post: crate::posteffects::PostEffects::load(&game.root),
             shake: crate::camerashake::Shake::load(game),
@@ -3195,6 +3192,12 @@ impl Renderer {
                         let m = self.lp_matrix(handle, lp);
                         if let Some(k) = self.particles.spawn(game, Some(*key), &ids, m, false) {
                             self.particles.attach(k, handle, world.inverse() * m);
+                            if lights::is_headlight_lp(lp) {
+                                let cfg = self.dynamic_keys[handle].0.2;
+                                if let Some(offset) = gam.as_ref().and_then(|g| lights::headlight_glow_offset(g, cfg, lp)) {
+                                    self.particles.place_glow_on_lens(k, offset);
+                                }
+                            }
                         }
                     }
                 }
@@ -4085,7 +4088,7 @@ impl Renderer {
             }
             let count = f.vertices.len() as u32 - first;
             if count > 0 {
-                f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count });
+                f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, first, count });
             }
         }
     }
@@ -4107,7 +4110,7 @@ impl Renderer {
         let f = &mut self.decals;
         let first = f.vertices.len() as u32;
         f.vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: p.to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER }));
-        f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count: tris.len() as u32 });
+        f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, first, count: tris.len() as u32 });
     }
 
     pub fn set_tracers(&mut self, segments: impl Iterator<Item = (Vec3, Vec3)>) {
@@ -4579,7 +4582,6 @@ impl Renderer {
         };
         // Частицы кадра: билборды к камере (её право и верх).
         let (fwd, right) = (camera.forward(), camera.right());
-        self.eye = camera.pos;
         self.particles.pixel = 2.0 * (camera.fov_y().to_radians() * 0.5).tan() / self.size.1.max(1) as f32;
         // Только списки в пирамиде камеры и ближе границы отрисовки (у оригинала узел вне кадра не рисуется).
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;

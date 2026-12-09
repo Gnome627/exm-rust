@@ -17,7 +17,7 @@
 //! экземпляры статики отбираются поштучно по шару света и пирамиде грани (у модели — копия матриц на процессоре).
 
 use super::{side_planes, ModelGpu, DEPTH_FORMAT};
-use crate::formats::{dds, xml};
+use crate::formats::{dds, gam, xml};
 use crate::game::Game;
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
@@ -72,6 +72,28 @@ pub const HEADLIGHT_REACH: f32 = 80.0;
 
 pub fn is_headlight_lp(name: &str) -> bool {
     name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("LP_LIGHT"))
+}
+
+/// `LP_LIGHT` может лежать внутри стекла. Находим его переднюю поверхность вдоль оси фары.
+/// Проверяем только меши кости стекла. Перекрытие остальными частями определяет глубина кадра.
+pub fn headlight_glow_offset(model: &gam::Model, cfg: usize, name: &str) -> Option<f32> {
+    let index = model.bones.iter().position(|bone| bone.name.eq_ignore_ascii_case(name))?;
+    let lens = model.bones[index].parent;
+    if lens < 0 {
+        return None;
+    }
+    let lp = model.bone_matrix(index);
+    let origin = lp.w_axis.truncate();
+    let forward = lp.y_axis.truncate();
+    model.meshes.iter().zip(model.visible_cfg(cfg))
+        .filter(|(mesh, visible)| *visible && mesh.node == lens)
+        .flat_map(|(mesh, _)| mesh.indices.chunks_exact(3).filter_map(move |tri| {
+            let vertex = |i: u16| mesh.vertices.get(i as usize).map(|v| Vec3::from(v.pos));
+            crate::breakage::ray_triangle(origin, forward, vertex(tri[0])?, vertex(tri[1])?, vertex(tri[2])?)
+        }))
+        .filter(|&t| t.is_finite() && t >= 0.0)
+        .reduce(f32::max)
+        .map(|t| t + 0.002) // 2 мм перед стеклом, чтобы глубина не совпадала с ним.
 }
 
 /// Точечный свет (`PointLightModel`): радиус и цвет. `Ttl` движок для узлов `LightObj` не применяет — фонари горят,
@@ -1003,6 +1025,22 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bug_headlight_glows_reach_the_lens_surface() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let model = crate::breakage::model(&game, "bugcab01").expect("кабина Жука");
+        let visible = model.default_visible();
+        let lamps = model.bones.iter().filter(|bone| is_headlight_lp(&bone.name)
+            && model.meshes.iter().zip(&visible).any(|(mesh, &visible)| visible && mesh.node == bone.parent));
+        let mut checked = 0;
+        for lamp in lamps {
+            let offset = headlight_glow_offset(&model, 0, &lamp.name);
+            assert!(offset.is_some_and(|d| d > 0.002), "{}: {offset:?}", lamp.name);
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
+    }
 
     #[test]
     fn nearby_lamps_share_a_beam_only_with_the_same_lens() {

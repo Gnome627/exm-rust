@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.5";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.6";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1329,7 +1329,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
-                    // Лучи свечений идут к камере: в прогоне кадр рисуется только в конце, место камеры — каждый шаг.
                     // Камера шага — и для лучей через экран (дождь, молнии).
                     let step_camera = match args.cam {
                         Some([x, y, z, yaw, pitch]) => Camera::new(Vec3::new(x, y, z), yaw, pitch),
@@ -1340,7 +1339,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             c
                         }
                     };
-                    renderer.eye = step_camera.pos;
                     renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &mut level, &mut renderer);
