@@ -693,28 +693,15 @@ fn fog_color_ray(dir: vec3<f32>, ray_length: f32) -> vec3<f32> {
     return mix(g.fog.rgb, tint, m);
 }
 
-// rgb — накопленный свет, a — доля исходного света. Сетка и ореолы делят координаты луча.
-fn fog_lit_sample(world: vec3<f32>, glow_outside_volume: bool) -> vec4<f32> {
+// rgb — накопленный свет, a — доля исходного света. Вне сетки и в «Высоком» работает интеграл по высоте.
+fn fog_sample(world: vec3<f32>) -> vec4<f32> {
     let ray = world - g.camera.xyz;
     let depth = dot(ray, g.forward.xyz);
-    let len = length(ray);
-    if (g.fog_opts.x < 1.5) {
-        return fog_sample_at(world.y, ray, len, depth, vec4<f32>(-1.0));
-    }
-    let uv = fog_ray_uv(ray);
-    let in_volume = fog_uv_valid(uv);
-    var volume = vec4<f32>(-1.0);
-    if (in_volume) {
-        volume = fog_volume_sample(uv, depth);
-    }
-    let fog = fog_sample_at(world.y, ray, len, depth, volume);
-    if (in_volume || glow_outside_volume) {
-        return vec4<f32>(fog.rgb + air_glow_ray(ray, len, uv), fog.a);
-    }
-    return fog;
+    return fog_sample_at(world.y, ray, depth, fog_volume_at(ray, depth));
 }
 
-fn fog_sample_at(world_y: f32, ray: vec3<f32>, ray_length: f32, depth: f32, volume: vec4<f32>) -> vec4<f32> {
+fn fog_sample_at(world_y: f32, ray: vec3<f32>, depth: f32, volume: vec4<f32>) -> vec4<f32> {
+    let ray_length = length(ray);
     let far_through = fog_far_transmittance(ray_length, depth);
     if (volume.a >= 0.0 && far_through == 1.0) {
         return volume;
@@ -744,25 +731,24 @@ fn fog_mix_params(world: vec3<f32>) -> vec4<f32> {
     if (g.fog_opts.x < 1.5) {
         return vec4<f32>(fog_color_dir(world - g.camera.xyz), fog_analytic_amount(world));
     }
-    let v = fog_lit_sample(world, true);
+    let v = fog_sample(world);
     let haze = 1.0 - v.a;
-    return vec4<f32>(v.rgb / max(haze, 1.0e-4), haze);
+    return vec4<f32>((v.rgb + fog_glow(world)) / max(haze, 1.0e-4), haze);
 }
 
 fn fog_glow(world: vec3<f32>) -> vec3<f32> {
     if (g.fog_opts.x < 1.5) {
         return vec3<f32>(0.0);
     }
-    let ray = world - g.camera.xyz;
-    return air_glow_ray(ray, length(ray), fog_ray_uv(ray));
+    return air_glow(world);
 }
 
 fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     if (g.fog_opts.x < 0.5) {
         return mix(color, g.fog.rgb, fog_analytic_amount(world));
     }
-    let v = fog_lit_sample(world, true);
-    return color * v.a + v.rgb;
+    let v = fog_sample(world);
+    return color * v.a + v.rgb + fog_glow(world);
 }
 
 // Ближний край сетки воздуха, м (`froxel::NEAR`).
@@ -806,9 +792,19 @@ fn air_light_mask(ray: vec3<f32>) -> vec4<u32> {
 // Край тумана погоды (`range²`) — у каждого источника по расстоянию до него (№246), а не у точки: иначе ореол
 // фонаря зависел от того, что за ним, — на дальнем хребте у конца тумана гас, на небе не считался вовсе, и свет
 // обрывался по силуэту. Поэтому `apply_fog` кладёт его поверх края тумана, а не внутри смеси.
-fn air_glow_ray(ray: vec3<f32>, len: f32, uv: vec2<f32>) -> vec3<f32> {
-    if (g.lights.x < 0.5 || len < 1.0e-3) {
+fn air_glow(world: vec3<f32>) -> vec3<f32> {
+    if (g.lights.x < 0.5) {
         return vec3<f32>(0.0);
+    }
+    let ray = world - g.camera.xyz;
+    let len = length(ray);
+    if (len < 1.0e-3) {
+        return vec3<f32>(0.0);
+    }
+    let clip = g.view_proj * vec4<f32>(ray, 0.0);
+    var uv = vec2<f32>(-2.0);
+    if (clip.w > 1.0e-4) {
+        uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
     }
     let in_view = g.forward.w > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
     if (in_view && g.fog_grid.z < 0.5) {
@@ -892,30 +888,17 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
         let c = sqrt(b2 + h * h);
         // У узкого луча точки движутся вместе с его пересечением с лучом камеры.
         // Иначе при движении целая выборка внезапно перескакивает через границу конуса.
-        let x = select(0.0, span.x, headlight) - t0;
-        let y = select(len, span.y, headlight) - t0;
-        // Разность углов двух векторов: atan2(определитель, скалярное произведение).
-        let total = h * h / c * atan2(c * (y - x), c * c + x * y);
+        let a0 = atan((select(0.0, span.x, headlight) - t0) / c);
+        let a1 = atan((select(len, span.y, headlight) - t0) / c);
+        // ∫ h²/((t − t0)² + c²) dt = h²/c · Δatan; на выборку — его доля.
+        let total = h * h / c * (a1 - a0);
         if (total < 0.002) {
             continue;
         }
-        // Сумма единичных векторов делит угол пополам. Отношение её компонент даёт
-        // тангенс середины или четверти, которые нужны для одной или двух выборок.
-        let a = normalize(vec2<f32>(c, x));
-        let b = normalize(vec2<f32>(c, y));
-        let middle = a + b;
-        var sample_dirs = array<vec2<f32>, 2>(middle, middle);
-        if (samples == AIR_SAMPLES_SPOT) {
-            let bisector = normalize(middle);
-            sample_dirs[0] = a + bisector;
-            sample_dirs[1] = b + bisector;
-        }
         let part = total / f32(samples);
-        let layer = i32(light_frame.sources[i].info.x);
         var light = vec3<f32>(0.0);
         for (var s = 0u; s < samples; s = s + 1u) {
-            let sample_dir = sample_dirs[s];
-            let t = t0 + c * sample_dir.y / sample_dir.x;
+            let t = t0 + c * tan(mix(a0, a1, (f32(s) + 0.5) / f32(samples)));
             let p = g.camera.xyz + dir * t;
             let to = pos.xyz - p;
             let k = dot(to, to) / (r * r);
@@ -928,6 +911,7 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
             }
             var color = light_frame.sources[i].color.rgb;
             var visibility = 1.0;
+            let layer = i32(light_frame.sources[i].info.x);
             if (kind > 0.5) {
                 // Луч уже преобразован в координаты прожектора при отсечении.
                 let q = eye + along * t;
@@ -994,8 +978,7 @@ fn air_glow_sky(dir: vec3<f32>) -> vec3<f32> {
     if (g.fog_opts.x < 1.5 || g.lights.x < 0.5) {
         return vec3<f32>(0.0);
     }
-    let ray = normalize(dir) * g.lights.z;
-    return air_glow_ray(ray, g.lights.z, fog_ray_uv(ray));
+    return air_glow(g.camera.xyz + normalize(dir) * g.lights.z);
 }
 
 fn air_point_shadow(base: i32, world: vec3<f32>, d: vec3<f32>) -> f32 {
@@ -1027,13 +1010,21 @@ fn air_shadow_at(layer: i32, uv: vec2<f32>, z: f32) -> f32 {
     return textureSampleCompareLevel(light_shadows, shadow_sampler, (corner + t) * tile / atlas, z);
 }
 
-// У перспективной камеры кадра clip_origin влияет только на z.
-fn fog_ray_uv(ray: vec3<f32>) -> vec2<f32> {
-    let c = g.view_proj * vec4<f32>(ray, 0.0);
-    if (c.w <= 1.0e-4) {
-        return vec2<f32>(-2.0);
+// Сетка воздуха в точке без света источников: rgb — свет воздуха до неё, a — доля, что доходит; нет опции или точка
+// вне кадра — a < 0. Её читает и вершинный шейдер (трава).
+fn fog_volume_at(ray: vec3<f32>, depth: f32) -> vec4<f32> {
+    if (g.fog_opts.x < 1.5) {
+        return vec4<f32>(-1.0);
     }
-    return c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5;
+    let c = project_relative(ray);
+    if (c.w <= 1.0e-4) {
+        return vec4<f32>(-1.0);
+    }
+    let uv = vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+    if (!fog_uv_valid(uv)) {
+        return vec4<f32>(-1.0);
+    }
+    return fog_volume_sample(uv, depth);
 }
 
 fn fog_uv_valid(uv: vec2<f32>) -> bool {
