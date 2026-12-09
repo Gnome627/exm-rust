@@ -6,6 +6,7 @@
 @group(1) @binding(2) var clouds_prev: texture_2d<f32>;
 // Объёмные облака (№226, `vclouds.rs`): кадр облаков в полкадра — rgb свет облаков, a — доля неба за ними.
 @group(1) @binding(3) var clouds_vol: texture_2d_array<f32>;
+@group(1) @binding(4) var sky_air: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -116,7 +117,14 @@ fn sky_fog(color: vec3<f32>, dir: vec3<f32>, visibility: f32) -> vec3<f32> {
     let ray = normalize(dir);
     let point = g.camera.xyz + ray * (g.params.w * 1.35);
     let through = fog_transmit(point);
-    return mix(fog_color_dir(ray), color, visibility * through) + air_glow_sky(ray);
+    let fogged = mix(fog_color_dir(ray), color, visibility * through);
+    if (g.fog_opts.x >= 1.5 && g.fog_grid.w > 0.5) {
+        let c = project_relative(ray);
+        let uv = c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5;
+        let half_texel = 0.5 / vec2<f32>(textureDimensions(sky_air));
+        return fogged + textureSampleLevel(sky_air, lightmap_sampler, clamp(uv, half_texel, 1.0 - half_texel), 0.0).rgb;
+    }
+    return fogged + air_glow_sky(ray);
 }
 
 @fragment
