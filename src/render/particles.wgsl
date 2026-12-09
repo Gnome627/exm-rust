@@ -5,6 +5,7 @@
 // тумана.
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var tex_sampler: sampler;
+@group(2) @binding(0) var scene_depth: GLOW_DEPTH_TYPE;
 
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -19,14 +20,16 @@ struct Out {
     @location(5) fog: vec4<f32>,
     // Гашение альфы туманом по оригиналу (`VertexFog`: линейно по глубине до конца тумана) — только смешиванию `Alpha`.
     @location(6) fog_alpha: f32,
+    @location(7) @interpolate(flat) glow_depth: f32,
 };
 
 @vertex
-fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv: vec2<f32>, @location(3) shader: f32) -> Out {
+fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv: vec2<f32>, @location(3) shader: f32, @location(4) glow_depth: f32) -> Out {
     var o: Out;
     o.pos = project_position(pos);
     o.uv = uv;
     o.world = pos;
+    o.glow_depth = glow_depth;
     var c = bgra.zyxw;
     let packed = i32(shader + 0.5);
     let kind = packed % 8;
@@ -91,6 +94,10 @@ fn near_fade(i: Out) -> f32 {
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
+    return particle_color(i);
+}
+
+fn particle_color(i: Out) -> vec4<f32> {
     let c = textureSample(tex, tex_sampler, i.uv) * i.color;
     if (outside_land(i)) {
         return vec4<f32>(0.0);
@@ -101,6 +108,10 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
 // `BM_ALPHA` с альфа-тестом `SetAlphaTest(1)`: `ALPHAREF` 1, `GREATEREQUAL` — не рисуется альфа, округлённая до 0 из 255.
 @fragment
 fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
+    return particle_alpha_color(i);
+}
+
+fn particle_alpha_color(i: Out) -> vec4<f32> {
     var c = textureSample(tex, tex_sampler, i.uv) * i.color;
     c = vec4<f32>(c.rgb, c.a * near_fade(i) * i.fog_alpha);
     if (c.a < 0.5 / 255.0 || outside_land(i)) {
@@ -113,4 +124,24 @@ fn fs_alpha(i: Out) -> @location(0) vec4<f32> {
         c = vec4<f32>(apply_fog(c.rgb, i.world), c.a);
     }
     return c;
+}
+
+// Для перспективной проекции глубина = A + B/z. Разность обратных глубин позволяет получить
+// расстояние между ближайшей поверхностью и спрайтом в метрах, без обратной матрицы.
+fn glow_visibility(i: Out, sample_index: i32) -> f32 {
+    let depth = textureLoad(scene_depth, vec2<i32>(i.pos.xy), sample_index);
+    let inv_delta = max(i.pos.z - depth, 0.0) / -g.clip_origin.z;
+    let gap = inv_delta / (i.pos.w * (i.pos.w + inv_delta));
+    return 1.0 - smoothstep(0.0, i.glow_depth, gap);
+}
+
+@fragment
+fn fs_glow(i: Out GLOW_SAMPLE_ARG) -> @location(0) vec4<f32> {
+    return particle_color(i) * glow_visibility(i, GLOW_SAMPLE_INDEX);
+}
+
+@fragment
+fn fs_glow_alpha(i: Out GLOW_SAMPLE_ARG) -> @location(0) vec4<f32> {
+    let c = particle_alpha_color(i);
+    return vec4<f32>(c.rgb, c.a * glow_visibility(i, GLOW_SAMPLE_INDEX));
 }

@@ -13,8 +13,10 @@ const BLENDS: [Blend; 4] = [Blend::Add, Blend::Alpha, Blend::AddSmooth, Blend::A
 
 pub struct ParticlePass {
     /// Конвейер для каждого режима смешивания.
-    pipelines: Vec<wgpu::RenderPipeline>,
+    pipelines: Vec<[wgpu::RenderPipeline; 2]>,
     layout: wgpu::BindGroupLayout,
+    depth_layout: wgpu::BindGroupLayout,
+    depth_bind: Option<wgpu::BindGroup>,
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
     textures: HashMap<PathBuf, usize>,
@@ -32,16 +34,16 @@ mod tests {
 
     #[test]
     fn merged_particle_draws_keep_primitive_order_and_state() {
-        let first = PreparedDraw { layer: 0, blend: 1, texture: 2, first: 0, count: 6 };
+        let first = PreparedDraw { layer: 0, blend: 1, texture: 2, soft_glow: false, first: 0, count: 6 };
         let source = vec![first,
             PreparedDraw { first: 6, count: 12, ..first },
             PreparedDraw { texture: 3, first: 18, ..first },
-            PreparedDraw { blend: 0, first: 24, ..first },
+            PreparedDraw { soft_glow: true, first: 24, ..first },
             PreparedDraw { layer: 1, first: 0, ..first },
             PreparedDraw { layer: 1, first: 12, ..first },
             PreparedDraw { blend: 0, layer: 1, first: 18, ..first }];
         let expanded = |draws: &[PreparedDraw]| draws.iter().flat_map(|d|
-            (d.first..d.first+d.count).map(move |v| (d.layer, d.blend, d.texture, v))).collect::<Vec<_>>();
+            (d.first..d.first+d.count).map(move |v| (d.layer, d.blend, d.texture, d.soft_glow, v))).collect::<Vec<_>>();
         let mut merged = Vec::new();
         for &draw in &source { push_draw(&mut merged, draw); }
         assert_eq!(expanded(&source), expanded(&merged));
@@ -83,7 +85,7 @@ mod tests {
         })).collect::<Vec<_>>() });
         let mut globals: super::super::Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = glam::Mat4::IDENTITY.to_cols_array_2d();
-        globals.clip_origin = [0.0, 0.0, 0.0, 1.0];
+        globals.clip_origin = [0.0, 0.0, -1.0, 1.0];
         globals.ambient = [1.0; 4];
         globals.params[2] = 100.0;
         globals.params[3] = 200.0;
@@ -144,21 +146,23 @@ mod tests {
                 let x = -0.9 + i as f32 * 0.12;
                 let y = -0.9 + layer as f32 * 0.15;
                 for [x,y] in [[x,y],[x+0.8,y],[x,y+1.3],[x+0.8,y],[x+0.8,y+1.3],[x,y+1.3]] {
-                    frame.vertices.push(Vertex { pos: [x,y,if i%2==0 { 0.2 } else { 0.8 }], color: 0x906080A0,
-                        uv: [0.5,0.5], shader: if layer==0 { 4.0 } else if layer==1 { 7.0 } else { 3.0 } });
+                    frame.vertices.push(Vertex { pos: [x,y,if i%2==0 { 1.2 } else { 1.8 }], color: 0x906080A0,
+                        uv: [0.5,0.5], shader: if layer==0 { 4.0 } else if layer==1 { 7.0 } else { 3.0 }, glow_depth: 0.0 });
                 }
                 frame.draws.push(crate::particles::Draw { texture: match i { 0..=2 => Some(PathBuf::from("red")), 3..=4 => Some(PathBuf::from("green")), 5 => Some(PathBuf::from("missing")), _ => None },
-                    blend: if layer<2 { Blend::Alpha } else { BLENDS[i%4] }, first, count: 6 });
+                    blend: if layer<2 { Blend::Alpha } else { BLENDS[i%4] }, soft_glow: false, first, count: 6 });
             }
         }
-        // В верхней части кадра глубина 0,5 пересекает один спрайт свечения пополам.
+        // В верхней части кадра глубина 0,5 пересекает два спрайта. У свечения слева есть переход.
         let frame = &mut frames[2];
-        let first = frame.vertices.len() as u32;
-        let corners = [[-0.5, 0.55, 0.2], [0.5, 0.55, 0.8], [0.5, 0.95, 0.8], [-0.5, 0.95, 0.2]];
-        for i in [0, 1, 2, 2, 3, 0] {
-            frame.vertices.push(Vertex { pos: corners[i], color: 0xffff_ffff, uv: [0.5; 2], shader: crate::particles::LENS_SHADER });
+        for (left, right, glow_depth) in [(-0.5, 0.5, 0.0), (-0.95, -0.55, 0.25)] {
+            let first = frame.vertices.len() as u32;
+            let corners = [[left, 0.55, 1.2], [right, 0.55, 1.95], [right, 0.95, 1.95], [left, 0.95, 1.2]];
+            for i in [0, 1, 2, 2, 3, 0] {
+                frame.vertices.push(Vertex { pos: corners[i], color: 0xffff_ffff, uv: [0.5; 2], shader: crate::particles::LENS_SHADER, glow_depth });
+            }
+            frame.draws.push(crate::particles::Draw { texture: None, blend: Blend::Add, soft_glow: glow_depth > 0.0, first, count: 6 });
         }
-        frame.draws.push(crate::particles::Draw { texture: None, blend: Blend::Add, first, count: 6 });
         let mut packed = Frame::default();
         for frame in &frames {
             let shift = packed.vertices.len() as u32;
@@ -168,32 +172,42 @@ mod tests {
         let reference = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None,
             contents: bytemuck::cast_slice(&packed.vertices), usage: wgpu::BufferUsages::VERTEX });
         particles.prepare(&device, &queue, &frames.iter().collect::<Vec<_>>());
+        let size = wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+        let depth_view = device.create_texture(&wgpu::TextureDescriptor { label: None, size,
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] })
+            .create_view(&Default::default());
+        particles.bind_depth(&device, &depth_view);
         let render = |legacy: bool| {
-            let target = device.create_texture(&wgpu::TextureDescriptor { label: None,
-                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1,
                 dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
-            let depth = device.create_texture(&wgpu::TextureDescriptor { label: None, size: target.size(),
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
             let view = target.create_view(&Default::default());
-            let depth_view = depth.create_view(&Default::default());
             let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64*256,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.5), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    timestamp_writes: None, occlusion_query_set: None });
+            }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: None,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.5), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                        depth_ops: None, stencil_ops: None }),
                     timestamp_writes: None, occlusion_query_set: None });
                 pass.set_bind_group(0, &bind, &[]);
                 if legacy {
                     pass.set_vertex_buffer(0, reference.slice(..));
                     for d in &packed.draws {
                         let blend = BLENDS.iter().position(|&b| b==d.blend).unwrap();
-                        pass.set_pipeline(&particles.pipelines[blend]);
+                        pass.set_pipeline(&particles.pipelines[blend][usize::from(d.soft_glow)]);
+                        if d.soft_glow {
+                            pass.set_bind_group(2, particles.depth_bind.as_ref().unwrap(), &[]);
+                        }
                         let texture = d.texture.as_ref().and_then(|p| particles.textures.get(p)).and_then(|&i| particles.bindings[i].as_ref()).unwrap_or(&particles.white);
                         pass.set_bind_group(1, texture, &[]);
                         pass.draw(d.first..d.first+d.count, 0..1);
@@ -216,7 +230,11 @@ mod tests {
         assert_eq!(legacy, layered);
         let pixel = |x: usize, y: usize| &layered[y * 256 + x * 4..][..4];
         assert_eq!(pixel(24, 8), [255; 4]);
-        assert_eq!(pixel(40, 8), pixel(8, 8));
+        let background = pixel(1, 8);
+        assert_eq!(pixel(40, 8), background);
+        assert_eq!(pixel(4, 8), [255; 4]);
+        assert!(pixel(9, 8)[0] > background[0] && pixel(9, 8)[0] < 255);
+        assert_eq!(pixel(13, 8), background);
     }
 }
 
@@ -226,13 +244,14 @@ struct PreparedDraw {
     layer: usize,
     blend: usize,
     texture: usize,
+    soft_glow: bool,
     first: u32,
     count: u32,
 }
 
 fn push_draw(draws: &mut Vec<PreparedDraw>, draw: PreparedDraw) {
     if let Some(last) = draws.last_mut().filter(|d| d.layer == draw.layer && d.blend == draw.blend
-        && d.texture == draw.texture && d.first + d.count == draw.first) {
+        && d.texture == draw.texture && d.soft_glow == draw.soft_glow && d.first + d.count == draw.first) {
         last.count += draw.count;
     } else {
         draws.push(draw);
@@ -271,36 +290,77 @@ impl ParticlePass {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let pipelines = Self::pipelines(device, format, globals_layout, &layout, samples);
+        let depth_layout = Self::depth_layout(device, samples);
+        let pipelines = Self::pipelines(device, format, globals_layout, &layout, &depth_layout, samples);
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        ParticlePass { pipelines, layout, sampler, white, textures: HashMap::new(), bindings: Vec::new(), buffers: Vec::new(), draws: Vec::new(), source_draws: 0, vertex_counts: Vec::new() }
+        ParticlePass { pipelines, layout, depth_layout, depth_bind: None, sampler, white, textures: HashMap::new(), bindings: Vec::new(), buffers: Vec::new(), draws: Vec::new(), source_draws: 0, vertex_counts: Vec::new() }
     }
 
     /// Конвейеры под другое число выборок сцены (опция «Сглаживание»); кэш текстур остаётся.
     pub fn set_samples(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, samples: u32) {
-        self.pipelines = Self::pipelines(device, format, globals_layout, &self.layout, samples);
+        self.depth_layout = Self::depth_layout(device, samples);
+        self.depth_bind = None;
+        self.pipelines = Self::pipelines(device, format, globals_layout, &self.layout, &self.depth_layout, samples);
     }
 
-    fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<wgpu::RenderPipeline> {
+    fn depth_layout(device: &wgpu::Device, samples: u32) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glow scene depth"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 },
+                count: None,
+            }],
+        })
+    }
+
+    pub fn bind_depth(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
+        self.depth_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glow scene depth"),
+            layout: &self.depth_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
+        }));
+    }
+
+    pub fn has_soft_glows(&self) -> bool {
+        self.draws.iter().any(|draw| draw.soft_glow)
+    }
+
+    fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, depth_layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<[wgpu::RenderPipeline; 2]> {
+        let (depth_type, sample_arg, sample_index) = if samples > 1 {
+            ("texture_depth_multisampled_2d", ", @builtin(sample_index) sample: u32", "i32(sample)")
+        } else {
+            ("texture_depth_2d", "", "0")
+        };
+        let shader = crate::render::wgsl::PARTICLES.replace("GLOW_DEPTH_TYPE", depth_type)
+            .replace("GLOW_SAMPLE_ARG", sample_arg).replace("GLOW_SAMPLE_INDEX", sample_index);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GLOBALS, crate::render::wgsl::PARTICLES).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{shader}", crate::render::wgsl::GLOBALS).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("particles"), bind_group_layouts: &[globals_layout, layout], push_constant_ranges: &[] });
+        let glow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("soft glows"), bind_group_layouts: &[globals_layout, layout, depth_layout], push_constant_ranges: &[] });
         let vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x2, 3 => Float32],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x2, 3 => Float32, 4 => Float32],
         };
-        BLENDS.into_iter().map(|b| {
+        let make = |b: Blend, glow: bool| {
+            let fragment = match (glow, b == Blend::Alpha) {
+                (false, false) => "fs",
+                (false, true) => "fs_alpha",
+                (true, false) => "fs_glow",
+                (true, true) => "fs_glow_alpha",
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("particles"),
-                layout: Some(&pl),
+                layout: Some(if glow { &glow_pl } else { &pl }),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[vertex.clone()], compilation_options: Default::default() },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(if b == Blend::Alpha { "fs_alpha" } else { "fs" }),
+                    entry_point: Some(fragment),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend_state(b)), write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
@@ -308,7 +368,7 @@ impl ParticlePass {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_compare: if glow { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::LessEqual },
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -316,7 +376,8 @@ impl ParticlePass {
                 multiview: None,
                 cache: None,
             })
-        }).collect()
+        };
+        BLENDS.into_iter().map(|b| [make(b, false), make(b, true)]).collect()
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -348,7 +409,7 @@ impl ParticlePass {
             for d in &frame.draws {
                 let texture = d.texture.as_ref().map_or(usize::MAX, |p| self.load(device, queue, p));
                 push_draw(&mut self.draws, PreparedDraw { layer, blend: BLENDS.iter().position(|&b| b == d.blend).unwrap_or(2),
-                    texture, first: d.first, count: d.count });
+                    texture, soft_glow: d.soft_glow, first: d.first, count: d.count });
             }
         }
     }
@@ -382,7 +443,7 @@ impl ParticlePass {
             return;
         }
         let blend = BLENDS.iter().position(|&b| b == Blend::Alpha).unwrap_or(1);
-        pass.set_pipeline(&self.pipelines[blend]);
+        pass.set_pipeline(&self.pipelines[blend][0]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         for &(texture, first, count) in draws {
             let tex = self.bindings.get(texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
@@ -402,9 +463,13 @@ impl ParticlePass {
                 pass.set_vertex_buffer(0, self.buffers[d.layer].as_ref().unwrap().0.slice(..));
                 layer = Some(d.layer);
             }
-            if pipeline != Some(d.blend) {
-                pass.set_pipeline(&self.pipelines[d.blend]);
-                pipeline = Some(d.blend);
+            let state = (d.blend, d.soft_glow);
+            if pipeline != Some(state) {
+                pass.set_pipeline(&self.pipelines[d.blend][usize::from(d.soft_glow)]);
+                if d.soft_glow {
+                    pass.set_bind_group(2, self.depth_bind.as_ref().expect("глубина сцены для свечений"), &[]);
+                }
+                pipeline = Some(state);
             }
             if texture != Some(d.texture) {
                 let tex = self.bindings.get(d.texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
