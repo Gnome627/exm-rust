@@ -141,7 +141,7 @@ impl GpuTimer {
         let Some((slot, _)) = self.active else { return };
         let slot = &self.slots[slot];
         encoder.write_timestamp(&slot.set, self.labels.len() as u32);
-        self.labels.push("интерфейс");
+        self.labels.push(if self.inside_passes { "интерфейс" } else { "яркость и интерфейс" });
         let n = self.labels.len() as u32;
         encoder.resolve_query_set(&slot.set, 0..n, &slot.resolve, 0);
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, u64::from(n) * 8);

@@ -120,8 +120,8 @@ fn fs_halo_visibility() -> @location(0) vec4<f32> {
 @fragment
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let s = params.step.xy;
-    let c1 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(0.0, s.y)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(0.0, s.y)), 0.5);
-    let c2 = mix(textureSample(bloom_tex, lin, in.uv + vec2<f32>(s.x, 0.0)), textureSample(bloom_tex, lin, in.uv - vec2<f32>(s.x, 0.0)), 0.5);
+    let c1 = mix(textureSample(scene, lin, in.uv + vec2<f32>(0.0, s.y)), textureSample(scene, lin, in.uv - vec2<f32>(0.0, s.y)), 0.5);
+    let c2 = mix(textureSample(scene, lin, in.uv + vec2<f32>(s.x, 0.0)), textureSample(scene, lin, in.uv - vec2<f32>(s.x, 0.0)), 0.5);
     return mix(c1, c2, 0.5);
 }
 
@@ -221,6 +221,7 @@ fn fs_compose(in: VsOut) -> @location(0) vec4<f32> {
 
 /// Место чисел одного прохода в буфере (выравнивание смещений привязки `min_uniform_buffer_offset_alignment`).
 const SLOT: u64 = 256;
+type Params = [[[f32; 4]; 16]; 10];
 
 /// Шаг записи истории размытия движения, мс: около 60 раз в секунду, как кадры оригинала.
 const HISTORY_MS: u32 = 17;
@@ -262,9 +263,11 @@ pub struct PostPass {
     blur: wgpu::RenderPipeline,
     compose: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    filter_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Числа проходов: места по `SLOT` байт, пишутся одной записью за кадр.
     params: wgpu::Buffer,
+    uploaded: Option<Params>,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     /// Кадр сцены, сведённый из многовыборочного буфера.
@@ -288,22 +291,22 @@ impl PostPass {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
+        let sampler_entry = wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
+        let params_entry = wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post"),
-            entries: &[
-                tex(0),
-                tex(1),
-                tex(2),
-                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                tex(5),
-            ],
+            entries: &[tex(0), tex(1), tex(2), sampler_entry, params_entry, tex(5)],
+        });
+        let filter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post filter"),
+            entries: &[tex(0), sampler_entry, params_entry],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let pipeline = |entry: &str| {
+        let filter_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post filter"), bind_group_layouts: &[&filter_layout], push_constant_ranges: &[] });
+        let pipeline = |entry: &str, pipeline_layout: &wgpu::PipelineLayout| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&pipeline_layout),
+                layout: Some(pipeline_layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
                 fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(entry), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
                 primitive: wgpu::PrimitiveState::default(),
@@ -317,14 +320,16 @@ impl PostPass {
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post"), size: SLOT * 10, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         PostPass {
             game_bloom: GameBloom::load(device, game, format, (width, height)),
-            halo_visibility: pipeline("fs_halo_visibility"),
+            halo_visibility: pipeline("fs_halo_visibility", &filter_pipeline_layout),
             halo: texture(device, "post sun visibility", format, 1, 1),
-            down: pipeline("fs_down"),
-            blur: pipeline("fs_blur"),
-            compose: pipeline("fs_compose"),
+            down: pipeline("fs_down", &filter_pipeline_layout),
+            blur: pipeline("fs_blur", &filter_pipeline_layout),
+            compose: pipeline("fs_compose", &pipeline_layout),
             layout,
+            filter_layout,
             sampler,
             params,
+            uploaded: None,
             format,
             size: (width, height),
             scene: texture(device, "post scene", format, width, height),
@@ -345,9 +350,9 @@ impl PostPass {
 
     fn rebind(&mut self, device: &wgpu::Device) {
         let s = &self.small;
-        let mut binds = vec![self.bind(device, &self.scene, &s.history[0], &s.bloom[1], 1)];
+        let mut binds = vec![self.bind_filter(device, &self.scene, 1)];
         for pass in 0..4 {
-            binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[pass % 2], 2 + pass as u64));
+            binds.push(self.bind_filter(device, &s.bloom[pass % 2], 2 + pass as u64));
         }
         for h in 0..2 {
             binds.push(self.bind(device, &self.halo, &s.history[h], &s.bloom[0], 0));
@@ -355,7 +360,7 @@ impl PostPass {
         for h in 0..2 {
             binds.push(self.bind(device, &self.scene, &s.history[h], &s.bloom[0], 6));
         }
-        binds.push(self.bind(device, &self.scene, &s.history[0], &s.bloom[0], 7));
+        binds.push(self.bind_filter(device, &self.scene, 7));
         if let Some(game_bloom) = &self.game_bloom {
             for history in &s.history {
                 binds.push(self.bind(device, &self.halo, history, &s.bloom[0], 8));
@@ -385,6 +390,24 @@ impl PostPass {
         self.bind_scene(device, &self.scene, halo, history, bloom, slot)
     }
 
+    // Малые проходы читают по одной текстуре. Остальные привязки заставляли wgpu
+    // отслеживать лишние ресурсы и менять состояние целей между проходами.
+    fn bind_filter(&self, device: &wgpu::Device, input: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post filter"),
+            layout: &self.filter_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: self.params_at(slot) },
+            ],
+        })
+    }
+
+    fn params_at(&self, slot: u64) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(SLOT) })
+    }
+
     fn bind_scene(&self, device: &wgpu::Device, scene: &wgpu::TextureView, halo: &wgpu::TextureView, history: &wgpu::TextureView, bloom: &wgpu::TextureView, slot: u64) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post"),
@@ -394,7 +417,7 @@ impl PostPass {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(history) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: slot * SLOT, size: wgpu::BufferSize::new(SLOT) }) },
+                wgpu::BindGroupEntry { binding: 4, resource: self.params_at(slot) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(halo) },
             ],
         })
@@ -435,7 +458,7 @@ impl PostPass {
         let on = [blur_alpha, bloom_on, frame.mask.is_some() as u8 as f32, sepia_on];
         // Места: 0 — сведение, 1 — выборка ярких, 2…5 — размытия со своим шагом (`(BloomWidth + 0,25 + проход) / экран`),
         // 6 — история, 7 — оценка видимости солнца.
-        let mut slots = [[[0.0f32; 4]; 16]; 10];
+        let mut slots = Params::default();
         let width = frame.bloom.map_or(0.0, |bl| bl.width);
         for (i, slot) in slots.iter_mut().enumerate() {
             let w = width + 0.25 + i.saturating_sub(2) as f32;
@@ -458,7 +481,11 @@ impl PostPass {
         if sun_flare[2] > 0.0 {
             slots[0][7..].copy_from_slice(super::lens::ghosts().as_flattened());
         }
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&slots));
+        let bytes = bytemuck::bytes_of(&slots);
+        if self.uploaded.as_ref().map(bytemuck::bytes_of) != Some(bytes) {
+            queue.write_buffer(&self.params, 0, bytes);
+            self.uploaded = Some(slots);
+        }
         let (prev, next) = (self.current, 1 - self.current);
         if frame.bloom.is_some() {
             Self::quad(encoder, "post bloom down", &self.small.bloom[0], &self.down, &self.binds[0]);
@@ -470,17 +497,23 @@ impl PostPass {
         if sun_flare[2] > 0.0 {
             Self::quad(encoder, "post sun visibility", &self.halo, &self.halo_visibility, &self.binds[9]);
         }
-        let bind = if let Some(game_bloom) = game_bloom {
+        // Без дополнительных эффектов остаток сведения — ограничение RGB. При выводе без FXAA
+        // его уже делает grade после точечной выборки, поэтому игровое свечение можно писать сразу туда.
+        let direct_bloom = bloom_on == 1.0 && frame.mask.is_none() && frame.sepia.is_none()
+            && sun_flare[2] <= 0.0 && frame.film.is_none() && !graphics.fxaa();
+        if let Some(game_bloom) = game_bloom {
             let precompose = blur_alpha > 0.0 || graphics.chromatic_aberration;
             if precompose {
                 Self::quad(encoder, "post precompose", &game_bloom.input, &self.compose, &self.binds[10 + prev]);
             }
-            game_bloom.draw(encoder, precompose);
-            &self.binds[12 + precompose as usize]
+            let bloom_target = if direct_bloom { target } else { &game_bloom.output };
+            game_bloom.draw(encoder, precompose, bloom_target);
+            if !direct_bloom {
+                Self::quad(encoder, "post compose", target, &self.compose, &self.binds[12 + precompose as usize]);
+            }
         } else {
-            &self.binds[5 + prev]
-        };
-        Self::quad(encoder, "post compose", target, &self.compose, bind);
+            Self::quad(encoder, "post compose", target, &self.compose, &self.binds[5 + prev]);
+        }
         // История — 60 раз в секунду (`HISTORY_MS`); первая запись — сразу. Пока альфа 0, история не нужна и не пишется:
         // первый кадр удара её запишет (у оригинала копия каждый кадр — разница в один кадр с альфой у нуля).
         let wanted = frame.motion_blur && frame.blur_alpha > 0.0;
