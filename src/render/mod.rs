@@ -213,6 +213,29 @@ struct Globals {
     fog_grid: [f32; 4],
     /// Координаты камеры после чистой проекции, без матрицы вида.
     clip_origin: [f32; 4],
+    /// Масштабы высот двух слоёв и обратные к ним величины.
+    fog_layer_shape: [f32; 4],
+    /// Плотности слоёв на высоте камеры и плотности на метр с учётом текущей погоды.
+    fog_layer_eye: [f32; 4],
+}
+
+impl Globals {
+    fn update_fog_layers(&mut self) {
+        let dusk = self.fog_opts[3];
+        let broad = 44.0 + 23.0 * dusk;
+        let ground = 14.0 + 17.0 * dusk;
+        let inv_broad = broad.recip();
+        let inv_ground = ground.recip();
+        let eye = self.camera[1] - self.fog_opts[1];
+        let range = self.params[3].max(1.0).recip();
+        self.fog_layer_shape = [broad, ground, inv_broad, inv_ground];
+        self.fog_layer_eye = [
+            (-eye.max(-38.0) * inv_broad).exp(),
+            (-eye.max(0.0) * inv_ground).exp(),
+            (1.05 + 0.17 * dusk) * range,
+            (0.32 + 0.25 * dusk) * range,
+        ];
+    }
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -1788,6 +1811,8 @@ impl Renderer {
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
             fog_grid: [0.0; 4],
+            fog_layer_shape: [0.0; 4],
+            fog_layer_eye: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -2914,6 +2939,7 @@ impl Renderer {
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
             g.fog[3] = 0.0;
+            g.update_fog_layers();
             g.weather = [0.0, 0.0, 0.0, 1.0];
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
@@ -4787,6 +4813,7 @@ impl Renderer {
         let clear = 1.0 - 0.65 * self.inclement;
         let scatter = daylight * clear;
         self.globals.fog_opts[3] = scatter * low_sun_fog * low_sun_fog * (3.0 - 2.0 * low_sun_fog);
+        self.globals.update_fog_layers();
         // x — 0 оригинальный, 1 «Высокое», 2 «Ультра» (сетка воздуха, №210).
         self.globals.fog_opts[0] = match self.graphics.fog {
             crate::graphics::Fog::Original => 0.0,

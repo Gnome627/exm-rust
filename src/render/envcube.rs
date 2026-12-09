@@ -228,6 +228,7 @@ impl EnvCube {
                 globals.params[3] = far;
                 globals.params[2] = globals.params[2].min(far * 0.5);
             }
+            globals.update_fog_layers();
             scene.queue.write_buffer(&self.globals[face], 0, bytemuck::bytes_of(&globals));
             let bind = binds[face].clone();
             let planes = side_planes(vp);

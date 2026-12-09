@@ -159,6 +159,7 @@ impl Planar {
         }
         globals.view_proj = vp.to_cols_array_2d();
         globals.camera = eye.extend(1.0).into();
+        globals.update_fog_layers();
         globals.forward = forward.extend(0.0).into();
         globals.options[2] = 1.0; // Отражаемые модели не читают SSR и не создают обратную связь.
         globals.options[3] = height + 0.025;
