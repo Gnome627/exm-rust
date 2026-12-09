@@ -65,6 +65,8 @@ pub const FOG_START: f32 = 256.0;
 pub const FOG_END: f32 = 1433.6;
 /// Дальше трава не рисуется.
 const GRASS_DISTANCE: f32 = 260.0;
+/// Один разрежённый меш на куст на всех расстояниях до затухания.
+const GRASS_DENSITY: u32 = 50;
 /// Во сколько раз медленнее плывут облака с «Объёмными облаками» (решение пользователя 11.11.2026, №231): на скорости
 /// погоды (~90 м/с) объёмные облака заметно подрагивают — их карта пересчитывается по строкам за несколько кадров.
 const VOL_CLOUDS_DRIFT: f32 = 0.5;
@@ -1737,10 +1739,9 @@ impl Renderer {
         let shadow_size = std::env::var("EXM_SUN_SHADOW_SIZE").ok().and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| matches!(n, 512 | 1024 | 1536 | 2048)).unwrap_or(SHADOW_SIZE);
         let grass_density = std::env::var("EXM_GRASS_DENSITY").ok().and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| (25..=100).contains(n));
-        let mut grass_order = grassorder::GrassOrder::new(grass_density.is_none());
+            .filter(|n| (25..=100).contains(n)).unwrap_or(GRASS_DENSITY);
+        let grass_order = grassorder::GrassOrder::new();
         if std::env::var_os("EXM_BENCH").is_some() {
-            let grass_density = if grass_order.lod_enabled { "100/75/50".to_string() } else { grass_density.unwrap_or(100).to_string() };
             println!("солнечные тени {shadow_size}×{shadow_size}, плотность травы {grass_density}%");
         }
         let light = level.light;
@@ -2162,14 +2163,13 @@ impl Renderer {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
-                        grasspress::mark_leaves(&mut model, grass_order.lod_enabled);
                         let radius = model_radius(&model);
-                        if let Some(density) = grass_density.filter(|&d| d < 100) {
-                            grasspress::thin_leaves(&mut model, density);
+                        if grass_density < 100 {
+                            grasspress::thin_leaves(&mut model, grass_density);
                         }
+                        grasspress::mark_leaves(&mut model);
                         let (meshes, materials) = factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats)
                             .ok_or_else(|| "нет скинов".to_string())?;
-                        grass_order.add_lod_meshes(&device, &model, &meshes);
                         Ok(((meshes, materials), radius))
                     });
                     match loaded {

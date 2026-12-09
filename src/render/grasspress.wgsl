@@ -6,7 +6,11 @@ const PRESS_CELL: f32 = 0.5;
 const PRESS_SIDE: i32 = 1024;
 const PRESS_HOLD: f32 = 0.6;
 const PRESS_RECOVER: f32 = 8.0;
-struct GrassRect { rect: vec4<f32> };
+struct GrassRect {
+    rect: vec4<f32>,
+    // Нижний и верхний углы следа в мировых XZ.
+    bounds: vec4<f32>,
+};
 @group(1) @binding(7) var grass_press: texture_2d<u32>;
 @group(1) @binding(8) var<uniform> grass_rect: GrassRect;
 // Клетка следа: (направление × сила, сила, высота земли × сила), как прежнее поле до №300.
@@ -17,12 +21,11 @@ fn press_texel(c: vec2<i32>) -> vec4<f32> {
     if (v.a != ((u32(q.x) & 0xFFFFu) | ((u32(q.y) & 0xFFFFu) << 16u))) { return vec4<f32>(0.0); }
     let k = clamp((grass_rect.rect.x - bitcast<f32>(v.g) - PRESS_HOLD) / PRESS_RECOVER, 0.0, 1.0);
     let fade = 1.0 - k * k * (3.0 - 2.0 * k);
-    let d = unpack2x16snorm(v.r) * fade;
-    let a = length(unpack2x16snorm(v.r)) * fade;
-    return vec4<f32>(d, a, bitcast<f32>(v.b) * a);
+    let direction = unpack2x16snorm(v.r);
+    let a = length(direction) * fade;
+    return vec4<f32>(direction * fade, a, bitcast<f32>(v.b) * a);
 }
 fn grass_pressure(root: vec3<f32>) -> vec4<f32> {
-    if (grass_rect.rect.y == 0.0) { return vec4<f32>(0.0); }
     let p = root.xz / PRESS_CELL - 0.5;
     let i = vec2<i32>(floor(p));
     let f = fract(p);
@@ -36,9 +39,15 @@ fn grass_pressure(root: vec3<f32>) -> vec4<f32> {
 // мире, из `uv1` вершины, `grasspress::mark_leaves`), шагом не длиннее 0,4 м (клетка следа 0,5 м, край колеи — 0,5 м):
 // колея через середину листа гнёт его целиком. Нижние вершины не гнутся — им хватает своей точки.
 fn grass_pressure_leaf(root: vec3<f32>, span: vec3<f32>, height: f32) -> vec4<f32> {
+    let end = root.xz + span.xz;
+    if (grass_rect.rect.y == 0.0 ||
+        any(max(root.xz, end) < grass_rect.bounds.xy) ||
+        any(min(root.xz, end) > grass_rect.bounds.zw)) {
+        return vec4<f32>(0.0);
+    }
     var best = grass_pressure(root);
     let len = length(span.xz);
-    if (height <= 0.0 || grass_rect.rect.y == 0.0 || len < 0.01) { return best; }
+    if (height <= 0.0 || len < 0.01) { return best; }
     let n = min(i32(ceil(len / 0.4)), 16);
     for (var i = 1; i <= n; i++) {
         let s = grass_pressure(root + span * (f32(i) / f32(n)));
