@@ -98,6 +98,7 @@ pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
 ];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
+const CASCADE_PARAMS: usize = 20;
 // Солнечные каскады используют одинаковое разрешение, поскольку лежат в массиве текстур.
 const SHADOW_SIZE: u32 = 2048;
 /// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
@@ -861,7 +862,9 @@ pub struct Renderer {
     shadow_depth_pipeline: wgpu::RenderPipeline,
     /// Слои карты теней и привязки с матрицей каскада.
     shadow_layers: Vec<wgpu::TextureView>,
-    cascade_buffers: Vec<wgpu::Buffer>,
+    cascade_buffer: wgpu::Buffer,
+    cascade_params: Vec<f32>,
+    cascade_stride: usize,
     cascade_binds: Vec<wgpu::BindGroup>,
     sky_pipeline: wgpu::RenderPipeline,
     stars_pipeline: wgpu::RenderPipeline,
@@ -1911,23 +1914,28 @@ impl Renderer {
             label: Some("cascade"),
             entries: &[uniform_entry(0)],
         });
-        let cascade_buffers: Vec<_> = (0..CASCADES)
-            .map(|_| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("cascade"),
-                    // Матрица и изгиб деревьев (`Cascade` в `shadow.wgsl`, №171).
-                    contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array().as_slice(), &[0.0; 4]].concat()),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                })
-            })
-            .collect();
-        let cascade_binds: Vec<_> = cascade_buffers
-            .iter()
-            .map(|buffer| {
+        let param_size = CASCADE_PARAMS * std::mem::size_of::<f32>();
+        let cascade_stride = param_size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
+        let mut cascade_params = vec![0.0; CASCADES * cascade_stride / std::mem::size_of::<f32>()];
+        for slot in cascade_params.chunks_exact_mut(cascade_stride / std::mem::size_of::<f32>()) {
+            slot[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        }
+        let cascade_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cascades"),
+            contents: bytemuck::cast_slice(&cascade_params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let cascade_binds: Vec<_> = (0..CASCADES)
+            .map(|i| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("cascade"),
                     layout: &cascade_layout,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &cascade_buffer, offset: (i * cascade_stride) as u64, size: wgpu::BufferSize::new(param_size as u64),
+                        }),
+                    }],
                 })
             })
             .collect();
@@ -2321,7 +2329,9 @@ impl Renderer {
             shadow_thin_pipeline,
             shadow_depth_pipeline,
             shadow_layers,
-            cascade_buffers,
+            cascade_buffer,
+            cascade_params,
+            cascade_stride: cascade_stride / std::mem::size_of::<f32>(),
             cascade_binds,
             sky_pipeline,
             stars_pipeline,
@@ -4718,6 +4728,7 @@ impl Renderer {
         let fwd_now = camera.forward();
         let mut redraw = vec![false; cascades.len()];
         let stepped = std::mem::take(&mut self.stepped);
+        let mut last_redraw = None;
         for (i, cascade) in cascades.iter().enumerate() {
             let age = self.cascade_age[i];
             // Очередной в кадре с шагом пропущен — к следующему кадру ему два кадра, и он рисуется там.
@@ -4733,11 +4744,18 @@ impl Renderer {
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
                 let wind = self.globals.wind;
-                let data = [cascade.to_cols_array().as_slice(), &[wind[0], wind[1], 0.0, 1.0]].concat();
-                self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&data));
+                let start = i * self.cascade_stride;
+                self.cascade_params[start..start + 16].copy_from_slice(&cascade.to_cols_array());
+                self.cascade_params[start + 16..start + CASCADE_PARAMS].copy_from_slice(&[wind[0], wind[1], 0.0, 1.0]);
+                last_redraw = Some(i);
                 self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
             }
             self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
+        }
+        if let Some(last) = last_redraw {
+            // Ближний каскад обновлён всегда. Пропущенные слои сохраняют прежнюю матрицу и ветер.
+            let end = last * self.cascade_stride + CASCADE_PARAMS;
+            self.queue.write_buffer(&self.cascade_buffer, 0, bytemuck::cast_slice(&self.cascade_params[..end]));
         }
         self.shadows_drawn = self.shadows_on;
         lap(3, &mut self.prof);
@@ -5375,14 +5393,29 @@ impl Renderer {
                 t.mark(&mut encoder, "плёнка");
             }
         }
-        self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
-        if let Some(t) = self.gpu_timer.as_mut() {
-            t.mark(&mut encoder, "яркость и вывод сцены");
-        }
         if !self.ui.sprites.is_empty() {
             self.draw_previews(&mut encoder);
+            if let Some(t) = self.gpu_timer.as_mut().filter(|_| !self.previews.is_empty()) {
+                t.mark(&mut encoder, "окна с моделями");
+            }
         }
-        self.ui.draw(&self.device, &self.queue, &mut encoder, target);
+        self.grade.prepare(&self.queue, gamma, fxaa);
+        self.ui.prepare_draw(&self.device, &self.queue);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("grade and ui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            self.grade.draw(&mut pass);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "яркость и вывод сцены");
+            }
+            self.ui.draw_prepared(&mut pass);
+        }
         if let Some(t) = self.gpu_timer.as_mut() {
             t.resolve(&mut encoder);
         }

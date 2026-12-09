@@ -2,7 +2,48 @@
 //! такие загрузки посреди игры и дают одиночные долгие кадры, которые в средних за секунду не видны.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
+
+/// Журнал окна: открытие файла и запись идут на отдельном потоке.
+pub struct Log {
+    lines: Option<SyncSender<String>>,
+    closed: Receiver<()>,
+}
+
+impl Log {
+    pub fn new(root: &std::path::Path) -> Self {
+        let path = root.join("exm_perf.log");
+        let (lines, pending) = mpsc::sync_channel::<String>(256);
+        let (done, closed) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("журнал кадров".into()).spawn(move || {
+            use std::io::Write;
+
+            if let Ok(mut file) = std::fs::File::create(path) {
+                for mut line in pending {
+                    line.push('\n');
+                    if file.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
+        Self { lines: Some(lines), closed }
+    }
+
+    pub fn write(&self, line: String) {
+        if let Some(lines) = &self.lines {
+            // Если диск перестал отвечать, журнал не должен задерживать кадр.
+            let _ = lines.try_send(line);
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.lines.take();
+        let _ = self.closed.recv_timeout(std::time::Duration::from_millis(100));
+    }
+}
 
 /// Что читается с диска.
 #[derive(Clone, Copy)]

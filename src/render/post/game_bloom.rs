@@ -107,7 +107,7 @@ impl GameBloom {
         }));
     }
 
-    pub(super) fn draw(&self, encoder: &mut CommandEncoder, precompose: bool) {
-        super::PostPass::quad(encoder, "game bloom", &self.output, &self.pipeline, &self.binds.as_ref().unwrap()[precompose as usize]);
+    pub(super) fn draw(&self, encoder: &mut CommandEncoder, precompose: bool, target: &TextureView) {
+        super::PostPass::quad(encoder, "game bloom", target, &self.pipeline, &self.binds.as_ref().unwrap()[precompose as usize]);
     }
 }

@@ -1,5 +1,5 @@
 //! Вывод сцены с коррекцией яркости, FXAA (№312) и дизерингом (№447).
-//! Дизеринг применяется при квантовании готового кадра. Интерфейс рисуется после этого прохода.
+//! Дизеринг применяется к сцене перед наложением интерфейса.
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -153,6 +153,7 @@ pub struct GradePass {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    written: Option<(f32, bool)>,
     quantization: [f32; 2],
     /// Кадр сцены (и плёнки), сведённый для прохода.
     pub scene: wgpu::TextureView,
@@ -214,7 +215,7 @@ impl GradePass {
             _ => 0.0,
         };
         let quantization = [step, format.is_srgb() as u8 as f32];
-        GradePass { pipeline, layout, sampler, params, quantization, scene, bind }
+        GradePass { pipeline, layout, sampler, params, written: None, quantization, scene, bind }
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, scene: &wgpu::TextureView, sampler: &wgpu::Sampler, params: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -234,18 +235,16 @@ impl GradePass {
         self.bind = Self::bind(device, &self.layout, &self.scene, &self.sampler, &self.params);
     }
 
-    /// Кадр из `scene` — в `target` с гаммой `gamma`, со сглаживанием FXAA при `fxaa`.
-    pub fn draw(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, gamma: f32, fxaa: bool) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, gamma: f32, fxaa: bool) {
         let inv_gamma = if (gamma - 1.0).abs() > 0.005 || fxaa { 1.0 / gamma } else { 1.0 };
-        let [step, srgb] = self.quantization;
-        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[inv_gamma, fxaa as u8 as f32, step, srgb]));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("grade"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        if self.written != Some((inv_gamma, fxaa)) {
+            let [step, srgb] = self.quantization;
+            queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[inv_gamma, fxaa as u8 as f32, step, srgb]));
+            self.written = Some((inv_gamma, fxaa));
+        }
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.draw(0..3, 0..1);

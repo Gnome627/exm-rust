@@ -6,7 +6,6 @@ use crate::formats::dds;
 use crate::ui::{Sprite, Ui};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -14,6 +13,11 @@ struct Vertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+}
+
+struct Batch {
+    bind: wgpu::BindGroup,
+    vertices: std::ops::Range<u32>,
 }
 
 /// Текстуры, собранные в памяти (страницы шрифтов Windows): путь-имя `mem:…` и картинка.
@@ -73,6 +77,10 @@ pub struct UiPass {
     /// Спрайты на ближайший кадр и размер пространства интерфейса.
     pub sprites: Vec<Sprite>,
     pub space: (f32, f32),
+    vertices: Vec<Vertex>,
+    uploaded_vertices: Vec<Vertex>,
+    batches: Vec<Batch>,
+    vertex_buffer: Option<wgpu::Buffer>,
     /// Текстура кадра ролика (`CTextureRenderer`): спрайт `VIDEO_SPRITE`. Здесь, а не в рендере карты: ролики
     /// запуска идут до загрузки меню (№314), когда рендера ещё нет.
     video: Option<wgpu::Texture>,
@@ -179,7 +187,8 @@ impl UiPass {
         });
         let white_view = super::upload_texture(device, queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
         let white = Self::bind(device, &layout, &sampler, &white_view);
-        UiPass { pipeline, layout, sampler, repeat_sampler, font_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(), video: None }
+        UiPass { pipeline, layout, sampler, repeat_sampler, font_sampler, white, textures: HashMap::new(), gpu: HashMap::new(), sprites: Vec::new(), space: crate::ui::layout::space(),
+            vertices: Vec::new(), uploaded_vertices: Vec::new(), batches: Vec::new(), vertex_buffer: None, video: None }
     }
 
     /// Кадр ролика `w`×`h` RGBA — в текстуру `VIDEO_SPRITE` (`mVideoPlayer::Update`: спрайт во всё пространство интерфейса).
@@ -310,38 +319,10 @@ impl UiPass {
 
     /// Нарисовать спрайты поверх `target`.
     pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        if self.sprites.is_empty() {
+        self.prepare_draw(device, queue);
+        if self.batches.is_empty() {
             return;
         }
-        self.prepare(device, queue);
-        let (sw, sh) = self.space;
-        let mut vertices: Vec<Vertex> = Vec::with_capacity(self.sprites.len() * 6);
-        // Подряд идущие спрайты с одной текстурой — одним вызовом.
-        let mut batches: Vec<(Option<&PathBuf>, bool, std::ops::Range<u32>)> = Vec::new();
-        for s in &self.sprites {
-            if s.texture.as_ref().is_some_and(|p| !self.gpu.contains_key(p) && self.textures.get(p).is_none_or(|b| b.is_none())) {
-                continue;
-            }
-            let c = s.color;
-            let color = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, ((c >> 24) & 0xFF) as f32 / 255.0];
-            let to_clip = |x: f32, y: f32| [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0];
-            let corners = s.quad.unwrap_or([[s.rect.x, s.rect.y], [s.rect.x + s.rect.w, s.rect.y], [s.rect.x + s.rect.w, s.rect.y + s.rect.h], [s.rect.x, s.rect.y + s.rect.h]]);
-            let [a, b, c2, d] = corners.map(|p| to_clip(p[0], p[1]));
-            let [u0, v0, u1, v1] = s.uv;
-            let repeat = [u0, v0, u1, v1].iter().any(|&t| !(-0.001..=1.001).contains(&t));
-            let start = vertices.len() as u32;
-            let quad = [(a, [u0, v0]), (b, [u1, v0]), (c2, [u1, v1]), (a, [u0, v0]), (c2, [u1, v1]), (d, [u0, v1])];
-            vertices.extend(quad.iter().map(|&(pos, uv)| Vertex { pos, uv, color }));
-            let end = vertices.len() as u32;
-            match batches.last_mut() {
-                Some((t, rp, r)) if *t == s.texture.as_ref() && *rp == repeat && r.end == start => r.end = end,
-                _ => batches.push((s.texture.as_ref(), repeat, start..end)),
-            }
-        }
-        if vertices.is_empty() {
-            return;
-        }
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ui"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -349,15 +330,76 @@ impl UiPass {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, buffer.slice(..));
-        for (tex, repeat, range) in batches {
-            let bind = match tex {
-                Some(p) => self.gpu.get(p).or_else(|| self.textures.get(p).and_then(|b| b.as_ref()).map(|t| if repeat { &t.repeat } else { &t.clamp })).unwrap_or(&self.white),
+        self.draw_prepared(&mut pass);
+    }
+
+    pub(super) fn prepare_draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.vertices.clear();
+        self.batches.clear();
+        if self.sprites.is_empty() {
+            return;
+        }
+        self.prepare(device, queue);
+        let (sw, sh) = self.space;
+        self.vertices.reserve(self.sprites.len() * 6);
+        for s in &self.sprites {
+            let [u0, v0, u1, v1] = s.uv;
+            let bind = match &s.texture {
+                Some(path) => {
+                    let bind = self.gpu.get(path).or_else(|| {
+                        let texture = self.textures.get(path)?.as_ref()?;
+                        let repeat = s.uv.iter().any(|t| !(-0.001..=1.001).contains(t));
+                        Some(if repeat { &texture.repeat } else { &texture.clamp })
+                    });
+                    let Some(bind) = bind else { continue };
+                    bind
+                }
                 None => &self.white,
             };
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(range, 0..1);
+            let c = s.color;
+            let color = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, ((c >> 24) & 0xFF) as f32 / 255.0];
+            let to_clip = |x: f32, y: f32| [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0];
+            let corners = s.quad.unwrap_or([[s.rect.x, s.rect.y], [s.rect.x + s.rect.w, s.rect.y], [s.rect.x + s.rect.w, s.rect.y + s.rect.h], [s.rect.x, s.rect.y + s.rect.h]]);
+            let [a, b, c2, d] = corners.map(|p| to_clip(p[0], p[1]));
+            let start = self.vertices.len() as u32;
+            let quad = [(a, [u0, v0]), (b, [u1, v0]), (c2, [u1, v1]), (a, [u0, v0]), (c2, [u1, v1]), (d, [u0, v1])];
+            self.vertices.extend(quad.iter().map(|&(pos, uv)| Vertex { pos, uv, color }));
+            let end = self.vertices.len() as u32;
+            match self.batches.last_mut() {
+                Some(batch) if &batch.bind == bind => batch.vertices.end = end,
+                _ => self.batches.push(Batch { bind: bind.clone(), vertices: start..end }),
+            }
+        }
+        if self.vertices.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.vertices);
+        if bytes == bytemuck::cast_slice::<_, u8>(&self.uploaded_vertices) {
+            return;
+        }
+        let size = bytes.len() as u64;
+        if self.vertex_buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        queue.write_buffer(self.vertex_buffer.as_ref().unwrap(), 0, bytes);
+        std::mem::swap(&mut self.vertices, &mut self.uploaded_vertices);
+    }
+
+    pub(super) fn draw_prepared(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.batches.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        let size = (self.uploaded_vertices.len() * std::mem::size_of::<Vertex>()) as u64;
+        pass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..size));
+        for batch in &self.batches {
+            pass.set_bind_group(0, &batch.bind, &[]);
+            pass.draw(batch.vertices.clone(), 0..1);
         }
     }
 }
