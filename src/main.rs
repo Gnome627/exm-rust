@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.0";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.3.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -1329,7 +1329,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     hud.close_modals(&drive);
                     let t1 = Instant::now();
-                    // Лучи свечений идут к камере: в прогоне кадр рисуется только в конце, место камеры — каждый шаг.
                     // Камера шага — и для лучей через экран (дождь, молнии).
                     let step_camera = match args.cam {
                         Some([x, y, z, yaw, pitch]) => Camera::new(Vec3::new(x, y, z), yaw, pitch),
@@ -1340,7 +1339,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             c
                         }
                     };
-                    renderer.eye = step_camera.pos;
                     renderer.remember_camera(&step_camera);
                     // Сбитые объекты доезжают до покоя между снимками, поэтому двигаем их каждый шаг.
                     drive.sync(game, &mut level, &mut renderer);
@@ -2162,6 +2160,7 @@ impl App {
 
     /// `StartMainMenu` (по концу роликов запуска): мир карты под её заставкой, как `splash_load` при выходе в меню.
     /// До №314 мир строился в `init` до первого кадра окна, и всё время загрузки на экране был белый прямоугольник.
+    #[inline(never)] // Сборка State занимает большой кадр стека, держим его отдельно от обработчиков окна и роликов.
     fn boot_world(&mut self) {
         let Some(boot) = self.boot.take() else { return };
         match self.build_state(boot) {
@@ -2752,8 +2751,8 @@ impl App {
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 
-    /// `StartPlayingVideo`: пустое имя — «сыграно» сразу; не открылся — сразу конец.
-    fn start_video(&mut self, file: &str, intro: bool) {
+    /// `StartPlayingVideo`: возвращает, удалось ли начать воспроизведение.
+    fn start_video(&mut self, file: &str, intro: bool) -> bool {
         let file = file.trim();
         let opened = (!file.is_empty()).then(|| video::Video::open(&self.game.resolve(file)));
         match opened {
@@ -2768,38 +2767,37 @@ impl App {
                 }
                 self.keys.clear();
                 self.video = Some(Playing { video: v, feed, intro });
+                return true;
             }
-            Some(Err(e)) => {
-                eprintln!("ролик {file}: {e:#}");
-                self.video_finished(intro);
-            }
-            None => self.video_finished(intro),
+            Some(Err(e)) => eprintln!("ролик {file}: {e:#}"),
+            None => {}
         }
+        self.video_finished();
+        false
     }
 
     /// Ролик кончился: ролики запуска — следующий (`OnFinishIntroVideoPlaying`), прочие — `OnFinishVideoPlaying`
     /// (звук снова идёт).
-    fn video_finished(&mut self, intro: bool) {
+    fn video_finished(&mut self) {
         if let Some(a) = self.audio.as_mut() {
             a.video = false;
             a.sound.pause_all(!self.focused);
-        }
-        if intro {
-            self.next_intro_video();
         }
     }
 
     /// `OnFinishIntroVideoPlaying`: при `autoPlayVideo` — `video00…video03` по очереди, потом главное меню.
     fn next_intro_video(&mut self) {
         let auto = self.game.config_str("autoPlayVideo").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-        if auto && self.intro_num < 4 {
+        // Пустые и недоступные ролики пропускаются без повторного входа в обработчик до загрузки мира.
+        while auto && self.intro_num < 4 {
             let file = self.game.config_str(&format!("video{:02}", self.intro_num)).unwrap_or("").to_string();
             self.intro_num += 1;
-            self.start_video(&file, true);
-        } else {
-            // `StartMainMenu`.
-            self.boot_world();
+            if self.start_video(&file, true) {
+                return;
+            }
         }
+        // `StartMainMenu`.
+        self.boot_world();
     }
 
     /// Кадр ролика (`Application::OneFrame` → `mVideoPlayer::Update`): игра стоит, кадр — во весь экран.
@@ -2844,7 +2842,10 @@ impl App {
         if let (Some((ch, _)), Some(a)) = (p.feed, self.audio.as_mut()) {
             a.sound.stop(ch);
         }
-        self.video_finished(p.intro);
+        self.video_finished();
+        if p.intro {
+            self.next_intro_video();
+        }
     }
 
     fn focus_changed(&mut self, focused: bool) {

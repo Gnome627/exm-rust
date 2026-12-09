@@ -1082,9 +1082,8 @@ struct List {
     empty_times: u32,
     /// Узел `SgParticlesOpaqueNode`: рисуется раньше прозрачных.
     opaque: bool,
-    /// `m_TLM` свечения (`GlowQuad`): луч до камеры упёрся во что-то (`m_LastVerdict`) и сколько секунд с прошлого луча.
-    glow_hidden: bool,
-    glow_age: f32,
+    /// Смещение от узла до передней поверхности стекла вдоль оси фары, в осях узла.
+    glow_forward: f32,
     /// Шар частиц в мире после хода (середина, радиус с размером частиц): по нему кадр не строит невидимое.
     bounds: (Vec3, f32),
     /// Просьбы боя к частицам до следующего хода (`PROP_PS_ADD_PARTICLES`, `PROP_PS_MOVE_PARTICLES`): у оригинала узел
@@ -1127,8 +1126,7 @@ impl List {
             backflag: false,
             empty_times: 0,
             opaque: false,
-            glow_hidden: false,
-            glow_age: f32::INFINITY,
+            glow_forward: 0.0,
             bounds: (xform.w_axis.truncate(), f32::INFINITY),
             pending: Vec::new(),
             density: 1.0,
@@ -1214,14 +1212,15 @@ pub struct Vertex {
     pub color: u32,
     pub uv: [f32; 2],
     pub shader: f32,
+    pub glow_depth: f32,
 }
 
-/// Кусок вершин одной текстуры и смешивания; `depth` — проверять глубину (у `GlowQuad` нет).
+/// Кусок вершин одной текстуры и смешивания.
 #[derive(Clone, Debug)]
 pub struct Draw {
     pub texture: Option<PathBuf>,
     pub blend: Blend,
-    pub depth: bool,
+    pub soft_glow: bool,
     pub first: u32,
     pub count: u32,
 }
@@ -1240,8 +1239,6 @@ struct Node {
     xform: Mat4,
     remove_if_free: bool,
     ttl: Option<f32>,
-    /// Подвижная модель, на точке которой стоит узел: её объект луч свечения не видит.
-    owner: Option<usize>,
     parent: Option<(usize, Mat4)>,
 }
 
@@ -1294,9 +1291,6 @@ pub struct Particles {
     /// Размер точки экрана на расстоянии 1 от камеры (`2·tg(fov/2) / высота`): линии дождя толщиной в точку.
     pub pixel: f32,
 }
-
-/// Период луча свечения (`ParticlesList::m_TLM(0x1F4)`), с.
-const GLOW_TRACE_DT: f32 = 0.5;
 
 /// Номера узлов: свои у разовых эффектов и узлов карты — с этого числа (номера точек моделей идут с 1).
 const OWN_KEYS: u64 = 1 << 56;
@@ -1393,15 +1387,8 @@ impl Particles {
             self.next_key
         });
         self.remove_node(key);
-        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, owner: None, parent: None });
+        self.nodes.insert(key, Node { lists, xform, remove_if_free, ttl: None, parent: None });
         Some(key)
-    }
-
-    /// Узел — ребёнок подвижной модели `handle` (эффект точки модели).
-    pub fn set_owner(&mut self, key: u64, handle: usize) {
-        if let Some(n) = self.nodes.get_mut(&key) {
-            n.owner = Some(handle);
-        }
     }
 
     /// Родитель узла остаётся и после `DeleteEffectNode(..., false)` оригинала.
@@ -1409,10 +1396,20 @@ impl Particles {
         if let Some((previous, _)) = self.nodes.get(&key).and_then(|n| n.parent) {
             self.unlink_child(previous, key);
         }
-        self.set_owner(key, handle);
         if let Some(n) = self.nodes.get_mut(&key) {
             n.parent = Some((handle, local));
             self.children.entry(handle).or_default().insert(key);
+        }
+    }
+
+    /// Сместить свечение фары к стеклу. Объёмный луч остаётся на исходной точке.
+    pub fn place_glow_on_lens(&mut self, key: u64, distance: f32) {
+        if let Some(n) = self.nodes.get_mut(&key) {
+            for (s, l) in &mut n.lists {
+                if self.systems[*s].class == Class::GlowQuad {
+                    l.glow_forward = distance;
+                }
+            }
         }
     }
 
@@ -1438,36 +1435,10 @@ impl Particles {
                     n.xform = world * local;
                 } else {
                     n.parent = None;
-                    n.owner = None;
                 }
             }
         }
         if world.is_none() { self.children.remove(&handle); }
-    }
-
-    /// `TraceLineManager::TraceLine` свечений (`GlowQuadPS::Render`): у видимого свечения не чаще раза в 500 мс луч от
-    /// узла до камеры; упёрся (`trace(от, до, владелец)`) — свечение не рисуется до следующего луча.
-    pub fn trace_glows(&mut self, camera: Vec3, mut trace: impl FnMut(Vec3, Vec3, Option<usize>) -> bool) {
-        let mut keys: Vec<u64> = self.nodes.keys().copied().collect();
-        keys.sort_unstable();
-        for key in keys {
-            let n = self.nodes.get_mut(&key).unwrap();
-            for (s, l) in &mut n.lists {
-                let sys = &self.systems[*s];
-                if sys.class != Class::GlowQuad || l.start1 > l.phase_time || l.particles.is_empty() || l.glow_age <= GLOW_TRACE_DT {
-                    continue;
-                }
-                let org = l.xform.w_axis.truncate();
-                if sys.forv {
-                    let c = if sys.update_xform { l.xform.inverse().transform_point3(camera) } else { camera };
-                    if c.normalize_or_zero().y <= 0.0 {
-                        continue;
-                    }
-                }
-                l.glow_age = 0.0;
-                l.glow_hidden = trace(org, camera, n.owner);
-            }
-        }
     }
 
     /// Эффект с временем жизни (`CreateNode` с TTL).
@@ -1568,7 +1539,6 @@ impl Particles {
             let Some(n) = self.nodes.get_mut(&key) else { continue };
             let mut free = true;
             for (s, l) in &mut n.lists {
-                l.glow_age += dt;
                 // `m_worldVel` = сдвиг / время (`ServerParticles::UpdateItem`). У оригинала мир шагал каждый кадр; здесь
                 // физика — шагом 1/60 с, и сдвиг за кадр то нулевой, то целый шаг: скорость бралась то 0, то двойной, и
                 // частицы с `ParentDependency` (выхлоп) разлетались вперёд и назад. Сдвиг делится на время с прошлого сдвига,
@@ -1636,6 +1606,7 @@ impl Particles {
                 if l.start1 > l.phase_time || l.particles.is_empty() { continue; }
                 if let Some((planes, forward, far)) = view {
                     let (c, r) = l.bounds;
+                    let c = c + l.xform.y_axis.truncate() * l.glow_forward;
                     let inside = planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r) && (c - camera).dot(forward) - r <= far;
                     if !inside {
                         continue;
@@ -1673,28 +1644,29 @@ impl Particles {
         for &(o, size, clr) in items {
             Self::quad(&mut v, q.map(|c| o + c * size), [clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], s.shader as f32);
         }
-        Self::push(out, s, 0.0, true, &v);
+        Self::push(out, s, 0.0, &v);
     }
 
-    fn push(out: &mut Frame, sys: &System, seconds: f32, depth: bool, verts: &[Vertex]) {
+    fn push(out: &mut Frame, sys: &System, seconds: f32, verts: &[Vertex]) {
         if verts.is_empty() {
             return;
         }
         let first = out.vertices.len() as u32;
         out.vertices.extend_from_slice(verts);
         let texture = sys.animation.as_ref().map(|a| a.frame(seconds)).or(sys.texture.as_ref());
-        if let Some(d) = out.draws.last_mut().filter(|d| d.texture.as_ref() == texture && d.blend == sys.blend && d.depth == depth && d.first + d.count == first) {
+        let soft_glow = verts[0].glow_depth > 0.0;
+        if let Some(d) = out.draws.last_mut().filter(|d| d.texture.as_ref() == texture && d.blend == sys.blend && d.soft_glow == soft_glow && d.first + d.count == first) {
             d.count += verts.len() as u32;
             return;
         }
-        out.draws.push(Draw { texture: texture.cloned(), blend: sys.blend, depth, first, count: verts.len() as u32 });
+        out.draws.push(Draw { texture: texture.cloned(), blend: sys.blend, soft_glow, first, count: verts.len() as u32 });
     }
 
     /// Четырёхугольник двумя треугольниками (`FillQuadTriangles`: v, v+1, v+2 и v+2, v+3, v).
     #[inline]
     fn quad(v: &mut Vec<Vertex>, p: [Vec3; 4], clr: [u32; 4], uv: [[f32; 2]; 4], shader: f32) {
         // Одним куском: шесть вершин по отдельности стоили проверки ёмкости на каждую (дождь — тысячи частиц в кадре).
-        let at = |i: usize| Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader };
+        let at = |i: usize| Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader, glow_depth: 0.0 };
         v.extend_from_slice(&[at(0), at(1), at(2), at(2), at(3), at(0)]);
     }
 
@@ -1724,9 +1696,6 @@ impl Particles {
         let mut v = Vec::with_capacity(l.particles.len() * 6);
         match sys.class {
             Class::Quad | Class::GlowQuad => {
-                if sys.class == Class::GlowQuad && l.glow_hidden {
-                    return;
-                }
                 let mut dir_scale = 1.0;
                 if sys.class == Class::GlowQuad && sys.forv {
                     // `DirScale`: верх направления на камеру (в осях узла, если он локальный); снизу — не видно.
@@ -1743,12 +1712,22 @@ impl Particles {
                 let lens = sys.lens;
                 let lens_min = if lens { self.pixel * LENS_MIN_PX * 0.5 } else { 0.0 };
                 let sh = if lens && sys.shader == 1 { LENS_SHADER } else { sh };
+                let soften = sys.class == Class::GlowQuad;
                 for p in &l.particles {
-                    let o = world(p);
+                    let o = world(p) + m.y_axis.truncate() * l.glow_forward;
                     let s = (p.size * dir_scale * k).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
                     Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
+                    if soften {
+                        // Толщина ближней части ореола зависит от его размера до углового гашения.
+                        // Ограничиваем её, чтобы препятствие перед огнём закрывало его по силуэту.
+                        let depth = (p.size * k * 0.5).clamp(0.01, 0.25);
+                        let start = v.len() - 6;
+                        for vertex in &mut v[start..] {
+                            vertex.glow_depth = depth;
+                        }
+                    }
                 }
-                Self::push(out, sys, l.time, sys.class == Class::Quad, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::Sprite => {
                 let rot = Mat3::from_rotation_y(l.sprite_angle);
@@ -1767,7 +1746,7 @@ impl Particles {
                     });
                     Self::quad(&mut v, corners, [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
                 }
-                Self::push(out, sys, l.time, true, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::StripOne => {
                 let n = l.particles.len();
@@ -1781,7 +1760,7 @@ impl Particles {
                     Self::stripe(&mut v, &mut prev, a.origin, b.origin, o0, o1, a.size * scale, b.size * scale, a.clr, b.clr, cam, uv, i, sh);
                     tu += tadd;
                 }
-                Self::push(out, sys, l.time, true, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::StripAll => {
                 let mut prev = Vec3::ZERO;
@@ -1808,7 +1787,7 @@ impl Particles {
                         }
                     }
                 }
-                Self::push(out, sys, l.time, true, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::Poly => {
                 // Лента полосой: край по нынешнему месту частиц, другой — по месту выпуска; текстурные координаты
@@ -1843,10 +1822,10 @@ impl Particles {
                 for i in 0..(2 * n).saturating_sub(2) {
                     let tri = if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] };
                     for t in tri {
-                        v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh });
+                        v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh, glow_depth: 0.0 });
                     }
                 }
-                Self::push(out, sys, l.time, true, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::Rain => {
                 // `RainPS::Render`: капля — линия (`M3DPT_LINELIST`) вверх на свой размер, внизу цвета частицы, вверху
@@ -1860,7 +1839,7 @@ impl Particles {
                 if !v.is_empty() {
                     let first = out.vertices.len() as u32;
                     out.vertices.extend_from_slice(&v);
-                    out.draws.push(Draw { texture: None, blend: sys.blend, depth: true, first, count: v.len() as u32 });
+                    out.draws.push(Draw { texture: None, blend: sys.blend, soft_glow: false, first, count: v.len() as u32 });
                 }
             }
             Class::LandSprite => {
@@ -1884,7 +1863,7 @@ impl Particles {
                     let mut tri = |t: [Vec3; 3]| {
                         for q in t {
                             let q = q + Vec3::Y * 0.05;
-                            v.push(Vertex { pos: q.to_array(), color: p.clr, uv: uv(q), shader: lit });
+                            v.push(Vertex { pos: q.to_array(), color: p.clr, uv: uv(q), shader: lit, glow_depth: 0.0 });
                         }
                     };
                     // `RoadInRadius2dTest`: куски дорог, задевающие квадрат.
@@ -1918,7 +1897,7 @@ impl Particles {
                         }
                     }
                 }
-                Self::push(out, sys, l.time, true, &v);
+                Self::push(out, sys, l.time, &v);
             }
             Class::Model => {
                 if sys.model.is_empty() {

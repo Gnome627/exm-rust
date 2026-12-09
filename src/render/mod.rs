@@ -65,6 +65,8 @@ pub const FOG_START: f32 = 256.0;
 pub const FOG_END: f32 = 1433.6;
 /// Дальше трава не рисуется.
 const GRASS_DISTANCE: f32 = 260.0;
+/// Один разрежённый меш на куст на всех расстояниях до затухания.
+const GRASS_DENSITY: u32 = 50;
 /// Во сколько раз медленнее плывут облака с «Объёмными облаками» (решение пользователя 11.11.2026, №231): на скорости
 /// погоды (~90 м/с) объёмные облака заметно подрагивают — их карта пересчитывается по строкам за несколько кадров.
 const VOL_CLOUDS_DRIFT: f32 = 0.5;
@@ -979,8 +981,6 @@ pub struct Renderer {
     particle_models: HashMap<String, Vec<usize>>,
     /// Эффекты, прикреплённые к подвижной модели в своей точке (`AddChild` узла заготовки): номер узла и место.
     attached: HashMap<usize, Vec<(u64, Mat4)>>,
-    /// Место камеры последнего кадра: к нему бой ведёт лучи свечений (`Particles::trace_glows`).
-    pub eye: Vec3,
     /// Постэффекты (`posteffects.rs`): переменные и модели — `post`, их снимок кадра — `post_frame` (`post_tick`),
     /// рисуют `post_pass` (размытие движения, блум, лист, сепия) и плёнка `film`.
     pub post: crate::posteffects::PostEffects,
@@ -1739,10 +1739,9 @@ impl Renderer {
         let shadow_size = std::env::var("EXM_SUN_SHADOW_SIZE").ok().and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| matches!(n, 512 | 1024 | 1536 | 2048)).unwrap_or(SHADOW_SIZE);
         let grass_density = std::env::var("EXM_GRASS_DENSITY").ok().and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| (25..=100).contains(n));
-        let mut grass_order = grassorder::GrassOrder::new(grass_density.is_none());
+            .filter(|n| (25..=100).contains(n)).unwrap_or(GRASS_DENSITY);
+        let grass_order = grassorder::GrassOrder::new();
         if std::env::var_os("EXM_BENCH").is_some() {
-            let grass_density = if grass_order.lod_enabled { "100/75/50".to_string() } else { grass_density.unwrap_or(100).to_string() };
             println!("солнечные тени {shadow_size}×{shadow_size}, плотность травы {grass_density}%");
         }
         let light = level.light;
@@ -2164,14 +2163,13 @@ impl Renderer {
             Ok(kinds) => {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
-                        grasspress::mark_leaves(&mut model, grass_order.lod_enabled);
                         let radius = model_radius(&model);
-                        if let Some(density) = grass_density.filter(|&d| d < 100) {
-                            grasspress::thin_leaves(&mut model, density);
+                        if grass_density < 100 {
+                            grasspress::thin_leaves(&mut model, grass_density);
                         }
+                        grasspress::mark_leaves(&mut model);
                         let (meshes, materials) = factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats)
                             .ok_or_else(|| "нет скинов".to_string())?;
-                        grass_order.add_lod_meshes(&device, &model, &meshes);
                         Ok(((meshes, materials), radius))
                     });
                     match loaded {
@@ -2246,7 +2244,9 @@ impl Renderer {
         });
         let identity = vertex_buffer(&device, &[Mat4::IDENTITY.to_cols_array()]);
 
-        let particle_pass = particles::ParticlePass::new(&device, &queue, SCENE_FORMAT, &globals_layout, samples);
+        let depth = attachment(&device, DEPTH_FORMAT, width, height, samples);
+        let mut particle_pass = particles::ParticlePass::new(&device, &queue, SCENE_FORMAT, &globals_layout, samples);
+        particle_pass.bind_depth(&device, &depth);
         let contour = contour::ContourPass::new(&device, SCENE_FORMAT, &globals_layout, &MODEL_BUFFERS, (width, height), samples);
         let god_rays = godrays::GodRays::new(&device, SCENE_FORMAT, &globals_layout, samples);
         let split_static = std::env::var_os("EXM_PROFILE_STATIC").is_some_and(|v| v == "1");
@@ -2274,7 +2274,7 @@ impl Renderer {
             overdraw: overdraw::Overdraw::new(&device, split_static),
             grass_order,
             anim_prof: [0.0; 2],
-            depth: attachment(&device, DEPTH_FORMAT, width, height, samples),
+            depth,
             color: (samples > 1).then(|| attachment(&device, SCENE_FORMAT, width, height, samples)),
             samples,
             format,
@@ -2400,7 +2400,6 @@ impl Renderer {
             },
             particle_pass,
             particle_models: HashMap::new(),
-            eye: Vec3::ZERO,
             attached: HashMap::new(),
             post: crate::posteffects::PostEffects::load(&game.root),
             shake: crate::camerashake::Shake::load(game),
@@ -2879,7 +2878,7 @@ impl Renderer {
                     }
                     let texture = texture.as_ref().map_or(usize::MAX, |p| self.particle_pass.load(&self.device, &self.queue, p));
                     decal_draws.push((texture, decal_vertices.len() as u32, tris.len() as u32));
-                    decal_vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: it.matrix.transform_point3(*p).to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER }));
+                    decal_vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: it.matrix.transform_point3(*p).to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER, glow_depth: 0.0 }));
                 }
             }
             drop(own);
@@ -3195,6 +3194,12 @@ impl Renderer {
                         let m = self.lp_matrix(handle, lp);
                         if let Some(k) = self.particles.spawn(game, Some(*key), &ids, m, false) {
                             self.particles.attach(k, handle, world.inverse() * m);
+                            if lights::is_headlight_lp(lp) {
+                                let cfg = self.dynamic_keys[handle].0.2;
+                                if let Some(offset) = gam.as_ref().and_then(|g| lights::headlight_glow_offset(g, cfg, lp)) {
+                                    self.particles.place_glow_on_lens(k, offset);
+                                }
+                            }
                         }
                     }
                 }
@@ -4076,7 +4081,7 @@ impl Renderer {
         f.draws.clear();
         for (texture, sections) in strips {
             let first = f.vertices.len() as u32;
-            let vertex = |p: Vec3, alpha: u8, u: f32, v: f32| crate::particles::Vertex { pos: p.to_array(), color: (alpha as u32) << 24 | 0x7F7F7F, uv: [u, v], shader: 4.0 };
+            let vertex = |p: Vec3, alpha: u8, u: f32, v: f32| crate::particles::Vertex { pos: p.to_array(), color: (alpha as u32) << 24 | 0x7F7F7F, uv: [u, v], shader: 4.0, glow_depth: 0.0 };
             for w in sections.windows(2) {
                 let (a, b) = (w[0], w[1]);
                 let (a1, a2) = (vertex(a.p1, a.alpha, 0.0, a.v), vertex(a.p2, a.alpha, 1.0, a.v));
@@ -4085,7 +4090,7 @@ impl Renderer {
             }
             let count = f.vertices.len() as u32 - first;
             if count > 0 {
-                f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count });
+                f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, soft_glow: false, first, count });
             }
         }
     }
@@ -4106,8 +4111,8 @@ impl Renderer {
         }
         let f = &mut self.decals;
         let first = f.vertices.len() as u32;
-        f.vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: p.to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER }));
-        f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, depth: true, first, count: tris.len() as u32 });
+        f.vertices.extend(tris.iter().map(|(p, uv)| crate::particles::Vertex { pos: p.to_array(), color: 0xFFFF_FFFF, uv: uv.to_array(), shader: crate::particles::DECAL_SHADER, glow_depth: 0.0 }));
+        f.draws.push(crate::particles::Draw { texture, blend: crate::particles::Blend::Alpha, soft_glow: false, first, count: tris.len() as u32 });
     }
 
     pub fn set_tracers(&mut self, segments: impl Iterator<Item = (Vec3, Vec3)>) {
@@ -4264,6 +4269,7 @@ impl Renderer {
         if width > 0 && height > 0 && (width, height) != self.size {
             self.size = (width, height);
             self.depth = attachment(&self.device, DEPTH_FORMAT, width, height, self.samples);
+            self.particle_pass.bind_depth(&self.device, &self.depth);
             self.color = (self.samples > 1).then(|| attachment(&self.device, SCENE_FORMAT, width, height, self.samples));
             self.film.resize(&self.device, width, height);
             self.post_pass.resize(&self.device, width, height);
@@ -4332,6 +4338,7 @@ impl Renderer {
         self.grass_pipeline = p.grass;
         (self.road_pipeline, self.road_underlay_pipeline, self.tracer_pipeline) = (p.road, p.road_underlay, p.tracer);
         self.particle_pass.set_samples(device, SCENE_FORMAT, &self.globals_layout, samples);
+        self.particle_pass.bind_depth(device, &self.depth);
         self.water.set_samples(device, SCENE_FORMAT, &self.globals_layout, samples, self.rt_reflections);
         self.contour = contour::ContourPass::new(device, SCENE_FORMAT, &self.globals_layout, &MODEL_BUFFERS, self.size, samples);
         self.ssr = ssr::SsrPass::new(device, samples);
@@ -4579,7 +4586,6 @@ impl Renderer {
         };
         // Частицы кадра: билборды к камере (её право и верх).
         let (fwd, right) = (camera.forward(), camera.right());
-        self.eye = camera.pos;
         self.particles.pixel = 2.0 * (camera.fov_y().to_radians() * 0.5).tan() / self.size.1.max(1) as f32;
         // Только списки в пирамиде камеры и ближе границы отрисовки (у оригинала узел вне кадра не рисуется).
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
@@ -4988,11 +4994,15 @@ impl Renderer {
             let final_out = scene_out;
             let blur = self.motion_blur.as_mut().filter(|_| blur_on);
             let out = blur.as_ref().map_or(final_out, |blur| &blur.scene);
+            let soft_glows = self.particle_pass.has_soft_glows();
+            // Если цвет нужен только для вывода, сводим MSAA один раз после свечений.
+            let resolve_before_overlays = !soft_glows || ssr_on || blur_on;
+            let resolve_opaque = resolve_before_overlays || refract_rect.is_some();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: self.color.as_ref().unwrap_or(out),
-                    resolve_target: self.color.as_ref().filter(|_| ao_power <= 0.0).map(|_| out),
+                    resolve_target: self.color.as_ref().filter(|_| ao_power <= 0.0 && resolve_opaque).map(|_| out),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.background), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5056,7 +5066,7 @@ impl Renderer {
                         label: Some("scene after model depth"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: self.color.as_ref().unwrap_or(out),
-                            resolve_target: self.color.as_ref().map(|_| out),
+                            resolve_target: self.color.as_ref().filter(|_| resolve_opaque).map(|_| out),
                             ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5202,7 +5212,7 @@ impl Renderer {
                     label: Some("scene over water"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: self.color.as_ref().unwrap_or(out),
-                        resolve_target: self.color.as_ref().map(|_| out),
+                        resolve_target: self.color.as_ref().filter(|_| resolve_before_overlays).map(|_| out),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5219,10 +5229,11 @@ impl Renderer {
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark_pass(&mut pass, "вода");
             }
-            if ssr_on || blur_on {
+            if ssr_on || blur_on || soft_glows {
                 // Сведённый кадр до плёнки и яркости — в историю следующего кадра, но до трассеров, частиц и обводки
                 // (#70): они глубину не пишут, и в истории дым выхлопа стоял на глубине того, что за ним, — отражение
                 // на машинах мерцало с каждой новой частицей. Проход сцены делится, как у преломления воды.
+                // Свечения читают глубину как текстуру только в проходе без записи в неё.
                 drop(pass);
                 if let Some(t) = self.gpu_timer.as_mut() {
                     t.mark(&mut encoder, if t.inside_passes { "завершение прохода воды" } else { "сцена до частиц" });
@@ -5255,7 +5266,7 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &self.depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        depth_ops: None,
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,

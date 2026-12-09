@@ -1998,7 +1998,7 @@ mod suspension_tests {
 }
 
 /// Отладка ИИ (`EXM_DEBUG_AI=1`): дважды в секунду — что делает водитель каждой машины ИИ.
-fn debug_ai() -> bool {
+pub(crate) fn debug_ai() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("EXM_DEBUG_AI").is_ok_and(|v| v != "0"))
 }
@@ -4246,7 +4246,7 @@ impl Drive {
 
     /// Газ и руль машины на внешнем пути (`Vehicle::Update`: точка за точкой, последняя — точно);
     /// дошла — путь пройден.
-    fn ext_path_input(&mut self, level: &Level, who: Who) -> Option<physics::Input> {
+    fn ext_path_input(&mut self, level: &Level, who: Who, budget: Option<&std::cell::Cell<u32>>) -> Option<physics::Input> {
         let id = self.entity_of(who)?;
         let unit = self.unit(who)?;
         let place = self.physics.car_transform(&unit.car);
@@ -4289,7 +4289,9 @@ impl Drive {
             Who::Turret(_) => return None,
         };
         let tick = (self.clock / physics::STEP as f64).round() as u64;
-        let input = unit.pilot.drive(&self.physics, level, &unit.car, size, target, tick, key);
+        let shared = self.script.as_ref().filter(|_| budget.is_some()).map(|s| s.shared.borrow());
+        let recovery = budget.map(|budget| pilot::RecoveryFrame { map: shared.as_ref().and_then(|sh| sh.passmap.as_ref()), budget });
+        let input = unit.pilot.drive(&self.physics, level, &unit.car, size, target, tick, key, recovery);
         if debug_ai() && tick % 30 == 0 {
             let vel = self.physics.car_velocity(&unit.car);
             let slip = place.z_axis.truncate().cross(vel).y.atan2(place.z_axis.truncate().dot(vel));
@@ -4447,16 +4449,6 @@ impl Drive {
             i += 1;
         }
         renderer.place_particle_models(game);
-        // Луч свечения — `ai::TraceLine` мимо объекта, на котором стоит узел.
-        let units: Vec<&Unit> = std::iter::once(&self.player).chain(&self.others).collect();
-        let physics = &self.physics;
-        let eye = renderer.eye;
-        renderer.particles.trace_glows(eye, |from, to, owner| {
-            let except: Vec<physics::RigidBodyHandle> = owner.and_then(|h| units.iter().find(|u| u.parts.iter().chain(&u.wheels).any(|p| p.handle == Some(h)))).map(|u| vec![u.car.body()]).unwrap_or_default();
-            let d = to - from;
-            let len = d.length();
-            len > 0.0 && physics.sight_ray(&except, &[], from, d / len, len).is_some()
-        });
     }
 
     /// `PhysicBody::CreateEffectNode`: разовый эффект в мире (для звука; без окна не копится).
@@ -4623,7 +4615,7 @@ impl Drive {
             self.held = keys;
         }
         if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
-            if let Some(i) = self.ext_path_input(level, Who::Player) {
+            if let Some(i) = self.ext_path_input(level, Who::Player, None) {
                 return i;
             }
         }
@@ -6911,6 +6903,7 @@ impl Drive {
         }
         // Машины ИИ едут к своему месту назначения (`MOVE_MOVING_BY_STEERING_FORCE`), объезжая
         // препятствия.
+        let recovery_budget = std::cell::Cell::new(pilot::RECOVERY_BUDGET);
         {
             let mut sh = script.shared.borrow_mut();
             let tick = (self.clock / physics::STEP as f64).round() as u64;
@@ -6951,7 +6944,8 @@ impl Drive {
                 let assigned = sh.world.speeds.get(&id).is_some_and(|s| s.cruising.is_some());
                 let cruise = if attacking && !assigned { unit.max_speed } else { unit.cruising };
                 let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
-                let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n);
+                let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
+                let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n, Some(recovery));
                 unit.car.pilot = Some(input);
                 if debug_ai() && tick % 30 == 0 {
                     let velocity = self.physics.car_velocity(&unit.car);
@@ -6971,7 +6965,7 @@ impl Drive {
                 continue;
             }
             let input = if self.ext_paths.contains_key(&id) {
-                self.ext_path_input(level, who)
+                self.ext_path_input(level, who, Some(&recovery_budget))
             } else if self.custom.contains(&id) {
                 self.throttles.get(&id).map(|&t| physics::Input { throttle: t, steer: self.steers.get(&id).copied().unwrap_or(0.0) / physics::FULL_STEER, handbrake: false, auto_brake: false })
             } else {

@@ -40,6 +40,8 @@ pub(super) struct Press {
     seconds: Option<f32>,
     /// Что последним ушло в `rect`: часы и «след есть».
     uploaded: Option<(f32, bool)>,
+    /// Границы живого следа в мировых осях XZ с запасом для билинейной выборки.
+    bounds: [f32; 4],
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub rect: wgpu::Buffer,
@@ -98,22 +100,8 @@ fn leaf_roots(vertices: usize, indices: &[u16]) -> Vec<usize> {
 /// (x, z) в осях модели до самой дальней верхней вершины её листа (связной группы треугольников; нет такой — до самой
 /// дальней любой), и шейдер берёт наибольшую примятость вдоль этого отрезка (`grass_pressure_leaf`): обе вершины
 /// листа видят одну и ту же колею и гнутся вместе. `uv1` трава не читает — у неё свой путь цвета (`grass_color`).
-pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model, variable_density: bool) {
+pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
     for mesh in &mut model.meshes {
-        if variable_density {
-            // У травы альфа цвета вершины свободна: 0 оставляет лист на всех расстояниях,
-            // 1 — до перехода на 50%, 2 — до перехода на 75%. Те же метки режут буферы индексов.
-            let medium = leaf_indices(mesh, 75);
-            let sparse = leaf_indices(mesh, 50);
-            for vertex in &mut mesh.vertices {
-                vertex.color[3] = 2;
-            }
-            for (indices, level) in [(medium, 1), (sparse, 0)] {
-                for index in indices {
-                    mesh.vertices[usize::from(index)].color[3] = level;
-                }
-            }
-        }
         let mut leaves: HashMap<usize, Vec<usize>> = HashMap::new();
         for (v, r) in leaf_roots(mesh.vertices.len(), &mesh.indices).into_iter().enumerate() {
             leaves.entry(r).or_default().push(v);
@@ -131,18 +119,6 @@ pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model, variable_densi
         }
         for (vertex, span) in mesh.vertices.iter_mut().zip(spans) {
             vertex.uv1 = span;
-        }
-        if variable_density {
-            // Лист сжимается вокруг своей середины у земли. Все его вершины сходятся в одну точку.
-            for leaf in leaves.values() {
-                let center = leaf.iter().map(|&v| {
-                    let [x, _, z] = mesh.vertices[v].pos;
-                    Vec2::new(x, z)
-                }).sum::<Vec2>() / leaf.len() as f32;
-                for &v in leaf {
-                    mesh.vertices[v].uv2 = center.to_array();
-                }
-            }
         }
     }
 }
@@ -206,10 +182,10 @@ impl Press {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
         let view = texture.create_view(&Default::default());
         let rect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("место следа травы"), contents: bytemuck::cast_slice(&[0.0_f32; 4]),
+            label: Some("место следа травы"), contents: bytemuck::cast_slice(&[0.0_f32; 8]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         Self { cells: HashMap::new(), previous: HashMap::new(), seconds: None, uploaded: None,
-            texture, view, rect, pixels: vec![[0; 4]; (SIDE * SIDE) as usize], dirty: HashMap::new(),
+            bounds: [0.0; 4], texture, view, rect, pixels: vec![[0; 4]; (SIDE * SIDE) as usize], dirty: HashMap::new(),
             enabled: std::env::var("EXM_GRASS_PRESS").as_deref() != Ok("0"), peak: 0 }
     }
     pub fn frame(&mut self, seconds: f32, contacts: Vec<Contact>) -> Vec<Vec3> {
@@ -254,6 +230,8 @@ impl Press {
         self.peak = self.peak.max(self.previous.values().filter(|&&(_, t)| t == seconds).count());
         // Тени фонарей кэшируются. При заметном изгибе обновляем только соседние фонари; клетки по 8 м объединены.
         let mut changed = HashMap::new();
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = Vec2::splat(f32::NEG_INFINITY);
         self.cells.retain(|&(x, z), b| {
             let a = b.strength * strength(seconds - b.touched);
             let shadow = (a * 10.0).round() as u8;
@@ -261,8 +239,18 @@ impl Press {
                 changed.insert((x.div_euclid(16), z.div_euclid(16)), Vec3::new((x as f32 + 0.5) * CELL, b.ground, (z as f32 + 0.5) * CELL));
                 b.shadow = shadow;
             }
+            if a > 0.0 {
+                let center = (Vec2::new(x as f32, z as f32) + Vec2::splat(0.5)) * CELL;
+                min = min.min(center);
+                max = max.max(center);
+            }
             a > 0.0
         });
+        self.bounds = if self.cells.is_empty() {
+            [0.0; 4]
+        } else {
+            [min.x - CELL, min.y - CELL, max.x + CELL, max.y + CELL]
+        };
         if report && std::env::var_os("EXM_DEBUG_GRASS").is_some() {
             println!("трава t={seconds:.1}: касаний до {}, клеток следа {}", self.peak, self.cells.len());
             self.peak = 0;
@@ -283,7 +271,9 @@ impl Press {
         let any = !self.cells.is_empty();
         if self.uploaded == Some((now, any)) { return; }
         self.uploaded = Some((now, any));
-        queue.write_buffer(&self.rect, 0, bytemuck::cast_slice(&[now, if any { 1.0 } else { 0.0 }, 0.0, 0.0]));
+        let [min_x, min_z, max_x, max_z] = self.bounds;
+        let data = [now, if any { 1.0 } else { 0.0 }, 0.0, 0.0, min_x, min_z, max_x, max_z];
+        queue.write_buffer(&self.rect, 0, bytemuck::cast_slice(&data));
     }
 }
 #[cfg(test)]
@@ -313,7 +303,7 @@ mod tests {
     fn leaf_tops_span_the_whole_leaf() {
         let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
         let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
-        mark_leaves(&mut model, true);
+        mark_leaves(&mut model);
         let mesh = &model.meshes[0];
         let at = |v: &crate::formats::gam::Vertex| Vec2::new(v.pos[0], v.pos[2]);
         let mut tops = 0;
@@ -329,8 +319,6 @@ mod tests {
             let end = at(v) + span;
             let other = mesh.vertices.iter().find(|o| o.pos[1] > 0.0 && at(o).distance(end) < 1e-4).expect("конец отрезка — вершина листа");
             assert!((Vec2::from(other.uv1) + span).length() < 1e-4);
-            assert_eq!(v.uv2, other.uv2);
-            assert_eq!(v.color[3], other.color[3]);
         }
         assert_eq!(tops, 74);
     }
@@ -349,16 +337,9 @@ mod tests {
             out
         };
         let half = leaf_indices(mesh, 50);
-        let three_quarters = leaf_indices(mesh, 75);
-        assert!(counts(&half).into_iter().zip(counts(&three_quarters)).all(|(sparse, dense)| sparse <= dense));
         let old = counts(&mesh.indices);
-        mark_leaves(&mut model, true);
-        let mesh = &model.meshes[0];
-        for (level, expected) in [(0, &half), (1, &three_quarters)] {
-            let marked: Vec<_> = mesh.indices.iter().copied().filter(|&v| mesh.vertices[usize::from(v)].color[3] <= level).collect();
-            assert_eq!(&marked, expected);
-        }
         thin_leaves(&mut model, 50);
+        mark_leaves(&mut model);
         assert_eq!(model.meshes[0].indices, half);
         let new = counts(&model.meshes[0].indices);
         assert_eq!(new.iter().filter(|&&n| n != 0).count(), 19);
