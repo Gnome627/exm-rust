@@ -4821,7 +4821,7 @@ impl Renderer {
             crate::graphics::Fog::Volumetric => 1.0,
             crate::graphics::Fog::Froxel => 2.0,
         };
-        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel, ultra) {
+        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
             self.rebuild_globals_bind();
         }
         // Тени рельефа (№233) — только под переопределённое солнце: под солнце карты они уже в лайтмапе.
@@ -4959,9 +4959,9 @@ impl Renderer {
             let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
-            if headlight_far > 0.0 {
+            if light_count > 0 {
                 self.froxel.draw_headlights(&self.device, &mut encoder, &self.globals_bind);
-                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "фары в тумане"); }
+                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "свет в тумане"); }
             }
             if sky_air {
                 self.froxel.draw_sky_air(&mut encoder, &self.globals_bind);

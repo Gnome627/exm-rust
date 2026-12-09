@@ -10,8 +10,9 @@
 //! 2. **Сложение** (`integrate`) — по каждому столбцу от камеры вглубь: в слое `i` — свет воздуха до дальнего края
 //!    слоя (`rgb`) и доля, что доходит сквозь него (`a`). Шейдеры читают его одной выборкой (`fog_volume_at` в
 //!    `globals.wgsl`, привязка 20 группы 0). Сетку используют модели, земля, вода, трава и частицы.
-//! 3. **Фары** (№407) — отдельная сетка. В каждом узле считается свет до его глубины по тому же интегралу и
-//!    теням, что у отдельных точек экрана. Дальняя граница следует за дальностью действующих фар.
+//! 3. **Источники света** (№407, №463) — отдельные слои. Красный канал держит свет фар до их дальности,
+//!    остальные три — цвет фонарей и штатных прожекторов. Каждый узел считается тем же интегралом,
+//!    что у отдельных точек экрана.
 //!
 //! Без шума и теней сложение даёт ровно туман «Объёмный» (тот же интеграл плотности, тот же цвет), поэтому сетка — не
 //! другой туман, а тот же с тенью, клочьями и светом в нём. Накопления по кадрам нет (решение пользователя:
@@ -21,7 +22,7 @@
 
 /// Ячеек сетки: по ширине и высоте экрана и слоёв по глубине.
 pub const SIZE: (u32, u32, u32) = (160, 90, 64);
-/// Слои от камеры до дальнего края лучей фар, чаще у камеры. Совпадает с HEADLIGHT_VOLUME_SIZE.
+/// Сетка ореолов, слои чаще у камеры. Совпадает с HEADLIGHT_VOLUME_SIZE.
 const HEADLIGHT_SIZE: (u32, u32, u32) = (160, 90, 16);
 /// На куполе нет геометрии, которая меняет длину луча. Для его мягких ореолов достаточно экранной карты.
 const SKY_AIR_SIZE: (u32, u32) = (384, 216);
@@ -190,11 +191,11 @@ fn headlights(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let uv = cell_uv(id.xy, dims.xy);
     let dir = cell_dir(uv);
-    let mask = air_light_mask(dir) & light_frame.air_headlights;
+    let mask = air_light_mask(dir);
     let z = f32(id.z) / f32(dims.z - 1u);
-    let len = z * z * g.forward.w;
-    let light = air_glow_integral(dir, len, mask, uv).a;
-    textureStore(headlight_out, id, vec4<f32>(light, 0.0, 0.0, 0.0));
+    let head = air_glow_integral(dir, z * z * g.forward.w, mask & light_frame.air_headlights, uv).a;
+    let local = air_glow_integral(dir, z * z * g.lights.z, mask & ~light_frame.air_headlights, uv).rgb;
+    textureStore(headlight_out, id, vec4<f32>(head, local));
 }
 "#;
 
@@ -354,17 +355,17 @@ impl Froxel {
         });
         let sky_air_pass = pipeline("sky air", format!("{}\n{SKY_AIR}{COMMON}", crate::render::wgsl::GLOBALS),
             "sky_air", &[globals_layout, &sky_air_layout]);
-        let (scatter, volume) = Self::textures(device, false, false);
+        let (scatter, volume) = Self::textures(device, false);
         let volume_view = volume.create_view(&Default::default());
         Froxel { on: false, scatter, volume, volume_view, headlights: None, inject, integrate, inject_layout, integrate_layout,
             headlight_pass, headlight_layout, sky_air, sky_air_pass, sky_air_bind, params, binds: None, headlight_bind: None }
     }
 
-    fn textures(device: &wgpu::Device, on: bool, headlights: bool) -> (wgpu::TextureView, wgpu::Texture) {
+    fn textures(device: &wgpu::Device, on: bool) -> (wgpu::TextureView, wgpu::Texture) {
         let size = if on { SIZE } else { (1, 1, 1) };
         let scatter = volume_texture(device, "froxel scatter", size, VOLUME_FORMAT, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING);
-        // Последние слои держат свет фар без дополнительной текстурной привязки группы 0.
-        let (size, copy) = if headlights {
+        // Последние слои держат ореолы без дополнительной текстурной привязки группы 0.
+        let (size, copy) = if on {
             ((SIZE.0, SIZE.1, SIZE.2 + HEADLIGHT_SIZE.2), wgpu::TextureUsages::COPY_DST)
         } else {
             (size, wgpu::TextureUsages::empty())
@@ -383,15 +384,14 @@ impl Froxel {
     }
 
     /// Сетка в полный размер (`on`) или 1×1×1. Истина — текстура сменилась: группу 0 собрать заново.
-    pub fn ensure(&mut self, device: &wgpu::Device, on: bool, ultra_lights: bool) -> bool {
-        let headlights = on && ultra_lights;
-        if on == self.on && headlights == self.headlights.is_some() {
+    pub fn ensure(&mut self, device: &wgpu::Device, on: bool) -> bool {
+        if on == self.on {
             return false;
         }
         self.on = on;
-        (self.scatter, self.volume) = Self::textures(device, on, headlights);
+        (self.scatter, self.volume) = Self::textures(device, on);
         self.volume_view = self.volume.create_view(&Default::default());
-        self.headlights = headlights.then(|| volume_texture(device, "headlight volume", HEADLIGHT_SIZE, VOLUME_FORMAT,
+        self.headlights = on.then(|| volume_texture(device, "air light volume", HEADLIGHT_SIZE, VOLUME_FORMAT,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC));
         self.binds = None;
         self.headlight_bind = None;
