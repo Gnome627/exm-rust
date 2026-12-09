@@ -4960,7 +4960,7 @@ impl Renderer {
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
             if light_count > 0 {
-                self.froxel.draw_headlights(&self.device, &mut encoder, &self.globals_bind);
+                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count);
                 if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "свет в тумане"); }
             }
             if sky_air {

@@ -141,9 +141,10 @@ const LIGHT_TILES: i32 = 7;
 // Второй куб (№250): кубы снимаются по очереди, и отражение за круг съёмки переходит со старого на новый (`probe_b.w`).
 @group(0) @binding(22) var env_cube_b: texture_cube<f32>;
 // Первые слои — свет воздуха (rgb) и пропускание (a), последующие — свет фар (r).
-// Размеры областей совпадают с SIZE и HEADLIGHT_SIZE в froxel.rs.
+// Размеры областей совпадают с SIZE, AIR_LIGHT_SIZE и HEADLIGHT_LAYERS в froxel.rs.
 const FOG_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 64.0);
-const HEADLIGHT_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 16.0);
+const AIR_LIGHT_VOLUME_SIZE: vec3<f32> = vec3<f32>(160.0, 90.0, 32.0);
+const HEADLIGHT_LAYERS: f32 = 16.0;
 @group(0) @binding(20) var fog_volume: texture_3d<f32>;
 // Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
 // расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
@@ -783,20 +784,37 @@ fn air_light_mask(ray: vec3<f32>) -> vec4<u32> {
     return light_frame.air_grid[(face * AIR_GRID_SIDE + cell.y) * AIR_GRID_SIDE + cell.x];
 }
 
-// Свет фонарей и фар в воздухе от камеры до точки — для каждой точки экрана до её глубины, а не из сетки (№230): слой
-// сетки на 50–100 м толщиной 6–12 м, свет в нём размазан по всей толщине, и ореол фонаря позади дороги ложился на
-// дорогу перед ним, когда оба попадали в один слой, — пятно у фонаря гасло и появлялось с расстоянием камеры.
-// Ореол вдоль луча интегрируется точно: выборки — равномерно по `atan` (по значимости ореола), в каждой — окно радиуса,
-// пятно фары, тень источника (одна выборка) и затухание от камеры; ослабление туманом — до ближайшей к источнику точки.
-// Клочьев шума у света нет (у сетки они множили его, в среднем на 1).
-// Край тумана погоды (`range²`) — у каждого источника по расстоянию до него (№246), а не у точки: иначе ореол
-// фонаря зависел от того, что за ним, — на дальнем хребте у конца тумана гас, на небе не считался вовсе, и свет
-// обрывался по силуэту. Поэтому `apply_fog` кладёт его поверх края тумана, а не внутри смеси.
+// Ореолы поверхностей берутся из сетки до глубины точки и добавляются поверх края тумана (№246, №463).
 fn air_glow(world: vec3<f32>) -> vec3<f32> {
-    return air_glow_at(world, true);
+    if (g.lights.x < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let ray = world - g.camera.xyz;
+    let clip = g.view_proj * vec4<f32>(ray, 0.0);
+    if (clip.w <= 1.0e-4) {
+        return vec3<f32>(0.0);
+    }
+    let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+    if (!fog_uv_valid(uv)) {
+        return vec3<f32>(0.0);
+    }
+    let len = length(ray);
+    var light = vec3<f32>(0.0);
+    if (g.forward.w > 0.0) {
+        light = vec3<f32>(soft_headlight_limit(sample_air_headlights(uv, len), 0.08, 0.10));
+    }
+    if (g.fog_grid.z > 0.5) {
+        let z = sqrt(len / g.lights.z) * (AIR_LIGHT_VOLUME_SIZE.z - 1.0);
+        // Оба слоя фильтра лежат между камерой и поверхностью, иначе виден свет за ней (№230).
+        // Ближайший к камере слой хранит ноль.
+        let from_front = clamp(z - 1.0, 0.0, AIR_LIGHT_VOLUME_SIZE.z - 1.0);
+        light = light + sample_air_volume(uv, from_front).gba;
+    }
+    return light;
 }
 
-fn air_glow_at(world: vec3<f32>, surface_cache: bool) -> vec3<f32> {
+// Точный интеграл нужен для карты ореолов купола. В шейдеры поверхностей он не входит.
+fn air_glow_at(world: vec3<f32>) -> vec3<f32> {
     if (g.lights.x < 0.5) {
         return vec3<f32>(0.0);
     }
@@ -822,33 +840,23 @@ fn air_glow_at(world: vec3<f32>, surface_cache: bool) -> vec3<f32> {
         cached = sample_air_headlights(uv, len);
         mask = mask & ~light_frame.air_headlights;
     }
-    // У камеры и на перепадах света по глубине считаем фактический отрезок луча.
-    if (surface_cache && in_view && len >= 16.0 && len <= g.lights.z && any(mask != vec4<u32>(0u))) {
-        let z = sqrt(len / g.lights.z) * (HEADLIGHT_VOLUME_SIZE.z - 1.0);
-        let lower = floor(z);
-        let a = sample_air_volume(uv, lower).gba;
-        let b = sample_air_volume(uv, min(lower + 1.0, HEADLIGHT_VOLUME_SIZE.z - 1.0)).gba;
-        if (all(abs(b - a) <= vec3<f32>(0.0005))) {
-            return mix(a, b, z - lower) + vec3<f32>(soft_headlight_limit(cached, 0.08, 0.10));
-        }
-    }
     let glow = air_glow_integral(ray / len, len, mask, uv);
     return glow.rgb + vec3<f32>(soft_headlight_limit(glow.a + cached, 0.08, 0.10));
 }
 
 fn sample_air_headlights(uv: vec2<f32>, len: f32) -> f32 {
-    let z = sqrt(min(len / g.forward.w, 1.0)) * (HEADLIGHT_VOLUME_SIZE.z - 1.0);
+    let z = sqrt(min(len / g.forward.w, 1.0)) * (HEADLIGHT_LAYERS - 1.0);
     return sample_air_volume(uv, z).r;
 }
 
 fn sample_air_volume(uv: vec2<f32>, z: f32) -> vec4<f32> {
     // По краям экрана берём центры крайних ячеек.
-    let xy = clamp(uv * HEADLIGHT_VOLUME_SIZE.xy, vec2<f32>(0.5), HEADLIGHT_VOLUME_SIZE.xy - 0.5);
+    let xy = clamp(uv * AIR_LIGHT_VOLUME_SIZE.xy, vec2<f32>(0.5), AIR_LIGHT_VOLUME_SIZE.xy - 0.5);
     let coords = vec3<f32>(xy, FOG_VOLUME_SIZE.z + z + 0.5);
     return textureSampleLevel(fog_volume, lightmap_sampler, coords / vec3<f32>(textureDimensions(fog_volume)), 0.0);
 }
 
-// Фары складываются отдельно до общего ограничения пересвета.
+// Интеграл вдоль луча для сеток и купола. Фары складываются отдельно до общего ограничения пересвета.
 fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -> vec4<f32> {
     if (all(mask == vec4<u32>(0u))) {
         return vec4<f32>(0.0);
@@ -997,7 +1005,7 @@ fn air_glow_sky(dir: vec3<f32>) -> vec3<f32> {
     if (g.fog_opts.x < 1.5 || g.lights.x < 0.5) {
         return vec3<f32>(0.0);
     }
-    return air_glow_at(g.camera.xyz + normalize(dir) * g.lights.z, false);
+    return air_glow_at(g.camera.xyz + normalize(dir) * g.lights.z);
 }
 
 fn air_point_shadow(base: i32, world: vec3<f32>, d: vec3<f32>) -> f32 {
