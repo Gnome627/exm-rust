@@ -4449,16 +4449,6 @@ impl Drive {
             i += 1;
         }
         renderer.place_particle_models(game);
-        // Луч свечения — `ai::TraceLine` мимо объекта, на котором стоит узел.
-        let units: Vec<&Unit> = std::iter::once(&self.player).chain(&self.others).collect();
-        let physics = &self.physics;
-        let eye = renderer.eye;
-        renderer.particles.trace_glows(eye, |from, to, owner| {
-            let except: Vec<physics::RigidBodyHandle> = owner.and_then(|h| units.iter().find(|u| u.parts.iter().chain(&u.wheels).any(|p| p.handle == Some(h)))).map(|u| vec![u.car.body()]).unwrap_or_default();
-            let d = to - from;
-            let len = d.length();
-            len > 0.0 && physics.sight_ray(&except, &[], from, d / len, len).is_some()
-        });
     }
 
     /// `PhysicBody::CreateEffectNode`: разовый эффект в мире (для звука; без окна не копится).

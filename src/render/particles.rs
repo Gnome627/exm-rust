@@ -1,5 +1,5 @@
 //! Проход частиц (`ParticlesServer::RenderNodeSet`): глубина проверяется, но не пишется, отсечения граней нет,
-//! смешивание — по системе (`ApplyBlending`), у `GlowQuad` глубина не проверяется. Цвет — `ps_light.fx` (вершинный
+//! смешивание — по системе (`ApplyBlending`). Цвет — `ps_light.fx` (вершинный
 //! цвет на текстуру, туманом к чёрному) и `ps_dust.fx` (ещё и освещение солнцем сверху и окружением); варианты без
 //! тумана — `ps_nofog_*`.
 
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 const BLENDS: [Blend; 4] = [Blend::Add, Blend::Alpha, Blend::AddSmooth, Blend::AddSigned];
 
 pub struct ParticlePass {
-    /// Конвейеры: смешивание × (с проверкой глубины, без).
-    pipelines: Vec<[wgpu::RenderPipeline; 2]>,
+    /// Конвейер для каждого режима смешивания.
+    pipelines: Vec<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     white: wgpu::BindGroup,
@@ -32,16 +32,16 @@ mod tests {
 
     #[test]
     fn merged_particle_draws_keep_primitive_order_and_state() {
-        let first = PreparedDraw { layer: 0, blend: 1, depth: 0, texture: 2, first: 0, count: 6 };
+        let first = PreparedDraw { layer: 0, blend: 1, texture: 2, first: 0, count: 6 };
         let source = vec![first,
             PreparedDraw { first: 6, count: 12, ..first },
             PreparedDraw { texture: 3, first: 18, ..first },
-            PreparedDraw { depth: 1, first: 24, ..first },
+            PreparedDraw { blend: 0, first: 24, ..first },
             PreparedDraw { layer: 1, first: 0, ..first },
             PreparedDraw { layer: 1, first: 12, ..first },
             PreparedDraw { blend: 0, layer: 1, first: 18, ..first }];
         let expanded = |draws: &[PreparedDraw]| draws.iter().flat_map(|d|
-            (d.first..d.first+d.count).map(move |v| (d.layer, d.blend, d.depth, d.texture, v))).collect::<Vec<_>>();
+            (d.first..d.first+d.count).map(move |v| (d.layer, d.blend, d.texture, v))).collect::<Vec<_>>();
         let mut merged = Vec::new();
         for &draw in &source { push_draw(&mut merged, draw); }
         assert_eq!(expanded(&source), expanded(&merged));
@@ -49,7 +49,7 @@ mod tests {
     }
 
     /// Один неизменный кадр: прежний общий буфер/команда на кусок против отдельных слоёв и объединения.
-    /// Проверяет GPU-смешивание, смену текстур и обе проверки глубины без случайностей живого боя.
+    /// Проверяет GPU-смешивание, смену текстур и частичное перекрытие свечения.
     #[test]
     fn layered_particles_match_packed_reference_on_gpu() {
         use wgpu::util::DeviceExt;
@@ -148,9 +148,17 @@ mod tests {
                         uv: [0.5,0.5], shader: if layer==0 { 4.0 } else if layer==1 { 7.0 } else { 3.0 } });
                 }
                 frame.draws.push(crate::particles::Draw { texture: match i { 0..=2 => Some(PathBuf::from("red")), 3..=4 => Some(PathBuf::from("green")), 5 => Some(PathBuf::from("missing")), _ => None },
-                    blend: if layer<2 { Blend::Alpha } else { BLENDS[i%4] }, depth: i<6, first, count: 6 });
+                    blend: if layer<2 { Blend::Alpha } else { BLENDS[i%4] }, first, count: 6 });
             }
         }
+        // В верхней части кадра глубина 0,5 пересекает один спрайт свечения пополам.
+        let frame = &mut frames[2];
+        let first = frame.vertices.len() as u32;
+        let corners = [[-0.5, 0.55, 0.2], [0.5, 0.55, 0.8], [0.5, 0.95, 0.8], [-0.5, 0.95, 0.2]];
+        for i in [0, 1, 2, 2, 3, 0] {
+            frame.vertices.push(Vertex { pos: corners[i], color: 0xffff_ffff, uv: [0.5; 2], shader: crate::particles::LENS_SHADER });
+        }
+        frame.draws.push(crate::particles::Draw { texture: None, blend: Blend::Add, first, count: 6 });
         let mut packed = Frame::default();
         for frame in &frames {
             let shift = packed.vertices.len() as u32;
@@ -185,7 +193,7 @@ mod tests {
                     pass.set_vertex_buffer(0, reference.slice(..));
                     for d in &packed.draws {
                         let blend = BLENDS.iter().position(|&b| b==d.blend).unwrap();
-                        pass.set_pipeline(&particles.pipelines[blend][if d.depth { 0 } else { 1 }]);
+                        pass.set_pipeline(&particles.pipelines[blend]);
                         let texture = d.texture.as_ref().and_then(|p| particles.textures.get(p)).and_then(|&i| particles.bindings[i].as_ref()).unwrap_or(&particles.white);
                         pass.set_bind_group(1, texture, &[]);
                         pass.draw(d.first..d.first+d.count, 0..1);
@@ -204,7 +212,11 @@ mod tests {
         };
         let legacy = render(true);
         assert!(legacy.chunks_exact(4).collect::<std::collections::HashSet<_>>().len()>3, "проверка должна рисовать перекрывающиеся цветные частицы");
-        assert_eq!(legacy, render(false));
+        let layered = render(false);
+        assert_eq!(legacy, layered);
+        let pixel = |x: usize, y: usize| &layered[y * 256 + x * 4..][..4];
+        assert_eq!(pixel(24, 8), [255; 4]);
+        assert_eq!(pixel(40, 8), pixel(8, 8));
     }
 }
 
@@ -213,7 +225,6 @@ mod tests {
 struct PreparedDraw {
     layer: usize,
     blend: usize,
-    depth: usize,
     texture: usize,
     first: u32,
     count: u32,
@@ -221,7 +232,7 @@ struct PreparedDraw {
 
 fn push_draw(draws: &mut Vec<PreparedDraw>, draw: PreparedDraw) {
     if let Some(last) = draws.last_mut().filter(|d| d.layer == draw.layer && d.blend == draw.blend
-        && d.depth == draw.depth && d.texture == draw.texture && d.first + d.count == draw.first) {
+        && d.texture == draw.texture && d.first + d.count == draw.first) {
         last.count += draw.count;
     } else {
         draws.push(draw);
@@ -271,7 +282,7 @@ impl ParticlePass {
         self.pipelines = Self::pipelines(device, format, globals_layout, &self.layout, samples);
     }
 
-    fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<[wgpu::RenderPipeline; 2]> {
+    fn pipelines(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout, layout: &wgpu::BindGroupLayout, samples: u32) -> Vec<wgpu::RenderPipeline> {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
             source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::render::wgsl::GLOBALS, crate::render::wgsl::PARTICLES).into()),
@@ -282,7 +293,7 @@ impl ParticlePass {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x2, 3 => Float32],
         };
-        let make = |b: Blend, depth: bool| {
+        BLENDS.into_iter().map(|b| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("particles"),
                 layout: Some(&pl),
@@ -297,7 +308,7 @@ impl ParticlePass {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: false,
-                    depth_compare: if depth { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always },
+                    depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -305,8 +316,7 @@ impl ParticlePass {
                 multiview: None,
                 cache: None,
             })
-        };
-        BLENDS.iter().map(|&b| [make(b, true), make(b, false)]).collect()
+        }).collect()
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -338,7 +348,7 @@ impl ParticlePass {
             for d in &frame.draws {
                 let texture = d.texture.as_ref().map_or(usize::MAX, |p| self.load(device, queue, p));
                 push_draw(&mut self.draws, PreparedDraw { layer, blend: BLENDS.iter().position(|&b| b == d.blend).unwrap_or(2),
-                    depth: if d.depth { 0 } else { 1 }, texture, first: d.first, count: d.count });
+                    texture, first: d.first, count: d.count });
             }
         }
     }
@@ -372,7 +382,7 @@ impl ParticlePass {
             return;
         }
         let blend = BLENDS.iter().position(|&b| b == Blend::Alpha).unwrap_or(1);
-        pass.set_pipeline(&self.pipelines[blend][0]);
+        pass.set_pipeline(&self.pipelines[blend]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         for &(texture, first, count) in draws {
             let tex = self.bindings.get(texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
@@ -392,9 +402,9 @@ impl ParticlePass {
                 pass.set_vertex_buffer(0, self.buffers[d.layer].as_ref().unwrap().0.slice(..));
                 layer = Some(d.layer);
             }
-            if pipeline != Some((d.blend, d.depth)) {
-                pass.set_pipeline(&self.pipelines[d.blend][d.depth]);
-                pipeline = Some((d.blend, d.depth));
+            if pipeline != Some(d.blend) {
+                pass.set_pipeline(&self.pipelines[d.blend]);
+                pipeline = Some(d.blend);
             }
             if texture != Some(d.texture) {
                 let tex = self.bindings.get(d.texture).and_then(|t| t.as_ref()).unwrap_or(&self.white);
