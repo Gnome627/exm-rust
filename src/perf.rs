@@ -19,7 +19,8 @@ impl Log {
         let _ = std::thread::Builder::new().name("журнал кадров".into()).spawn(move || {
             use std::io::Write;
 
-            if let Ok(mut file) = std::fs::File::create(path) {
+            let _ = std::fs::write(&path, "");
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 for mut line in pending {
                     line.push('\n');
                     if file.write_all(line.as_bytes()).is_err() {
