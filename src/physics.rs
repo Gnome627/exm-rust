@@ -23,7 +23,8 @@ pub const FULL_STEER: f32 = 0.785_398_2;
 /// Решение пользователя 03.12.2026: ручник даёт четверть полного момента колёсам без руления.
 const HANDBRAKE: f32 = 0.25;
 /// Решение пользователя 04.12.2026: поперечное сцепление колеса под ручником снижается вдвое.
-const HANDBRAKE_SIDE_GRIP: f32 = 0.5;
+/// 09.12.2026: подтюнил значение
+const HANDBRAKE_SIDE_GRIP: f32 = 0.45;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -590,7 +591,8 @@ struct WheelGrip {
 }
 
 impl WheelGrip {
-    const NORMAL: Self = Self { oil: false, turbo: 1.0, side: 1.0 };
+    // 09.12.2026: подтюнил значения для исправления чрезмерного скольжения
+    const NORMAL: Self = Self { oil: false, turbo: 1.0, side: 1.25 };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2589,7 +2591,7 @@ impl Physics {
             let steering = car.wheels[i].1;
             let steer_angle = steer * steering + toe;
             if let Some(grip) = self.wheel_grip.get_mut(&collider) {
-                grip.side = 1.0;
+                grip.side = 1.25;
             }
             if let Some(j) = self.wheel_joint(joint) {
                 j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer_angle)));
@@ -3293,7 +3295,8 @@ impl Physics {
             let grip = WheelGrip {
                 oil: car.on_oil,
                 turbo: terrain_grip,
-                side: if handbraked { HANDBRAKE_SIDE_GRIP } else { 1.0 },
+                // 09.12.2026: подтюнил значения для исправления чрезмерного скольжения
+                side: if handbraked { HANDBRAKE_SIDE_GRIP } else { 1.25 },
             };
             if grip != WheelGrip::NORMAL {
                 self.wheel_grip.insert(collider, grip);
