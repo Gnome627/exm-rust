@@ -1212,6 +1212,7 @@ pub struct Vertex {
     pub color: u32,
     pub uv: [f32; 2],
     pub shader: f32,
+    pub glow_depth: f32,
 }
 
 /// Кусок вершин одной текстуры и смешивания.
@@ -1219,6 +1220,7 @@ pub struct Vertex {
 pub struct Draw {
     pub texture: Option<PathBuf>,
     pub blend: Blend,
+    pub soft_glow: bool,
     pub first: u32,
     pub count: u32,
 }
@@ -1652,18 +1654,19 @@ impl Particles {
         let first = out.vertices.len() as u32;
         out.vertices.extend_from_slice(verts);
         let texture = sys.animation.as_ref().map(|a| a.frame(seconds)).or(sys.texture.as_ref());
-        if let Some(d) = out.draws.last_mut().filter(|d| d.texture.as_ref() == texture && d.blend == sys.blend && d.first + d.count == first) {
+        let soft_glow = verts[0].glow_depth > 0.0;
+        if let Some(d) = out.draws.last_mut().filter(|d| d.texture.as_ref() == texture && d.blend == sys.blend && d.soft_glow == soft_glow && d.first + d.count == first) {
             d.count += verts.len() as u32;
             return;
         }
-        out.draws.push(Draw { texture: texture.cloned(), blend: sys.blend, first, count: verts.len() as u32 });
+        out.draws.push(Draw { texture: texture.cloned(), blend: sys.blend, soft_glow, first, count: verts.len() as u32 });
     }
 
     /// Четырёхугольник двумя треугольниками (`FillQuadTriangles`: v, v+1, v+2 и v+2, v+3, v).
     #[inline]
     fn quad(v: &mut Vec<Vertex>, p: [Vec3; 4], clr: [u32; 4], uv: [[f32; 2]; 4], shader: f32) {
         // Одним куском: шесть вершин по отдельности стоили проверки ёмкости на каждую (дождь — тысячи частиц в кадре).
-        let at = |i: usize| Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader };
+        let at = |i: usize| Vertex { pos: p[i].to_array(), color: clr[i], uv: uv[i], shader, glow_depth: 0.0 };
         v.extend_from_slice(&[at(0), at(1), at(2), at(2), at(3), at(0)]);
     }
 
@@ -1709,10 +1712,20 @@ impl Particles {
                 let lens = sys.lens;
                 let lens_min = if lens { self.pixel * LENS_MIN_PX * 0.5 } else { 0.0 };
                 let sh = if lens && sys.shader == 1 { LENS_SHADER } else { sh };
+                let soften = sys.class == Class::GlowQuad;
                 for p in &l.particles {
                     let o = world(p) + m.y_axis.truncate() * l.glow_forward;
                     let s = (p.size * dir_scale * k).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
                     Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
+                    if soften {
+                        // Толщина ближней части ореола зависит от его размера до углового гашения.
+                        // Ограничиваем её, чтобы препятствие перед огнём закрывало его по силуэту.
+                        let depth = (p.size * k * 0.5).clamp(0.01, 0.25);
+                        let start = v.len() - 6;
+                        for vertex in &mut v[start..] {
+                            vertex.glow_depth = depth;
+                        }
+                    }
                 }
                 Self::push(out, sys, l.time, &v);
             }
@@ -1809,7 +1822,7 @@ impl Particles {
                 for i in 0..(2 * n).saturating_sub(2) {
                     let tri = if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] };
                     for t in tri {
-                        v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh });
+                        v.push(Vertex { pos: pos[t].to_array(), color: clr[t], uv: uv[t], shader: sh, glow_depth: 0.0 });
                     }
                 }
                 Self::push(out, sys, l.time, &v);
@@ -1826,7 +1839,7 @@ impl Particles {
                 if !v.is_empty() {
                     let first = out.vertices.len() as u32;
                     out.vertices.extend_from_slice(&v);
-                    out.draws.push(Draw { texture: None, blend: sys.blend, first, count: v.len() as u32 });
+                    out.draws.push(Draw { texture: None, blend: sys.blend, soft_glow: false, first, count: v.len() as u32 });
                 }
             }
             Class::LandSprite => {
@@ -1850,7 +1863,7 @@ impl Particles {
                     let mut tri = |t: [Vec3; 3]| {
                         for q in t {
                             let q = q + Vec3::Y * 0.05;
-                            v.push(Vertex { pos: q.to_array(), color: p.clr, uv: uv(q), shader: lit });
+                            v.push(Vertex { pos: q.to_array(), color: p.clr, uv: uv(q), shader: lit, glow_depth: 0.0 });
                         }
                     };
                     // `RoadInRadius2dTest`: куски дорог, задевающие квадрат.
