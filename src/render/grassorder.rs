@@ -3,24 +3,14 @@
 //! файла, так что дальние слои рисовались целиком, хотя ближние их уже закрыли. Здесь видимые кустики каждого вида
 //! сортируются по удалению от камеры в свой буфер экземпляров, а вызовы идут полосами удаления (`BANDS`), в полосе —
 //! по видам: ближняя трава пишет глубину первой, и ранний тест глубины отбрасывает закрытые слои до шейдера. Картинка
-//! та же при одинаковой плотности. Средняя и дальняя трава читают сокращённые наборы индексов тех же мешей.
-//! Буфер `ModelGpu::instances` травы не меняется — его читают тени источников света.
+//! одинакова независимо от порядка. Буфер `ModelGpu::instances` травы не меняется — его читают тени источников света.
 
-use super::{bundle, index_buffer, MeshGpu, ModelGpu};
+use super::{bundle, ModelGpu};
 use glam::{Vec3, Vec4};
 use std::ops::Range;
 
 /// Границы полос удаления, м: в полосе вызовы по видам травы, полосы — от ближней.
 const BANDS: [f32; 5] = [12.0, 25.0, 50.0, 100.0, f32::INFINITY];
-const LOD_BY_BAND: [Option<usize>; BANDS.len()] = [None, None, Some(0), Some(1), Some(1)];
-const LOD_FADES: [f32; 2] = [BANDS[1], BANDS[2]];
-const LOD_LEVELS: [u8; 2] = [1, 0];
-
-fn fade_to(distance: f32, edge: f32) -> f32 {
-    let t = ((distance - (edge - 8.0)) / 8.0).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 struct Kind {
     buffer: Option<wgpu::Buffer>,
     capacity: usize,
@@ -30,40 +20,17 @@ struct Kind {
 
 pub struct GrassOrder {
     kinds: Vec<Kind>,
-    lod_meshes: Vec<[Vec<MeshGpu>; LOD_LEVELS.len()]>,
     /// Камера (место, пирамида) и видимые клетки прошлой раскладки: не сдвинулись — буфер прежний.
     last: Option<([f32; 3], [Vec4; 4], Vec<Vec<Range<u32>>>)>,
     scratch: Vec<(f32, u32)>,
     data: Vec<[f32; 16]>,
     pub enabled: bool,
-    pub lod_enabled: bool,
 }
 
 impl GrassOrder {
-    pub fn new(variable_density: bool) -> GrassOrder {
+    pub fn new() -> GrassOrder {
         let enabled = std::env::var("EXM_GRASS_ORDER").as_deref() != Ok("0");
-        GrassOrder { kinds: Vec::new(), lod_meshes: Vec::new(), last: None, scratch: Vec::new(), data: Vec::new(), enabled, lod_enabled: enabled && variable_density }
-    }
-
-    pub fn add_lod_meshes(&mut self, device: &wgpu::Device, model: &crate::formats::gam::Model, meshes: &[MeshGpu]) {
-        if !self.lod_enabled {
-            return;
-        }
-        // Материалы и буфер вершин общие с ближним вариантом. У вариантов свои буферы индексов.
-        self.lod_meshes.push(LOD_LEVELS.map(|level| {
-            meshes.iter().map(|mesh| {
-                let source = &model.meshes[mesh.source];
-                let indices: Vec<_> = source.indices.iter().copied()
-                    .filter(|&v| source.vertices[usize::from(v)].color[3] <= level)
-                    .collect();
-                let mut result = mesh.clone();
-                if indices.len() < mesh.index_count as usize {
-                    result.indices = index_buffer(device, &indices);
-                    result.index_count = indices.len() as u32;
-                }
-                result
-            }).collect()
-        }));
+        GrassOrder { kinds: Vec::new(), last: None, scratch: Vec::new(), data: Vec::new(), enabled }
     }
 
     /// Раскладка кадра: `visible` — видимые клетки каждого вида травы, `planes` — боковые плоскости пирамиды камеры,
@@ -79,6 +46,7 @@ impl GrassOrder {
                 return;
             }
         }
+        let far_squared = far * far;
         for ((model, ranges), kind) in grass.iter().zip(visible).zip(&mut self.kinds) {
             self.scratch.clear();
             for r in ranges {
@@ -86,36 +54,20 @@ impl GrassOrder {
                     let m = &model.cpu[i as usize];
                     let at = Vec3::new(m[12], m[13], m[14]);
                     let radius = model.radius * Vec3::new(m[0], m[1], m[2]).length();
-                    let distance = at.distance(eye);
-                    if distance > far || !planes.iter().all(|p| p.truncate().dot(at) + p.w >= -radius) {
+                    let distance_squared = at.distance_squared(eye);
+                    if distance_squared > far_squared || !planes.iter().all(|p| p.truncate().dot(at) + p.w >= -radius) {
                         continue;
                     }
-                    // Пороги соседних кустов разнесены до 10 м. Сдвиг набирается плавно между
-                    // полосами, чтобы использовать то же расстояние для морфинга и смены индексов.
-                    let order = if self.lod_enabled {
-                        let jitter = (i.wrapping_mul(0x9e37_79b9).rotate_left(13) >> 24) as f32;
-                        let weight = ((distance - BANDS[0]) / (BANDS[1] - BANDS[0])).clamp(0.0, 1.0);
-                        distance - jitter * (10.0 / 255.0) * weight
-                    } else {
-                        distance
-                    };
-                    self.scratch.push((order, i));
+                    self.scratch.push((distance_squared, i));
                 }
             }
             self.scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             self.data.clear();
-            self.data.extend(self.scratch.iter().map(|&(distance, i)| {
-                let mut instance = model.cpu[i as usize];
-                if self.lod_enabled {
-                    // Свободные w у осей аффинной матрицы в буфере основного прохода травы.
-                    instance[3] = fade_to(distance, LOD_FADES[0]);
-                    instance[7] = fade_to(distance, LOD_FADES[1]);
-                }
-                instance
-            }));
+            self.data.extend(self.scratch.iter().map(|&(_, i)| model.cpu[i as usize]));
             let mut start = 0usize;
             for (b, edge) in BANDS.iter().enumerate() {
-                let end = start + self.scratch[start..].partition_point(|s| s.0 < *edge);
+                let edge_squared = edge * edge;
+                let end = start + self.scratch[start..].partition_point(|s| s.0 < edge_squared);
                 kind.bands[b].clear();
                 if end > start {
                     kind.bands[b].push(start as u32..end as u32);
@@ -142,11 +94,8 @@ impl GrassOrder {
     /// Команды травы: полосы от ближней, в полосе — виды, у вида — его меши.
     pub fn commands<'a>(&'a self, pipelines: [&'a wgpu::RenderPipeline; 2], grass: &'a [ModelGpu]) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
         (0..BANDS.len()).flat_map(move |b| {
-            grass.iter().zip(&self.kinds).enumerate().filter(move |(_, (_, k))| !k.bands[b].is_empty() && k.buffer.is_some()).flat_map(move |(i, (model, kind))| {
-                let meshes = LOD_BY_BAND[b]
-                    .and_then(|lod| self.lod_meshes.get(i).map(|m| &m[lod]))
-                    .unwrap_or(&model.meshes);
-                meshes.iter().map(move |mesh| {
+            grass.iter().zip(&self.kinds).filter(move |(_, k)| !k.bands[b].is_empty() && k.buffer.is_some()).flat_map(move |(model, kind)| {
+                model.meshes.iter().map(move |mesh| {
                     let material = &model.materials[mesh.material];
                     bundle::Cmd {
                         pipeline: pipelines[material.two_sided as usize],

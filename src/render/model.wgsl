@@ -65,8 +65,8 @@ struct VsOut {
     // вершине, а не в каждом пикселе каждого слоя травинок (2,1 мс в 2K). Другим материалам не нужны.
     // z — доля лужи под травой (`puddle_grass`, №319).
     @location(5) @interpolate(perspective, centroid) grass: vec3<f32>,
-    // Трава: цвет тумана «Ультра» из той же выборки, что и доля тумана, со светом фонарей и фар до вершины.
-    @location(6) @interpolate(perspective, centroid) fog_tint: vec3<f32>,
+    // Трава: цвет тумана «Ультра» со светом источников. Листва: оттенок света от земли.
+    @location(6) @interpolate(perspective, centroid) plant_tint: vec3<f32>,
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) @interpolate(perspective, centroid) uv2: vec2<f32>,
     // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
@@ -134,17 +134,9 @@ fn vs(in: VsIn) -> VsOut {
     }
     var world = m * vec4<f32>(pos, 1.0);
     if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5)) {
-        // Буфер сортировки травы хранит в m0.w и m1.w долю исчезновения листов двух групп.
-        // В исходном аффинном буфере обе компоненты равны нулю.
-        let level = in.color.a * 255.0;
-        let fade = select(select(0.0, in.m1.w, level > 0.5), in.m0.w, level > 1.5);
         let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
-        if (fade > 0.0) {
-            let root = in.m3.xyz + in.m0.xyz * in.uv2.x + in.m2.xyz * in.uv2.y;
-            world = vec4<f32>(mix(world.xyz, root, fade), 1.0);
-        }
     }
     out.clip = project_position(world.xyz);
     out.world = world.xyz;
@@ -164,7 +156,16 @@ fn vs(in: VsIn) -> VsOut {
     }
     out.color = in.color;
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
-    out.fog_tint = vec3<f32>(0.0);
+    out.plant_tint = vec3<f32>(0.0);
+    if (FOLIAGE_ONLY) {
+        out.plant_tint = vec3<f32>(1.0);
+        if (g.options.x > 0.0 && g.weather.w < 0.5) {
+            // У этого конвейера видна лицевая сторона. Лайтмап окружения сглажен на
+            // несколько метров, поэтому достаточно посчитать его у вершин листа.
+            let n = select(out.normal, -out.normal, g.options.w > 0.0);
+            out.plant_tint = ground_tint(world.xyz, n / max(length(n), 1.0e-6));
+        }
+    }
     if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5) && g.weather.w < 0.5) {
         let p = world.xyz;
         var haze = 0.0;
@@ -176,7 +177,7 @@ fn vs(in: VsIn) -> VsOut {
                 glow = air_glow(p);
             }
             haze = 1.0 - fog.a;
-            out.fog_tint = (fog.rgb + glow) / max(haze, 1.0e-4);
+            out.plant_tint = (fog.rgb + glow) / max(haze, 1.0e-4);
         } else {
             haze = fog_amount(p);
         }
@@ -248,7 +249,7 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
         ls = light_sum(in.world, n);
     }
     // `fog_and_lights` с долей тумана из вершины.
-    var fog = in.fog_tint;
+    var fog = in.plant_tint;
     if (g.fog_opts.x < 1.5) {
         fog = fog_color_dir(in.world - g.camera.xyz);
     }
@@ -334,10 +335,7 @@ fn foliage_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     let visibility = sun_visibility(model_shadow_at(in.world, vn)) * cloud_light(in.world);
     let world_pass = g.weather.w < 0.5;
-    var t = vec3<f32>(1.0);
-    if (g.options.x > 0.0 && world_pass) {
-        t = ground_tint(in.world, vn);
-    }
+    let t = in.plant_tint;
     var light: vec3<f32>;
     if (material.flags.y < 0.5) {
         let lum = max(dot(vn, g.sun.xyz), 0.0) * mix(1.0, visibility, g.blend.z);
