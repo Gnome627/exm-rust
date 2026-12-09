@@ -1,7 +1,32 @@
 //! Свободная камера. Левая система координат, как в игре: рыск 0 — взгляд на север (+Z).
 
 use crate::render::look_dir;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
+
+/// Часть поворота мышью, которую игровая камера ещё не показала, в градусах.
+#[derive(Default)]
+pub struct MouseTurn(Vec2);
+
+impl MouseTurn {
+    pub fn push(&mut self, delta: Vec2, pitch: f32, pitch_limit: f32) {
+        self.0.x += delta.x;
+        // У края отбрасываем лишний ход сразу, чтобы обратное движение отзывалось сразу.
+        self.0.y = (pitch + self.0.y + delta.y).clamp(-pitch_limit, pitch_limit) - pitch;
+    }
+
+    pub fn advance(&mut self, dt: f32) -> Vec2 {
+        if self.0 == Vec2::ZERO || dt <= 0.0 {
+            return Vec2::ZERO;
+        }
+        // Короткое сглаживание отсчётов мыши (решение пользователя 09.12.2026).
+        // За 8 мс остаток уменьшается в e раз при любой частоте кадров.
+        let mut remaining = self.0 * (-dt / 0.008).exp();
+        if remaining.abs().max_element() < 0.001 {
+            remaining = Vec2::ZERO;
+        }
+        std::mem::replace(&mut self.0, remaining) - remaining
+    }
+}
 
 #[derive(Clone)]
 pub struct Camera {
@@ -61,5 +86,55 @@ impl Camera {
     pub fn turn(&mut self, dyaw: f32, dpitch: f32) {
         self.yaw = (self.yaw + dyaw).rem_euclid(360.0);
         self.pitch = (self.pitch + dpitch).clamp(-89.0, 89.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_turn_reaches_the_same_angle_with_different_frame_intervals() {
+        let requested = Vec2::new(11.0, -5.0);
+        let mut two_frames = MouseTurn::default();
+        let mut one_frame = MouseTurn::default();
+        two_frames.push(requested, 0.0, 80.0);
+        one_frame.push(requested, 0.0, 80.0);
+        let first = two_frames.advance(0.005);
+        assert!(first.x > 0.0 && first.x < requested.x);
+        let combined = first + two_frames.advance(0.009);
+        assert!(combined.abs_diff_eq(one_frame.advance(0.014), 0.00001));
+        assert!((combined + two_frames.advance(0.080)).abs_diff_eq(requested, 0.00001));
+        assert_eq!(two_frames.advance(0.005), Vec2::ZERO);
+    }
+
+    #[test]
+    fn mouse_turn_does_not_bank_input_at_the_pitch_limit() {
+        let mut turn = MouseTurn::default();
+        turn.push(Vec2::new(0.0, 30.0), 79.0, 80.0);
+        let pitch = 79.0 + turn.advance(0.005).y;
+        assert!(pitch > 79.0 && pitch < 80.0);
+        turn.push(Vec2::new(0.0, -2.0), pitch, 80.0);
+        let back = turn.advance(0.005).y;
+        assert!(back < 0.0);
+        assert!((pitch + back + turn.advance(0.080).y - 78.0).abs() < 0.00001);
+    }
+
+    #[test]
+    fn mouse_turn_smooths_125_hz_reports_at_180_fps() {
+        let mut turn = MouseTurn::default();
+        let ideal = 125.0 / 180.0;
+        let mut raw_error = 0.0;
+        let mut smoothed_error = 0.0;
+        for frame in 1..=180 {
+            let raw = (frame * 125 / 180 - (frame - 1) * 125 / 180) as f32;
+            turn.push(Vec2::new(raw, 0.0), 0.0, 80.0);
+            let smoothed = turn.advance(1.0 / 180.0).x;
+            if frame > 18 {
+                raw_error += (raw - ideal).powi(2);
+                smoothed_error += (smoothed - ideal).powi(2);
+            }
+        }
+        assert!(smoothed_error < raw_error * 0.25);
     }
 }

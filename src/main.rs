@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.9";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.10";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -79,6 +79,7 @@ mod video;
 mod ragdoll;
 mod loading;
 mod perf;
+mod frame_pacer;
 mod frame_profile;
 mod posteffects;
 mod camerashake;
@@ -112,7 +113,7 @@ const HELD_INPUT_MAX: usize = 512;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -764,7 +765,7 @@ fn main() -> Result<()> {
         out.meta("версия", RELEASE);
         out.meta("режим", "окно");
     }
-    let mut app = App { frame_trace, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -2006,6 +2007,7 @@ struct App {
     ui_mouse: bool,
     speed: f32,
     last: Instant,
+    pacing: frame_pacer::FramePacer,
     /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
     /// на процессоре с прошлого обновления заголовка.
     meter: (u32, f64, f64, Instant),
@@ -2257,6 +2259,9 @@ impl App {
         self.keys.clear();
         self.fire = false;
         self.buttons = [false; 3];
+        if let Some(drive) = self.state.as_mut().and_then(|s| s.drive.as_mut()) {
+            drive.clear_camera_turn();
+        }
     }
 
     /// Карта загружена (`CleanLevel`: `DiscardAllEvents`, `ResetAllImpulses(true)`): нажатое забывается, а ввод,
@@ -2867,7 +2872,7 @@ impl App {
     }
 
     fn capture(&mut self, on: bool) {
-        let Some(state) = &self.state else { return };
+        let Some(state) = &mut self.state else { return };
         if on == self.captured {
             return;
         }
@@ -2879,6 +2884,9 @@ impl App {
             }
         } else {
             let _ = state.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            if let Some(drive) = &mut state.drive {
+                drive.clear_camera_turn();
+            }
         }
         // Курсор рисует интерфейс сам (`default.cursor`), системный не нужен ни в каком режиме.
         state.window.set_cursor_visible(false);
@@ -3120,6 +3128,18 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Цикл окна ждёт срока кадра и может принимать мышь и клавиши в это время.
+        if let Some(state) = self.state.as_ref().filter(|_| self.video.is_none()) {
+            if let Some(at) = self.pacing.wake_at(self.frame_cap()).filter(|&at| Instant::now() < at) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                return;
+            }
+            state.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(out) = self.frame_trace.as_mut() {
@@ -3193,6 +3213,10 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn frame_cap(&self) -> Option<u32> {
+        self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused))
+    }
+
     /// Идёт сетевое сохранение (хост собирает сейвы гостей, мир стоит у всех).
     fn net_saving(&self) -> bool {
         self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
@@ -3448,7 +3472,8 @@ impl App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
+                let frame_cap = self.frame_cap();
+                let Some(now) = self.pacing.begin_frame(frame_cap) else { return };
                 // Части кадра до него — долгий кадр в `exm_perf.log` пишет, что в нём выросло (№146).
                 let parts_before = self.parts;
                 let prof_before = self.state.as_ref().and_then(|s| s.drive.as_ref()).map(|d| d.prof);
@@ -3727,7 +3752,6 @@ impl App {
                 // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
                 self.meter.0 += 1;
                 self.meter.1 += (updated - now).as_secs_f64();
-                let frame_cap = self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused));
                 let since = self.meter.3.elapsed().as_secs_f64();
                 if since >= 1.0 {
                     let (frames, game, draw, _) = self.meter;
@@ -3764,19 +3788,6 @@ impl App {
                         }
                     }
                 }
-                // Ограничитель кадров (issue #26): кадр дожидается своего срока от начала (`self.last`). Шаг мира идёт
-                // по настоящему времени (`update(dt)`), поэтому физика от предела не зависит — шагов на кадр больше.
-                if let Some(cap) = frame_cap {
-                    let until = self.last + std::time::Duration::from_secs_f64(1.0 / cap as f64);
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left > std::time::Duration::from_micros(1500) {
-                        std::thread::sleep(left - std::time::Duration::from_micros(1000));
-                    }
-                    while Instant::now() < until {
-                        std::hint::spin_loop();
-                    }
-                }
-                state.window.request_redraw();
             }
             _ => {}
         }
