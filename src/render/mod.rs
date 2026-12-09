@@ -227,13 +227,15 @@ impl Globals {
         let inv_broad = broad.recip();
         let inv_ground = ground.recip();
         let eye = self.camera[1] - self.fog_opts[1];
-        let range = self.params[3].max(1.0).recip();
+        // На «Ультра» дымка набирается ближе к камере. Плотность по-прежнему масштабируется дальностью погоды.
+        let strength = if self.fog_opts[0] >= 1.5 { 1.6 } else { 1.0 };
+        let density = self.params[3].max(1.0).recip() * strength;
         self.fog_layer_shape = [broad, ground, inv_broad, inv_ground];
         self.fog_layer_eye = [
             (-eye.max(-38.0) * inv_broad).exp(),
             (-eye.max(0.0) * inv_ground).exp(),
-            (1.05 + 0.17 * dusk) * range,
-            (0.32 + 0.25 * dusk) * range,
+            (1.05 + 0.17 * dusk) * density,
+            (0.32 + 0.25 * dusk) * density,
         ];
     }
 }
@@ -4814,13 +4816,13 @@ impl Renderer {
         let clear = 1.0 - 0.65 * self.inclement;
         let scatter = daylight * clear;
         self.globals.fog_opts[3] = scatter * low_sun_fog * low_sun_fog * (3.0 - 2.0 * low_sun_fog);
-        self.globals.update_fog_layers();
         // x — 0 оригинальный, 1 «Высокое», 2 «Ультра» (сетка воздуха, №210).
         self.globals.fog_opts[0] = match self.graphics.fog {
             crate::graphics::Fog::Original => 0.0,
             crate::graphics::Fog::Volumetric => 1.0,
             crate::graphics::Fog::Froxel => 2.0,
         };
+        self.globals.update_fog_layers();
         if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
             self.rebuild_globals_bind();
         }

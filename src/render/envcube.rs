@@ -206,8 +206,6 @@ impl EnvCube {
             let (fwd, up) = AXES[face];
             let vp = proj * Mat4::look_to_lh(center, fwd, up);
             let mut globals = scene.globals;
-            // Сетка воздуха (№210) снята с камеры кадра — здесь туман по формуле.
-            globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
             // Кадр объёмных облаков (№226) — тоже с камеры кадра: здесь облака плоские на куполе по их карте.
             if globals.vclouds[0] > 0.0 {
                 globals.vclouds[0] = 2.0;
@@ -229,6 +227,8 @@ impl EnvCube {
                 globals.params[2] = globals.params[2].min(far * 0.5);
             }
             globals.update_fog_layers();
+            // Плотность сохраняет качество кадра. Куб считает туман по формуле со своей камеры.
+            globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
             scene.queue.write_buffer(&self.globals[face], 0, bytemuck::bytes_of(&globals));
             let bind = binds[face].clone();
             let planes = side_planes(vp);
