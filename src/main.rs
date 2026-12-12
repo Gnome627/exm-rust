@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.16";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.2.17";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -766,7 +766,7 @@ fn main() -> Result<()> {
         out.meta("режим", "окно");
     }
     let perf_log = perf::Log::new(&game.root);
-    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, perf_log, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, perf_log, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1983,8 +1983,6 @@ struct App {
     buttons: [bool; 3],
     /// Настоящее время последнего кадра (для меню).
     frame_dt: f32,
-    /// Окно до мира главного меню: ролики запуска (№314).
-    boot: Option<Boot>,
     state: Option<State>,
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
@@ -2030,10 +2028,8 @@ struct App {
     /// Запуск — время в `exm_perf.log`.
     started: Instant,
     post_watch: PostWatch,
-    /// Идущий ролик (`m_playingVideo`): проигрыватель, поток звука, что делать по концу.
+    /// Идущий ролик (`m_playingVideo`): проигрыватель и поток звука.
     video: Option<Playing>,
-    /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
-    intro_num: usize,
     /// Консоль (`~` с `-console`).
     console: console::Console,
     /// Клавиши и мышь из очереди окна выбрасываются до следующего кадра: только что грузилась карта.
@@ -2042,21 +2038,19 @@ struct App {
     held_input: Vec<WindowEvent>,
 }
 
-/// Окно до мира главного меню (№314): ролики запуска и заставка рисуются своим проходом интерфейса, рендера
-/// карты ещё нет (`InitMedia` → ролики → `StartMainMenu`).
+/// Окно и графическое устройство до загрузки мира.
 struct Boot {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    ui: render::ui::UiPass,
 }
 
 impl Boot {
-    /// Показать спрайты прохода (без спрайтов — чёрный кадр).
-    fn present_ui(&mut self) {
-        // Ветка роликов `Resized` не разбирает: устаревшую поверхность (полный экран встал после создания) — заново.
+    /// Очистить окно перед показом заставки загрузки (№314).
+    fn clear_window(&mut self) {
+        // Полноэкранный режим может изменить размер окна после его создания.
         let size = self.window.inner_size();
         if size.width > 0 && size.height > 0 && (size.width, size.height) != (self.config.width, self.config.height) {
             (self.config.width, self.config.height) = (size.width, size.height);
@@ -2072,7 +2066,6 @@ impl Boot {
                 ..Default::default()
             });
         }
-        self.ui.draw(&self.device, &self.queue, &mut encoder, &view);
         self.queue.submit([encoder.finish()]);
         frame.present();
     }
@@ -2082,8 +2075,6 @@ impl Boot {
 struct Playing {
     video: video::Video,
     feed: Option<(u64, std::sync::Arc<std::sync::Mutex<sound::Feed>>)>,
-    /// Ролик запуска (`OnFinishIntroVideoPlaying`: следующий) или по просьбе (`OnFinishVideoPlaying`).
-    intro: bool,
 }
 
 /// Полный экран на разрешении `w`×`h` (`/r_videomode` оригинала — смена режима экрана): свой режим монитора с
@@ -2099,8 +2090,7 @@ fn fullscreen_mode(window: &Window, w: u32, h: u32) -> winit::window::Fullscreen
 }
 
 impl App {
-    /// `InitMedia`: окно, устройство, меню и звук. Мир меню — потом: ролики запуска (`OnFinishIntroVideoPlaying`),
-    /// по их концу `boot_world` (`StartMainMenu`).
+    /// `InitMedia`: окно, устройство, меню и звук перед загрузкой мира.
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Boot> {
         // Окно — по настройкам (`r_width`, `r_height`, `r_fullScreen`; полный экран — без рамки на
         // своём мониторе), а `--size` задаёт окно явно.
@@ -2156,17 +2146,15 @@ impl App {
         };
         surface.configure(&device, &config);
         // Окно сразу чёрное: до первого показанного кадра Windows рисует его белым (№314).
-        let ui = render::ui::UiPass::new(&device, &queue, format);
-        let mut boot = Boot { window, surface, config, device, queue, ui };
-        boot.present_ui();
+        let mut boot = Boot { window, surface, config, device, queue };
+        boot.clear_window();
         Ok(boot)
     }
 
-    /// `StartMainMenu` (по концу роликов запуска): мир карты под её заставкой, как `splash_load` при выходе в меню.
+    /// `StartMainMenu`: мир карты под её заставкой, как `splash_load` при выходе в меню.
     /// До №314 мир строился в `init` до первого кадра окна, и всё время загрузки на экране был белый прямоугольник.
-    #[inline(never)] // Сборка State занимает большой кадр стека, держим его отдельно от обработчиков окна и роликов.
-    fn boot_world(&mut self) {
-        let Some(boot) = self.boot.take() else { return };
+    #[inline(never)] // Отделяем кадр стека сборки State от обработчика окна.
+    fn boot_world(&mut self, boot: Boot) {
         match self.build_state(boot) {
             Ok(state) => {
                 state.window.request_redraw();
@@ -2174,7 +2162,6 @@ impl App {
                 self.state = Some(state);
             }
             Err(e) => {
-                // Цикла окна здесь нет (зовётся из конца ролика): выход сразу, как ошибка `init`.
                 eprintln!("запуск окна: {e:#}");
                 std::process::exit(1);
             }
@@ -2182,8 +2169,8 @@ impl App {
     }
 
     fn build_state(&mut self, boot: Boot) -> Result<State> {
-        let Boot { window, surface, mut config, device, queue, ui: _ } = boot;
-        // За ролики окно могло сменить размер (полный экран встаёт не сразу).
+        let Boot { window, surface, mut config, device, queue } = boot;
+        // Полноэкранный режим мог изменить размер окна при запуске.
         let size = window.inner_size();
         if (size.width.max(1), size.height.max(1)) != (config.width, config.height) {
             (config.width, config.height) = (size.width.max(1), size.height.max(1));
@@ -2236,9 +2223,8 @@ impl App {
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None, sim_job: None, sim_alpha: None })
     }
 
-    /// Окно: мира ещё нет — окно запуска.
     fn window(&self) -> Option<&Window> {
-        self.state.as_ref().map(|s| &*s.window).or(self.boot.as_ref().map(|b| &*b.window))
+        self.state.as_ref().map(|s| &*s.window)
     }
 
     /// Режим игры для раскладки (`GetCurGameMode`, номер в `input::MODES`): главное меню, катсцена, игра.
@@ -2628,7 +2614,7 @@ impl App {
                 // `MainMenuUI` (кнопка 600104): ролик `intro` из `config.cfg`.
                 ui::menu::Act::Intro => {
                     let file = self.game.config_str("intro").unwrap_or("").to_string();
-                    self.start_video(&file, false);
+                    self.start_video(&file);
                 }
                 ui::menu::Act::Save { folder, name } => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
@@ -2670,7 +2656,7 @@ impl App {
         self.audio_frame_inner(dt, &mut video_request);
         // Lua `PlayVideo(файл)` (`OnFinishVideoPlaying` по концу).
         if let Some(file) = video_request {
-            self.start_video(&file, false);
+            self.start_video(&file);
         }
     }
 
@@ -2758,8 +2744,8 @@ impl App {
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 
-    /// `StartPlayingVideo`: возвращает, удалось ли начать воспроизведение.
-    fn start_video(&mut self, file: &str, intro: bool) -> bool {
+    /// `StartPlayingVideo`: начать воспроизведение по запросу меню или скрипта.
+    fn start_video(&mut self, file: &str) {
         let file = file.trim();
         let opened = (!file.is_empty()).then(|| video::Video::open(&self.game.resolve(file)));
         match opened {
@@ -2773,38 +2759,21 @@ impl App {
                     a.sound.pause_all(true);
                 }
                 self.keys.clear();
-                self.video = Some(Playing { video: v, feed, intro });
-                return true;
+                self.video = Some(Playing { video: v, feed });
+                return;
             }
             Some(Err(e)) => eprintln!("ролик {file}: {e:#}"),
             None => {}
         }
         self.video_finished();
-        false
     }
 
-    /// Ролик кончился: ролики запуска — следующий (`OnFinishIntroVideoPlaying`), прочие — `OnFinishVideoPlaying`
-    /// (звук снова идёт).
+    /// `OnFinishVideoPlaying`: вернуть звук игры.
     fn video_finished(&mut self) {
         if let Some(a) = self.audio.as_mut() {
             a.video = false;
             a.sound.pause_all(!self.focused);
         }
-    }
-
-    /// `OnFinishIntroVideoPlaying`: при `autoPlayVideo` — `video00…video03` по очереди, потом главное меню.
-    fn next_intro_video(&mut self) {
-        let auto = self.game.config_str("autoPlayVideo").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-        // Пустые и недоступные ролики пропускаются без повторного входа в обработчик до загрузки мира.
-        while auto && self.intro_num < 4 {
-            let file = self.game.config_str(&format!("video{:02}", self.intro_num)).unwrap_or("").to_string();
-            self.intro_num += 1;
-            if self.start_video(&file, true) {
-                return;
-            }
-        }
-        // `StartMainMenu`.
-        self.boot_world();
     }
 
     /// Кадр ролика (`Application::OneFrame` → `mVideoPlayer::Update`): игра стоит, кадр — во весь экран.
@@ -2829,13 +2798,6 @@ impl App {
                 state.renderer.render(&view, &state.camera);
                 out.present();
             }
-        } else if let Some(boot) = self.boot.as_mut() {
-            // Ролики запуска: мира и рендера карты ещё нет.
-            if let Some((w, h, f)) = frame {
-                boot.ui.video_frame(&boot.device, &boot.queue, w, h, &f);
-            }
-            boot.ui.video_sprites();
-            boot.present_ui();
         }
         if !going {
             self.stop_video();
@@ -2850,9 +2812,6 @@ impl App {
             a.sound.stop(ch);
         }
         self.video_finished();
-        if p.intro {
-            self.next_intro_video();
-        }
     }
 
     fn focus_changed(&mut self, focused: bool) {
@@ -3161,14 +3120,9 @@ impl ApplicationHandler for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_none() && self.boot.is_none() {
+        if self.state.is_none() {
             match self.init(event_loop) {
-                Ok(boot) => {
-                    self.boot = Some(boot);
-                    self.last = Instant::now();
-                    // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`), по их концу — мир меню.
-                    self.next_intro_video();
-                }
+                Ok(boot) => self.boot_world(boot),
                 Err(e) => {
                     eprintln!("запуск окна: {e:#}");
                     event_loop.exit();
