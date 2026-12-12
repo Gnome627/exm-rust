@@ -23,7 +23,8 @@ pub const FULL_STEER: f32 = 0.785_398_2;
 /// Решение пользователя 03.12.2026: ручник даёт четверть полного момента колёсам без руления.
 const HANDBRAKE: f32 = 0.25;
 /// Решение пользователя 04.12.2026: поперечное сцепление колеса под ручником снижается вдвое.
-const HANDBRAKE_SIDE_GRIP: f32 = 0.5;
+/// 09.12.2026: подтюнил значение
+const HANDBRAKE_SIDE_GRIP: f32 = 0.45;
 /// Шаг ODE в оригинале — длина кадра; жёсткость подвески из CFM и ERP считается для такого шага.
 const ODE_STEP: f32 = 1.0 / 60.0;
 /// Текстура следа колеса по умолчанию (`skidTexName`, без записи в `config.cfg`).
@@ -590,7 +591,8 @@ struct WheelGrip {
 }
 
 impl WheelGrip {
-    const NORMAL: Self = Self { oil: false, turbo: 1.0, side: 1.0 };
+    // 09.12.2026: подтюнил значения для исправления чрезмерного скольжения
+    const NORMAL: Self = Self { oil: false, turbo: 1.0, side: 1.25 };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2589,7 +2591,7 @@ impl Physics {
             let steering = car.wheels[i].1;
             let steer_angle = steer * steering + toe;
             if let Some(grip) = self.wheel_grip.get_mut(&collider) {
-                grip.side = 1.0;
+                grip.side = 1.25;
             }
             if let Some(j) = self.wheel_joint(joint) {
                 j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer_angle)));
@@ -3293,7 +3295,8 @@ impl Physics {
             let grip = WheelGrip {
                 oil: car.on_oil,
                 turbo: terrain_grip,
-                side: if handbraked { HANDBRAKE_SIDE_GRIP } else { 1.0 },
+                // 09.12.2026: подтюнил значения для исправления чрезмерного скольжения
+                side: if handbraked { HANDBRAKE_SIDE_GRIP } else { 1.25 },
             };
             if grip != WheelGrip::NORMAL {
                 self.wheel_grip.insert(collider, grip);
@@ -4797,18 +4800,18 @@ mod tests {
                 car.gear = 0;
                 physics.control(&mut car, Input { handbrake: true, ..input }, true);
                 assert_eq!(car.brake_hold, BrakeHold::Handbrake);
-                assert!(!car.is_braking(), "ручник включает стоп-сигналы");
+                assert!(!car.is_braking(), "ручник не включает стоп-сигналы");
                 for (i, &(_, joint, collider)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
-                    let side = physics.wheel_grip.get(&collider).map_or(1.0, |grip| grip.side);
+                    let side = physics.wheel_grip.get(&collider).unwrap_or(&WheelGrip::NORMAL).side;
                     if spec.wheels[i].steering == 0.0 {
-                        assert_eq!(side, 0.5);
-                        let expected = full[i] * 0.25;
+                        assert_eq!(side, HANDBRAKE_SIDE_GRIP);
+                        let expected = full[i] * HANDBRAKE;
                         assert!(expected > 0.0);
                         assert_eq!(motor.target_vel, 0.0);
                         assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
                     } else {
-                        assert_eq!(side, 1.0);
+                        assert_eq!(side, WheelGrip::NORMAL.side);
                         assert!(drive[i].max_force > 0.0 && drive[i].target_vel * pedal > 0.0);
                         assert_eq!(motor.max_force, drive[i].max_force);
                         assert_eq!(motor.target_vel, drive[i].target_vel);

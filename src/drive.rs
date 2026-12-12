@@ -21,7 +21,7 @@ use crate::zones;
 use crate::script::{Message, MsgParam, Notice, Script, Shared};
 use crate::world::{self, Command, Kind};
 use std::collections::HashSet;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
@@ -2946,6 +2946,7 @@ pub struct Drive {
     camera_radius: f32,
     pub orbit_yaw: f32,
     pub orbit_pitch: f32,
+    mouse_turn: crate::camera::MouseTurn,
     /// Режим камеры (`m_player.m_cameraMode`): за машиной, с бампера, свободная; у бамперной —
     /// место и поворот, догоняющие машину; у свободной — место, поворот и куда её ведут стрелки
     /// (`m_flyCamMove`, в осях взгляда).
@@ -3320,6 +3321,7 @@ impl Drive {
             spawned_cars: 0,
             orbit_yaw: forward.x.atan2(forward.z).to_degrees(),
             orbit_pitch: -12.0,
+            mouse_turn: crate::camera::MouseTurn::default(),
             rho: distance,
             desired: distance,
             god: false,
@@ -12146,6 +12148,7 @@ impl Drive {
         self.physics.place_car(body, Vec3::new(spot.x, level.terrain.height(spot.x, spot.z) + 50.0, spot.z), Some(Quat::from_rotation_y(yaw)));
         self.put_on_ground(level, 0, spot);
         let pos = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        self.clear_camera_turn();
         self.orbit_yaw = yaw.to_degrees();
         self.look_from = pos;
         self.aim = pos + dir * 300.0;
@@ -12570,6 +12573,7 @@ impl Drive {
     fn follow_first_vehicle(&mut self) {
         let forward = self.physics.car_transform(&self.player.car).z_axis;
         let distance = CAMERA_DISTANCE.min(self.player.camera.1);
+        self.clear_camera_turn();
         self.camera_mode = CameraMode::Follow;
         self.orbit_yaw = forward.x.atan2(forward.z).to_degrees();
         self.orbit_pitch = -12.0;
@@ -12721,6 +12725,7 @@ impl Drive {
         if self.player.prototype.is_empty() || !game.config_str("g_switchCameraAllow").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")) {
             return;
         }
+        self.clear_camera_turn();
         self.camera_mode = match self.camera_mode {
             CameraMode::Follow => {
                 self.bumper = None;
@@ -12737,17 +12742,16 @@ impl Drive {
 
     pub fn turn_camera(&mut self, dx: f32, dy: f32) {
         // Бамперную камеру мышь не вращает, свободную — вращает сама по себе.
-        match self.camera_mode {
+        let (pitch, limit) = match self.camera_mode {
             CameraMode::Bumper => return,
-            CameraMode::Fly => {
-                self.fly.1 = (self.fly.1 + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
-                self.fly.2 = (self.fly.2 - dy * MOUSE_SENSITIVITY).clamp(-89.0, 89.0);
-                return;
-            }
-            CameraMode::Follow => {}
-        }
-        self.orbit_yaw = (self.orbit_yaw + dx * MOUSE_SENSITIVITY).rem_euclid(360.0);
-        self.orbit_pitch = (self.orbit_pitch - dy * MOUSE_SENSITIVITY).clamp(-FOLLOW_PITCH_LIMIT, FOLLOW_PITCH_LIMIT);
+            CameraMode::Fly => (self.fly.2, 89.0),
+            CameraMode::Follow => (self.orbit_pitch, FOLLOW_PITCH_LIMIT),
+        };
+        self.mouse_turn.push(Vec2::new(dx, -dy) * MOUSE_SENSITIVITY, pitch, limit);
+    }
+
+    pub fn clear_camera_turn(&mut self) {
+        self.mouse_turn = crate::camera::MouseTurn::default();
     }
 
     pub fn zoom_camera(&mut self, steps: f32) {
@@ -12781,7 +12785,17 @@ impl Drive {
     pub fn chase(&mut self, dt: f32, level: &Level) -> (Vec3, Vec3) {
         // Катсцена ведёт камеру (или держит её на месте, пока ролик не начался).
         if let Some(view) = self.cinematic_camera() {
+            self.clear_camera_turn();
             return view;
+        }
+        let delta = self.mouse_turn.advance(dt);
+        if delta != Vec2::ZERO {
+            let (yaw, pitch, limit) = match self.camera_mode {
+                CameraMode::Fly => (&mut self.fly.1, &mut self.fly.2, 89.0),
+                _ => (&mut self.orbit_yaw, &mut self.orbit_pitch, FOLLOW_PITCH_LIMIT),
+            };
+            *yaw = (*yaw + delta.x).rem_euclid(360.0);
+            *pitch = (*pitch + delta.y).clamp(-limit, limit);
         }
         let (pos, target) = self.game_camera(dt, level);
         // Катсцена начинается с той камеры, что была (`m_curCamera`).
@@ -12834,6 +12848,9 @@ impl Drive {
         }
         self.camera_up = Vec3::Y;
         self.camera_zoom = 1.0;
+        if angle.is_some() || (self.camera_mode == CameraMode::Follow && (behind || to.is_some())) {
+            self.clear_camera_turn();
+        }
         if let Some(angle) = angle { self.orbit_yaw = (-angle).rem_euclid(360.0); }
         if self.camera_mode == CameraMode::Follow {
             let car = self.physics.car_transform(&self.player.car);

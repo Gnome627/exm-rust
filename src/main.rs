@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.3.0";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.4.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -79,6 +79,7 @@ mod video;
 mod ragdoll;
 mod loading;
 mod perf;
+mod frame_pacer;
 mod frame_profile;
 mod posteffects;
 mod camerashake;
@@ -112,7 +113,7 @@ const HELD_INPUT_MAX: usize = 512;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -764,7 +765,8 @@ fn main() -> Result<()> {
         out.meta("версия", RELEASE);
         out.meta("режим", "окно");
     }
-    let mut app = App { frame_trace, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, boot: None, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, intro_num: 0, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let perf_log = perf::Log::new(&game.root);
+    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, perf_log, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1981,8 +1983,6 @@ struct App {
     buttons: [bool; 3],
     /// Настоящее время последнего кадра (для меню).
     frame_dt: f32,
-    /// Окно до мира главного меню: ролики запуска (№314).
-    boot: Option<Boot>,
     state: Option<State>,
     keys: HashSet<KeyCode>,
     /// Где курсор в окне, точки.
@@ -2006,17 +2006,19 @@ struct App {
     ui_mouse: bool,
     speed: f32,
     last: Instant,
+    pacing: frame_pacer::FramePacer,
     /// Замер для заголовка окна: кадры, время игры (физика, скрипты) и подготовки отрисовки
     /// на процессоре с прошлого обновления заголовка.
     meter: (u32, f64, f64, Instant),
-    /// Худшая работа кадра (игра и отрисовка, без ожидания монитора) с прошлого обновления заголовка, мс.
+    /// Худшая работа кадра (игра и отрисовка, без ожидания монитора) за интервал журнала, мс.
     worst_frame: f64,
-    /// Разбивка «игры» кадра для `exm_perf.log` с прошлого обновления заголовка: сеть, ход мира, синхронизация с
+    /// Разбивка «игры» кадра за интервал журнала: сеть, ход мира, синхронизация с
     /// рендером, звук, меню и консоль (с); раз в `DIAG_EVERY` — части шага и счётчики (`diag_line`).
     parts: [f64; 5],
     diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
     draw_diag: ([f64; render::RENDER_PARTS], u64),
     frame_trace: Option<frame_profile::Trace>,
+    perf_log: perf::Log,
     /// Сумма ожидания поверхности, максимум ожидания и сумма времени показа за интервал журнала, в мс.
     surface_diag: [f64; 3],
     /// Звук и музыка (только в окне).
@@ -2026,10 +2028,8 @@ struct App {
     /// Запуск — время в `exm_perf.log`.
     started: Instant,
     post_watch: PostWatch,
-    /// Идущий ролик (`m_playingVideo`): проигрыватель, поток звука, что делать по концу.
+    /// Идущий ролик (`m_playingVideo`): проигрыватель и поток звука.
     video: Option<Playing>,
-    /// Ролики запуска (`video00…video03` при `autoPlayVideo`): следующий номер (`videoNum`).
-    intro_num: usize,
     /// Консоль (`~` с `-console`).
     console: console::Console,
     /// Клавиши и мышь из очереди окна выбрасываются до следующего кадра: только что грузилась карта.
@@ -2038,21 +2038,19 @@ struct App {
     held_input: Vec<WindowEvent>,
 }
 
-/// Окно до мира главного меню (№314): ролики запуска и заставка рисуются своим проходом интерфейса, рендера
-/// карты ещё нет (`InitMedia` → ролики → `StartMainMenu`).
+/// Окно и графическое устройство до загрузки мира.
 struct Boot {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    ui: render::ui::UiPass,
 }
 
 impl Boot {
-    /// Показать спрайты прохода (без спрайтов — чёрный кадр).
-    fn present_ui(&mut self) {
-        // Ветка роликов `Resized` не разбирает: устаревшую поверхность (полный экран встал после создания) — заново.
+    /// Очистить окно перед показом заставки загрузки (№314).
+    fn clear_window(&mut self) {
+        // Полноэкранный режим может изменить размер окна после его создания.
         let size = self.window.inner_size();
         if size.width > 0 && size.height > 0 && (size.width, size.height) != (self.config.width, self.config.height) {
             (self.config.width, self.config.height) = (size.width, size.height);
@@ -2068,7 +2066,6 @@ impl Boot {
                 ..Default::default()
             });
         }
-        self.ui.draw(&self.device, &self.queue, &mut encoder, &view);
         self.queue.submit([encoder.finish()]);
         frame.present();
     }
@@ -2078,8 +2075,6 @@ impl Boot {
 struct Playing {
     video: video::Video,
     feed: Option<(u64, std::sync::Arc<std::sync::Mutex<sound::Feed>>)>,
-    /// Ролик запуска (`OnFinishIntroVideoPlaying`: следующий) или по просьбе (`OnFinishVideoPlaying`).
-    intro: bool,
 }
 
 /// Полный экран на разрешении `w`×`h` (`/r_videomode` оригинала — смена режима экрана): свой режим монитора с
@@ -2095,8 +2090,7 @@ fn fullscreen_mode(window: &Window, w: u32, h: u32) -> winit::window::Fullscreen
 }
 
 impl App {
-    /// `InitMedia`: окно, устройство, меню и звук. Мир меню — потом: ролики запуска (`OnFinishIntroVideoPlaying`),
-    /// по их концу `boot_world` (`StartMainMenu`).
+    /// `InitMedia`: окно, устройство, меню и звук перед загрузкой мира.
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Boot> {
         // Окно — по настройкам (`r_width`, `r_height`, `r_fullScreen`; полный экран — без рамки на
         // своём мониторе), а `--size` задаёт окно явно.
@@ -2135,7 +2129,7 @@ impl App {
             out.meta("адаптер", &format!("{info:?}"));
             out.gpu_features(device.features());
         }
-        perf_log(&self.game.root, &format!("{RELEASE}, видеоадаптер {} ({:?}), драйвер {} {}", info.name, info.backend, info.driver, info.driver_info));
+        self.perf_log.write(format!("{RELEASE}, видеоадаптер {} ({:?}), драйвер {} {}", info.name, info.backend, info.driver, info.driver_info));
         let caps = surface.get_capabilities(&adapter);
         // Цвет считается в гамма-пространстве, поэтому нужна поверхность без sRGB-преобразования.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
@@ -2152,17 +2146,15 @@ impl App {
         };
         surface.configure(&device, &config);
         // Окно сразу чёрное: до первого показанного кадра Windows рисует его белым (№314).
-        let ui = render::ui::UiPass::new(&device, &queue, format);
-        let mut boot = Boot { window, surface, config, device, queue, ui };
-        boot.present_ui();
+        let mut boot = Boot { window, surface, config, device, queue };
+        boot.clear_window();
         Ok(boot)
     }
 
-    /// `StartMainMenu` (по концу роликов запуска): мир карты под её заставкой, как `splash_load` при выходе в меню.
+    /// `StartMainMenu`: мир карты под её заставкой, как `splash_load` при выходе в меню.
     /// До №314 мир строился в `init` до первого кадра окна, и всё время загрузки на экране был белый прямоугольник.
-    #[inline(never)] // Сборка State занимает большой кадр стека, держим его отдельно от обработчиков окна и роликов.
-    fn boot_world(&mut self) {
-        let Some(boot) = self.boot.take() else { return };
+    #[inline(never)] // Отделяем кадр стека сборки State от обработчика окна.
+    fn boot_world(&mut self, boot: Boot) {
         match self.build_state(boot) {
             Ok(state) => {
                 state.window.request_redraw();
@@ -2170,7 +2162,6 @@ impl App {
                 self.state = Some(state);
             }
             Err(e) => {
-                // Цикла окна здесь нет (зовётся из конца ролика): выход сразу, как ошибка `init`.
                 eprintln!("запуск окна: {e:#}");
                 std::process::exit(1);
             }
@@ -2178,8 +2169,8 @@ impl App {
     }
 
     fn build_state(&mut self, boot: Boot) -> Result<State> {
-        let Boot { window, surface, mut config, device, queue, ui: _ } = boot;
-        // За ролики окно могло сменить размер (полный экран встаёт не сразу).
+        let Boot { window, surface, mut config, device, queue } = boot;
+        // Полноэкранный режим мог изменить размер окна при запуске.
         let size = window.inner_size();
         if (size.width.max(1), size.height.max(1)) != (config.width, config.height) {
             (config.width, config.height) = (size.width.max(1), size.height.max(1));
@@ -2232,9 +2223,8 @@ impl App {
         Ok(State { window, surface, config, renderer, camera, drive, hud, free, pending: 0.0, anim_ms: 0.0, loading: None, restart: None, load_save: None, sim_job: None, sim_alpha: None })
     }
 
-    /// Окно: мира ещё нет — окно запуска.
     fn window(&self) -> Option<&Window> {
-        self.state.as_ref().map(|s| &*s.window).or(self.boot.as_ref().map(|b| &*b.window))
+        self.state.as_ref().map(|s| &*s.window)
     }
 
     /// Режим игры для раскладки (`GetCurGameMode`, номер в `input::MODES`): главное меню, катсцена, игра.
@@ -2257,6 +2247,9 @@ impl App {
         self.keys.clear();
         self.fire = false;
         self.buttons = [false; 3];
+        if let Some(drive) = self.state.as_mut().and_then(|s| s.drive.as_mut()) {
+            drive.clear_camera_turn();
+        }
     }
 
     /// Карта загружена (`CleanLevel`: `DiscardAllEvents`, `ResetAllImpulses(true)`): нажатое забывается, а ввод,
@@ -2621,7 +2614,7 @@ impl App {
                 // `MainMenuUI` (кнопка 600104): ролик `intro` из `config.cfg`.
                 ui::menu::Act::Intro => {
                     let file = self.game.config_str("intro").unwrap_or("").to_string();
-                    self.start_video(&file, false);
+                    self.start_video(&file);
                 }
                 ui::menu::Act::Save { folder, name } => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
@@ -2663,7 +2656,7 @@ impl App {
         self.audio_frame_inner(dt, &mut video_request);
         // Lua `PlayVideo(файл)` (`OnFinishVideoPlaying` по концу).
         if let Some(file) = video_request {
-            self.start_video(&file, false);
+            self.start_video(&file);
         }
     }
 
@@ -2751,8 +2744,8 @@ impl App {
         audio.frame(dt, (cam.pos, cam.forward(), cam.up), paused, !self.focused);
     }
 
-    /// `StartPlayingVideo`: возвращает, удалось ли начать воспроизведение.
-    fn start_video(&mut self, file: &str, intro: bool) -> bool {
+    /// `StartPlayingVideo`: начать воспроизведение по запросу меню или скрипта.
+    fn start_video(&mut self, file: &str) {
         let file = file.trim();
         let opened = (!file.is_empty()).then(|| video::Video::open(&self.game.resolve(file)));
         match opened {
@@ -2766,38 +2759,21 @@ impl App {
                     a.sound.pause_all(true);
                 }
                 self.keys.clear();
-                self.video = Some(Playing { video: v, feed, intro });
-                return true;
+                self.video = Some(Playing { video: v, feed });
+                return;
             }
             Some(Err(e)) => eprintln!("ролик {file}: {e:#}"),
             None => {}
         }
         self.video_finished();
-        false
     }
 
-    /// Ролик кончился: ролики запуска — следующий (`OnFinishIntroVideoPlaying`), прочие — `OnFinishVideoPlaying`
-    /// (звук снова идёт).
+    /// `OnFinishVideoPlaying`: вернуть звук игры.
     fn video_finished(&mut self) {
         if let Some(a) = self.audio.as_mut() {
             a.video = false;
             a.sound.pause_all(!self.focused);
         }
-    }
-
-    /// `OnFinishIntroVideoPlaying`: при `autoPlayVideo` — `video00…video03` по очереди, потом главное меню.
-    fn next_intro_video(&mut self) {
-        let auto = self.game.config_str("autoPlayVideo").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
-        // Пустые и недоступные ролики пропускаются без повторного входа в обработчик до загрузки мира.
-        while auto && self.intro_num < 4 {
-            let file = self.game.config_str(&format!("video{:02}", self.intro_num)).unwrap_or("").to_string();
-            self.intro_num += 1;
-            if self.start_video(&file, true) {
-                return;
-            }
-        }
-        // `StartMainMenu`.
-        self.boot_world();
     }
 
     /// Кадр ролика (`Application::OneFrame` → `mVideoPlayer::Update`): игра стоит, кадр — во весь экран.
@@ -2822,13 +2798,6 @@ impl App {
                 state.renderer.render(&view, &state.camera);
                 out.present();
             }
-        } else if let Some(boot) = self.boot.as_mut() {
-            // Ролики запуска: мира и рендера карты ещё нет.
-            if let Some((w, h, f)) = frame {
-                boot.ui.video_frame(&boot.device, &boot.queue, w, h, &f);
-            }
-            boot.ui.video_sprites();
-            boot.present_ui();
         }
         if !going {
             self.stop_video();
@@ -2843,9 +2812,6 @@ impl App {
             a.sound.stop(ch);
         }
         self.video_finished();
-        if p.intro {
-            self.next_intro_video();
-        }
     }
 
     fn focus_changed(&mut self, focused: bool) {
@@ -2867,7 +2833,7 @@ impl App {
     }
 
     fn capture(&mut self, on: bool) {
-        let Some(state) = &self.state else { return };
+        let Some(state) = &mut self.state else { return };
         if on == self.captured {
             return;
         }
@@ -2879,6 +2845,9 @@ impl App {
             }
         } else {
             let _ = state.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            if let Some(drive) = &mut state.drive {
+                drive.clear_camera_turn();
+            }
         }
         // Курсор рисует интерфейс сам (`default.cursor`), системный не нужен ни в каком режиме.
         state.window.set_cursor_visible(false);
@@ -3120,6 +3089,18 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Цикл окна ждёт срока кадра и может принимать мышь и клавиши в это время.
+        if let Some(state) = self.state.as_ref().filter(|_| self.video.is_none()) {
+            if let Some(at) = self.pacing.wake_at(self.frame_cap()).filter(|&at| Instant::now() < at) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                return;
+            }
+            state.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(out) = self.frame_trace.as_mut() {
@@ -3130,22 +3111,18 @@ impl ApplicationHandler for App {
                 }
             }
             if let Err(e) = out.flush() {
-                perf_log(&self.game.root, &format!("EXM_FRAME_TRACE: {e}"));
+                self.perf_log.write(format!("EXM_FRAME_TRACE: {e}"));
             }
         }
         self.net_leave();
+        self.perf_log.finish();
         quit_now(self.state.as_ref().map(|s| &*s.window));
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_none() && self.boot.is_none() {
+        if self.state.is_none() {
             match self.init(event_loop) {
-                Ok(boot) => {
-                    self.boot = Some(boot);
-                    self.last = Instant::now();
-                    // Ролики запуска (`OnFinishIntroVideoPlaying` после `Init`), по их концу — мир меню.
-                    self.next_intro_video();
-                }
+                Ok(boot) => self.boot_world(boot),
                 Err(e) => {
                     eprintln!("запуск окна: {e:#}");
                     event_loop.exit();
@@ -3193,6 +3170,10 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn frame_cap(&self) -> Option<u32> {
+        self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused))
+    }
+
     /// Идёт сетевое сохранение (хост собирает сейвы гостей, мир стоит у всех).
     fn net_saving(&self) -> bool {
         self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
@@ -3448,13 +3429,15 @@ impl App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
+                let frame_cap = self.frame_cap();
+                let Some(now) = self.pacing.begin_frame(frame_cap) else { return };
                 // Части кадра до него — долгий кадр в `exm_perf.log` пишет, что в нём выросло (№146).
                 let parts_before = self.parts;
                 let prof_before = self.state.as_ref().and_then(|s| s.drive.as_ref()).map(|d| d.prof);
                 let trace_before = self.frame_trace.as_ref().and_then(|_| self.state.as_ref()).map(|s| {
                     frame_profile::CpuParts::snapshot(&s.renderer, s.drive.as_ref())
                 });
+                let mut trace_frame = None;
                 let interval = now - self.last;
                 let dt = interval.as_secs_f32().min(0.1);
                 self.last = now;
@@ -3653,7 +3636,7 @@ impl App {
                         let blur_view = !state.free && !state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open());
                         post_frame(&mut state.renderer, &state.camera, state.drive.as_mut(), menu_film, blur_view, &mut self.post_watch, self.started.elapsed().as_millis() as u32);
                         let before_draw = state.renderer.prof;
-                        let trace_frame = self.frame_trace.as_mut().map(|out| {
+                        trace_frame = self.frame_trace.as_mut().map(|out| {
                             out.begin(&self.level.name, (state.config.width, state.config.height), state.renderer.graphics)
                         });
                         let gpu_marked = trace_frame.is_some_and(|id| state.renderer.gpu_timer.as_mut().is_some_and(|t| t.begin_frame(id)));
@@ -3685,7 +3668,7 @@ impl App {
                                 (Some(d), Some(was)) => drive::PROF_NAMES.iter().zip(d.prof.iter().zip(was)).map(|(n, (a, b))| (n, (a - b) * 1000.0)).filter(|(_, ms)| *ms >= 1.0).map(|(n, ms)| format!("{n} {ms:.1}")).collect(),
                                 _ => Vec::new(),
                             };
-                            perf_log(&self.game.root, &format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1} [{}; шаги: {}], отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), p.join(", "), steps.join(", "), draw * 1000.0));
+                            self.perf_log.write(format!("{:8.1} с   долгий кадр {work:.1} мс (игра {game_ms:.1} [{}; шаги: {}], отрисовка {:.1}; с диска {disk_ms:.1} мс: {disk})", self.started.elapsed().as_secs_f64(), p.join(", "), steps.join(", "), draw * 1000.0));
                         }
                         let present_started = Instant::now();
                         frame.present();
@@ -3724,10 +3707,9 @@ impl App {
                     self.parts[1] += world;
                     state.sim_alpha = drive.physics.render_alpha.take();
                 }
-                // Раз в секунду — частота кадров и куда уходит кадр, в заголовок окна.
+                // Раз в секунду — частота кадров и куда уходит кадр, в журнал и в видимый заголовок.
                 self.meter.0 += 1;
                 self.meter.1 += (updated - now).as_secs_f64();
-                let frame_cap = self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused));
                 let since = self.meter.3.elapsed().as_secs_f64();
                 if since >= 1.0 {
                     let (frames, game, draw, _) = self.meter;
@@ -3742,41 +3724,37 @@ impl App {
                         self.worst_frame
                     );
                     self.worst_frame = 0.0;
-                    state.window.set_title(&line);
-                    // То же — в `exm_perf.log` в корне игры (в полноэкранном режиме заголовка не видно): время от запуска,
-                    // фокус окна.
+                    let title_started = Instant::now();
+                    let title_ms = if state.window.fullscreen().is_none() {
+                        state.window.set_title(&line);
+                        title_started.elapsed().as_secs_f64() * 1000.0
+                    } else {
+                        0.0
+                    };
+                    let log_started = Instant::now();
                     let p = self.parts.map(|t| t / n * 1000.0);
                     let [acquire, acquire_max, present] = std::mem::take(&mut self.surface_diag);
                     let cap = frame_cap.map_or_else(|| "выкл".into(), |fps| fps.to_string());
-                    perf_log(&self.game.root, &format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}] [поверхность {:.2} мс, максимум {acquire_max:.2}, показ {:.2} мс; {}×{}, {:?}, лимит {cap}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4], acquire / n, present / n, state.config.width, state.config.height, state.config.present_mode));
+                    self.perf_log.write(format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}] [поверхность {:.2} мс, максимум {acquire_max:.2}, показ {:.2} мс; {}×{}, {:?}, лимит {cap}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4], acquire / n, present / n, state.config.width, state.config.height, state.config.present_mode));
                     self.meter = (0, 0.0, 0.0, Instant::now());
                     self.parts = [0.0; 5];
                     if self.diag.0.elapsed() >= DIAG_EVERY {
                         if let Some(d) = state.drive.as_ref() {
                             let line = diag_line(&mut self.diag, d, self.audio.as_ref());
-                            perf_log(&self.game.root, &format!("{:8.1} с   {line}", self.started.elapsed().as_secs_f64()));
+                            self.perf_log.write(format!("{:8.1} с   {line}", self.started.elapsed().as_secs_f64()));
                             let n = self.draw_diag.1.max(1) as f64;
                             let parts = render::RENDER_NAMES.iter().zip(self.draw_diag.0).map(|(name, ms)| format!("{name} {:.3}", ms / n)).collect::<Vec<_>>().join(", ");
                             let (nodes, particles) = state.renderer.particles.count();
-                            perf_log(&self.game.root, &format!("{:8.1} с   отрисовка, мс/кадр ({n:.0} кадров): {parts}; частицы: узлов {nodes}, частиц {particles}; камера {:?}, взгляд {:?}", self.started.elapsed().as_secs_f64(), state.camera.pos, state.camera.forward()));
-                            perf_log(&self.game.root, &format!("{:8.1} с   {}", self.started.elapsed().as_secs_f64(), state.renderer.particle_diag()));
+                            self.perf_log.write(format!("{:8.1} с   отрисовка, мс/кадр ({n:.0} кадров): {parts}; частицы: узлов {nodes}, частиц {particles}; камера {:?}, взгляд {:?}", self.started.elapsed().as_secs_f64(), state.camera.pos, state.camera.forward()));
+                            self.perf_log.write(format!("{:8.1} с   {}", self.started.elapsed().as_secs_f64(), state.renderer.particle_diag()));
                             self.draw_diag = ([0.0; render::RENDER_PARTS], 0);
                         }
                     }
-                }
-                // Ограничитель кадров (issue #26): кадр дожидается своего срока от начала (`self.last`). Шаг мира идёт
-                // по настоящему времени (`update(dt)`), поэтому физика от предела не зависит — шагов на кадр больше.
-                if let Some(cap) = frame_cap {
-                    let until = self.last + std::time::Duration::from_secs_f64(1.0 / cap as f64);
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left > std::time::Duration::from_micros(1500) {
-                        std::thread::sleep(left - std::time::Duration::from_micros(1000));
-                    }
-                    while Instant::now() < until {
-                        std::hint::spin_loop();
+                    if let (Some(out), Some(id)) = (self.frame_trace.as_mut(), trace_frame) {
+                        out.values(id, "window_ms", [("заголовок окна", title_ms),
+                            ("подготовка журнала", log_started.elapsed().as_secs_f64() * 1000.0)]);
                     }
                 }
-                state.window.request_redraw();
             }
             _ => {}
         }
@@ -3818,19 +3796,6 @@ fn diag_line(diag: &mut (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PA
     let sync: Vec<String> = drive::SYNC_NAMES.iter().zip(drive.sync_prof.iter().zip(diag.2)).map(|(name, (&t, was))| format!("{name} {:.2}", since(t, was) / steps * 1000.0)).filter(|s| !s.ends_with(" 0.00")).collect();
     *diag = (Instant::now(), drive.prof, drive.sync_prof);
     format!("шаг, мс: {}; синхронизация: {}; {}; {}; звук: {}", parts.join(", "), sync.join(", "), drive.diag_counts(), drive.physics.counters(), audio.map_or(String::new(), |a| a.diag()))
-}
-
-/// Строка в `exm_perf.log` в корне игры (файл начинается заново при каждом запуске).
-fn perf_log(root: &std::path::Path, line: &str) {
-    use std::io::Write;
-    static FRESH: std::sync::Once = std::sync::Once::new();
-    let path = root.join("exm_perf.log");
-    FRESH.call_once(|| {
-        let _ = std::fs::write(&path, "");
-    });
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
-    }
 }
 
 /// Сводка по скриптам: что загрузилось, где ошибки, каких функций движка не хватает. Скрипты

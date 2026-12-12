@@ -768,9 +768,7 @@ impl LightPass {
                     // Дальше полной длины шара ни отрезок интеграла, ни точка ослабления не меняются.
                     headlight_far = headlight_far.max(pos.distance(eye) + light.pos[3]);
                 }
-                if headlight_far > 0.0 {
-                    queue.write_buffer(&self.lights, AIR_HEADLIGHTS_OFFSET as u64, bytemuck::bytes_of(&headlights));
-                }
+                queue.write_buffer(&self.lights, AIR_HEADLIGHTS_OFFSET as u64, bytemuck::bytes_of(&headlights));
             }
         }
         if views.is_empty() {

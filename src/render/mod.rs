@@ -98,6 +98,7 @@ pub const RENDER_NAMES: [&str; RENDER_PARTS] = [
 ];
 /// Наибольшее число каскадов (опция «Дальность детальных теней», №124); при наименьшей дальности их три, как до опции.
 const CASCADES: usize = 5;
+const CASCADE_PARAMS: usize = 20;
 // Солнечные каскады используют одинаковое разрешение, поскольку лежат в массиве текстур.
 const SHADOW_SIZE: u32 = 2048;
 /// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
@@ -209,10 +210,35 @@ struct Globals {
     puddles: [f32; 4],
     /// Виды тайлов, где стоит вода луж: бит на номер тайла палитры ([`puddle_tiles`]).
     puddle_tiles: [[u32; 4]; 2],
-    /// Сетка тумана: слоёв на октаву глубины, обратная глубина первого слоя и число источников воздуха, кроме фар.
+    /// Сетка тумана: слоёв на октаву, обратная глубина первого слоя, число источников кроме фар, карта ореолов неба.
     fog_grid: [f32; 4],
     /// Координаты камеры после чистой проекции, без матрицы вида.
     clip_origin: [f32; 4],
+    /// Масштабы высот двух слоёв и обратные к ним величины.
+    fog_layer_shape: [f32; 4],
+    /// Плотности слоёв на высоте камеры и плотности на метр с учётом текущей погоды.
+    fog_layer_eye: [f32; 4],
+}
+
+impl Globals {
+    fn update_fog_layers(&mut self) {
+        let dusk = self.fog_opts[3];
+        let broad = 44.0 + 23.0 * dusk;
+        let ground = 14.0 + 17.0 * dusk;
+        let inv_broad = broad.recip();
+        let inv_ground = ground.recip();
+        let eye = self.camera[1] - self.fog_opts[1];
+        // На «Ультра» дымка набирается ближе к камере. Плотность по-прежнему масштабируется дальностью погоды.
+        let strength = if self.fog_opts[0] >= 1.5 { 1.6 } else { 1.0 };
+        let density = self.params[3].max(1.0).recip() * strength;
+        self.fog_layer_shape = [broad, ground, inv_broad, inv_ground];
+        self.fog_layer_eye = [
+            (-eye.max(-38.0) * inv_broad).exp(),
+            (-eye.max(0.0) * inv_ground).exp(),
+            (1.05 + 0.17 * dusk) * density,
+            (0.32 + 0.25 * dusk) * density,
+        ];
+    }
 }
 
 /// Что задаёт погода (`weather.rs`): цвета 0…1, солнце, тени, туман, облака, звёзды.
@@ -836,7 +862,9 @@ pub struct Renderer {
     shadow_depth_pipeline: wgpu::RenderPipeline,
     /// Слои карты теней и привязки с матрицей каскада.
     shadow_layers: Vec<wgpu::TextureView>,
-    cascade_buffers: Vec<wgpu::Buffer>,
+    cascade_buffer: wgpu::Buffer,
+    cascade_params: Vec<f32>,
+    cascade_stride: usize,
     cascade_binds: Vec<wgpu::BindGroup>,
     sky_pipeline: wgpu::RenderPipeline,
     stars_pipeline: wgpu::RenderPipeline,
@@ -1186,7 +1214,7 @@ fn globals_bind_group(
 
 /// Привязка купола неба: текстура (облака или звёзды), прежняя для плавной смены времени суток и кадр объёмных облаков
 /// (`vclouds.rs`; без них — 1×1, его не читают).
-fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, prev: &wgpu::TextureView, vol: &wgpu::TextureView) -> wgpu::BindGroup {
+fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, prev: &wgpu::TextureView, vol: &wgpu::TextureView, air: &wgpu::TextureView) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sky"),
         layout,
@@ -1195,6 +1223,7 @@ fn sky_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler(device, wgpu::AddressMode::Repeat, 1)) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(prev) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(vol) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(air) },
         ],
     })
 }
@@ -1788,6 +1817,8 @@ impl Renderer {
             puddles: [0.0; 4],
             puddle_tiles: puddle_tiles(game, level),
             fog_grid: [0.0; 4],
+            fog_layer_shape: [0.0; 4],
+            fog_layer_eye: [0.0; 4],
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1883,23 +1914,28 @@ impl Renderer {
             label: Some("cascade"),
             entries: &[uniform_entry(0)],
         });
-        let cascade_buffers: Vec<_> = (0..CASCADES)
-            .map(|_| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("cascade"),
-                    // Матрица и изгиб деревьев (`Cascade` в `shadow.wgsl`, №171).
-                    contents: bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array().as_slice(), &[0.0; 4]].concat()),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                })
-            })
-            .collect();
-        let cascade_binds: Vec<_> = cascade_buffers
-            .iter()
-            .map(|buffer| {
+        let param_size = CASCADE_PARAMS * std::mem::size_of::<f32>();
+        let cascade_stride = param_size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
+        let mut cascade_params = vec![0.0; CASCADES * cascade_stride / std::mem::size_of::<f32>()];
+        for slot in cascade_params.chunks_exact_mut(cascade_stride / std::mem::size_of::<f32>()) {
+            slot[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        }
+        let cascade_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cascades"),
+            contents: bytemuck::cast_slice(&cascade_params),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let cascade_binds: Vec<_> = (0..CASCADES)
+            .map(|i| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("cascade"),
                     layout: &cascade_layout,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &cascade_buffer, offset: (i * cascade_stride) as u64, size: wgpu::BufferSize::new(param_size as u64),
+                        }),
+                    }],
                 })
             })
             .collect();
@@ -1941,17 +1977,18 @@ impl Renderer {
         let cloud_maps = (cloud_map.clone(), cloud_map);
         let cloud_paths = (level.clouds.clone(), level.clouds.clone());
         let vclouds = vclouds::VClouds::new(&device, &queue, &globals_layout);
+        let froxel = froxel::Froxel::new(&device, &globals_layout);
 
         // --- Небо ---
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
-            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2Array, float)],
+            entries: &[texture_entry(0, wgpu::TextureViewDimension::D2, float), sampler_entry(1), texture_entry(2, wgpu::TextureViewDimension::D2, float), texture_entry(3, wgpu::TextureViewDimension::D2Array, float), texture_entry(4, wgpu::TextureViewDimension::D2, float)],
         });
         let mut clouds_view = None;
         let sky = clouds_tex.and_then(|(_, loaded)| match loaded {
             Ok(tex) => {
                 let view = upload_texture(&device, &queue, &tex);
-                let bind = sky_bind_group(&device, &sky_layout, &view, &view, vclouds.view());
+                let bind = sky_bind_group(&device, &sky_layout, &view, &view, vclouds.view(), froxel.sky_air_view());
                 clouds_view = Some(view);
                 let (vertices, indices) = sky_dome(level);
                 Some((bind, vertex_buffer(&device, &vertices), index_buffer(&device, &indices), indices.len() as u32))
@@ -2231,7 +2268,6 @@ impl Renderer {
         // --- Вода ---
         let water_reflection = planar::Planar::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
         let env_cube = envcube::EnvCube::new(&device, format, &SceneLayouts { globals: &globals_layout, sky: &sky_layout, terrain: &terrain_layout, material: &material_layout });
-        let froxel = froxel::Froxel::new(&device, &globals_layout);
         let terrain_shadow = terrainshadow::TerrainShadow::new(&device, &queue, level);
         let globals_bind = globals_bind_group(&device, &globals_layout, &globals_buffer, (&lightmap, &lightmap), (&cloud_maps.0, &cloud_maps.1), &shadow_array, &shadow_sampler, &ssr.history, &light_pass, [&env_cube.views[0], &env_cube.views[1]], froxel.view(), terrain_shadow.view(), &ao.view, &puddle_basins, &vehicle_sky_buffer, ray.as_ref());
         let refraction = refraction::Refraction::new(&device, samples);
@@ -2293,7 +2329,9 @@ impl Renderer {
             shadow_thin_pipeline,
             shadow_depth_pipeline,
             shadow_layers,
-            cascade_buffers,
+            cascade_buffer,
+            cascade_params,
+            cascade_stride: cascade_stride / std::mem::size_of::<f32>(),
             cascade_binds,
             sky_pipeline,
             stars_pipeline,
@@ -2609,7 +2647,7 @@ impl Renderer {
             let view = self.clouds_view.as_ref().unwrap_or(white);
             (view, self.clouds_prev_view.as_ref().unwrap_or(view))
         };
-        sky_bind_group(&self.device, &self.sky_layout, view, prev, self.vclouds.view())
+        sky_bind_group(&self.device, &self.sky_layout, view, prev, self.vclouds.view(), self.froxel.sky_air_view())
     }
 
     fn make_sky_dome(&mut self, dome_height: f32) {
@@ -2652,7 +2690,7 @@ impl Renderer {
         }
         let Some(view) = self.sky_view(path) else { return };
         self.stars_path = Some(path.to_path_buf());
-        self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, &view, &view, self.vclouds.view()));
+        self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, &view, &view, self.vclouds.view(), self.froxel.sky_air_view()));
         self.stars_view = Some(view);
     }
 
@@ -2665,7 +2703,7 @@ impl Renderer {
             }
         }
         if let Some(view) = &self.stars_view {
-            self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, view, view, self.vclouds.view()));
+            self.stars = Some(sky_bind_group(&self.device, &self.sky_layout, view, view, self.vclouds.view(), self.froxel.sky_air_view()));
         }
     }
 
@@ -2914,6 +2952,7 @@ impl Renderer {
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
             g.fog[3] = 0.0;
+            g.update_fog_layers();
             g.weather = [0.0, 0.0, 0.0, 1.0];
             // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
             g.options[2] = 0.0;
@@ -4689,6 +4728,7 @@ impl Renderer {
         let fwd_now = camera.forward();
         let mut redraw = vec![false; cascades.len()];
         let stepped = std::mem::take(&mut self.stepped);
+        let mut last_redraw = None;
         for (i, cascade) in cascades.iter().enumerate() {
             let age = self.cascade_age[i];
             // Очередной в кадре с шагом пропущен — к следующему кадру ему два кадра, и он рисуется там.
@@ -4704,11 +4744,18 @@ impl Renderer {
             if redraw[i] {
                 self.globals.shadow_vp[i] = cascade.to_cols_array_2d();
                 let wind = self.globals.wind;
-                let data = [cascade.to_cols_array().as_slice(), &[wind[0], wind[1], 0.0, 1.0]].concat();
-                self.queue.write_buffer(&self.cascade_buffers[i], 0, bytemuck::cast_slice(&data));
+                let start = i * self.cascade_stride;
+                self.cascade_params[start..start + 16].copy_from_slice(&cascade.to_cols_array());
+                self.cascade_params[start + 16..start + CASCADE_PARAMS].copy_from_slice(&[wind[0], wind[1], 0.0, 1.0]);
+                last_redraw = Some(i);
                 self.cascade_cam[i] = Some((camera.pos, fwd_now, self.sun_dir));
             }
             self.cascade_age[i] = if redraw[i] { 0 } else { age.saturating_add(1) };
+        }
+        if let Some(last) = last_redraw {
+            // Ближний каскад обновлён всегда. Пропущенные слои сохраняют прежнюю матрицу и ветер.
+            let end = last * self.cascade_stride + CASCADE_PARAMS;
+            self.queue.write_buffer(&self.cascade_buffer, 0, bytemuck::cast_slice(&self.cascade_params[..end]));
         }
         self.shadows_drawn = self.shadows_on;
         lap(3, &mut self.prof);
@@ -4793,7 +4840,8 @@ impl Renderer {
             crate::graphics::Fog::Volumetric => 1.0,
             crate::graphics::Fog::Froxel => 2.0,
         };
-        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel, ultra) {
+        self.globals.update_fog_layers();
+        if self.froxel.ensure(&self.device, self.graphics.fog == crate::graphics::Fog::Froxel) {
             self.rebuild_globals_bind();
         }
         // Тени рельефа (№233) — только под переопределённое солнце: под солнце карты они уже в лайтмапе.
@@ -4848,6 +4896,8 @@ impl Renderer {
         let (light_count, light_views, headlight_far, headlight_count) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
         self.globals.forward[3] = headlight_far;
         self.globals.fog_grid[2] = (light_count - headlight_count) as f32;
+        let sky_air = air && light_count > headlight_count && self.sky.is_some();
+        self.globals.fog_grid[3] = u8::from(sky_air) as f32;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Проход вывода применяет яркость и дизеринг после всех постэффектов.
@@ -4929,9 +4979,13 @@ impl Renderer {
             let vp = Mat4::from_cols_array_2d(&self.globals.view_proj);
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
-            if headlight_far > 0.0 {
-                self.froxel.draw_headlights(&self.device, &mut encoder, &self.globals_bind);
-                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "фары в тумане"); }
+            if light_count > 0 {
+                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count);
+                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "свет в тумане"); }
+            }
+            if sky_air {
+                self.froxel.draw_sky_air(&mut encoder, &self.globals_bind);
+                if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "ореолы неба"); }
             }
         }
         // Объёмные облака (№226): очередные строки карты полусферы — до сцены, купол её читает.
@@ -5339,14 +5393,29 @@ impl Renderer {
                 t.mark(&mut encoder, "плёнка");
             }
         }
-        self.grade.draw(&self.queue, &mut encoder, target, gamma, fxaa);
-        if let Some(t) = self.gpu_timer.as_mut() {
-            t.mark(&mut encoder, "яркость и вывод сцены");
-        }
         if !self.ui.sprites.is_empty() {
             self.draw_previews(&mut encoder);
+            if let Some(t) = self.gpu_timer.as_mut().filter(|_| !self.previews.is_empty()) {
+                t.mark(&mut encoder, "окна с моделями");
+            }
         }
-        self.ui.draw(&self.device, &self.queue, &mut encoder, target);
+        self.grade.prepare(&self.queue, gamma, fxaa);
+        self.ui.prepare_draw(&self.device, &self.queue);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("grade and ui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            self.grade.draw(&mut pass);
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.mark_pass(&mut pass, "яркость и вывод сцены");
+            }
+            self.ui.draw_prepared(&mut pass);
+        }
         if let Some(t) = self.gpu_timer.as_mut() {
             t.resolve(&mut encoder);
         }

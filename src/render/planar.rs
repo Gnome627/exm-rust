@@ -151,14 +151,15 @@ impl Planar {
         let eye = mirror.transform_point3(camera.pos);
         let forward = mirror.transform_vector3(camera.forward());
         let mut globals = scene.globals;
-        // Сетка воздуха (№210) снята с камеры кадра — здесь туман по формуле.
-        globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
         // Кадр объёмных облаков (№226) — тоже с камеры кадра: здесь облака плоские на куполе по их карте.
         if globals.vclouds[0] > 0.0 {
             globals.vclouds[0] = 2.0;
         }
         globals.view_proj = vp.to_cols_array_2d();
         globals.camera = eye.extend(1.0).into();
+        globals.update_fog_layers();
+        // Плотность сохраняет качество кадра. Зеркало считает туман по формуле со своей камеры.
+        globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
         globals.forward = forward.extend(0.0).into();
         globals.options[2] = 1.0; // Отражаемые модели не читают SSR и не создают обратную связь.
         globals.options[3] = height + 0.025;
