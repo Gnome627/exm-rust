@@ -4800,18 +4800,18 @@ mod tests {
                 car.gear = 0;
                 physics.control(&mut car, Input { handbrake: true, ..input }, true);
                 assert_eq!(car.brake_hold, BrakeHold::Handbrake);
-                assert!(!car.is_braking(), "ручник включает стоп-сигналы");
+                assert!(!car.is_braking(), "ручник не включает стоп-сигналы");
                 for (i, &(_, joint, collider)) in wheels.iter().enumerate() {
                     let motor = motor(&mut physics, joint);
-                    let side = physics.wheel_grip.get(&collider).map_or(1.0, |grip| grip.side);
+                    let side = physics.wheel_grip.get(&collider).unwrap_or(&WheelGrip::NORMAL).side;
                     if spec.wheels[i].steering == 0.0 {
-                        assert_eq!(side, 0.5);
-                        let expected = full[i] * 0.25;
+                        assert_eq!(side, HANDBRAKE_SIDE_GRIP);
+                        let expected = full[i] * HANDBRAKE;
                         assert!(expected > 0.0);
                         assert_eq!(motor.target_vel, 0.0);
                         assert!((motor.max_force - expected).abs() <= expected * 0.000_001, "колесо {i}: момент {}, ожидалось {expected}", motor.max_force);
                     } else {
-                        assert_eq!(side, 1.0);
+                        assert_eq!(side, WheelGrip::NORMAL.side);
                         assert!(drive[i].max_force > 0.0 && drive[i].target_vel * pedal > 0.0);
                         assert_eq!(motor.max_force, drive[i].max_force);
                         assert_eq!(motor.target_vel, drive[i].target_vel);
