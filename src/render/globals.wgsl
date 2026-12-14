@@ -5,6 +5,11 @@ struct VehicleSkyProjection {
     samples: array<vec4<u32>, 256>,
 };
 
+struct TownFog {
+    center: vec4<f32>,
+    inverse_radii: vec4<f32>,
+};
+
 // Общие данные кадра. Вся арифметика цвета — в гамма-пространстве, как у оригинала:
 // текстуры и лайтмапы рисовались под прямой вывод на экран.
 struct Globals {
@@ -43,7 +48,7 @@ struct Globals {
     // Сторона текселя каскадов солнечных теней, м: тени источников размываются так же (`light_visibility`).
     sun_texel: array<vec4<f32>, 2>,
     // Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
-    // y — сила звёзд, z — насколько тени гасят солнце моделей (1 вне смены).
+    // y — доля ночи, z — насколько тени гасят солнце моделей (1 вне смены), w — число объёмов подсветки поселений.
     blend: vec4<f32>,
     // Туман: x — качество, y — средняя высота земли, z — сила рассеяния к солнцу, w — сила сумеречного слоя.
     fog_opts: vec4<f32>,
@@ -87,6 +92,7 @@ struct Globals {
     clip_origin: vec4<f32>,
     fog_layer_shape: vec4<f32>,
     fog_layer_eye: vec4<f32>,
+    town_fog: array<TownFog, 16>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 
@@ -658,6 +664,53 @@ fn fog_transmit(world: vec3<f32>) -> f32 {
     return fog_transmittance(world.y, length(world - g.camera.xyz));
 }
 
+// Первообразная плавного спада яркости (1 − x²)² от середины до края объёма.
+fn town_fog_integral(x: f32) -> f32 {
+    let x2 = x * x;
+    return x * (1.0 - x2 * (2.0 / 3.0 - x2 * 0.2));
+}
+
+fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
+    if (g.blend.w < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let ray_length = length(ray);
+    let dir = ray / max(ray_length, 1.0e-4);
+    var light = 0.0;
+    for (var i = 0u; i < u32(g.blend.w); i++) {
+        let town = g.town_fog[i];
+        let radii = town.inverse_radii.xyz;
+        let to_town = (town.center.xyz - g.camera.xyz) * radii;
+        let axis = dir * radii;
+        let inv_axis2 = 1.0 / max(dot(axis, axis), 1.0e-20);
+        let middle = dot(to_town, axis) * inv_axis2;
+        let normal = to_town - axis * middle;
+        let peak = 1.0 - dot(normal, normal);
+        if (peak <= 0.0) {
+            continue;
+        }
+        let half_width = sqrt(peak * inv_axis2);
+        let start = max(middle - half_width, 0.0);
+        let end = min(middle + half_width, ray_length);
+        if (start >= end) {
+            continue;
+        }
+        // Интегрируем только воздух перед поверхностью. Плотность берём в середине отрезка,
+        // а дымка между ним и камерой ослабляет дошедший свет.
+        let a = (start - middle) / half_width;
+        let b = (end - middle) / half_width;
+        let weighted_length = (town_fog_integral(b) - town_fog_integral(a)) * half_width * peak * peak;
+        let sample_at = (start + end) * 0.5;
+        let y = g.camera.y + dir.y * sample_at;
+        let local_density = dot(exp(-max(vec2<f32>(y - g.fog_opts.y), FOG_FLOOR) * g.fog_layer_shape.zw), g.fog_layer_eye.zw);
+        // Воздух над крышами тоже рассеивает свет. Подсветка остаётся заметной у городов на возвышенности,
+        // где оба слоя фонового тумана могут почти исчезнуть.
+        let density = max(local_density, 0.78 * g.fog_layer_eye.z);
+        light += (1.0 - exp(-density * weighted_length)) * fog_transmittance(y, sample_at);
+    }
+    return vec3<f32>(0.95, 0.62, 0.32) * (g.blend.y * light / (1.0 + 2.0 * light));
+}
+
 // С высотой редеет приземный туман, но воздушная перспектива остаётся и над ним. Даль постепенно теряет контраст,
 // а у границы сцены полностью растворяется в цвете горизонта, чтобы не было видно отсечения блоков.
 fn fog_far_transmittance(ray_length: f32, depth: f32) -> f32 {
@@ -729,7 +782,7 @@ fn fog_analytic_amount(world: vec3<f32>) -> f32 {
 
 // Цвет для смешивания и доля тумана из одной выборки.
 fn fog_mix_params(world: vec3<f32>) -> vec4<f32> {
-    if (g.fog_opts.x < 1.5) {
+    if (g.fog_opts.x < 1.5 && g.blend.w < 0.5) {
         return vec4<f32>(fog_color_dir(world - g.camera.xyz), fog_analytic_amount(world));
     }
     let v = fog_sample(world);
@@ -738,10 +791,11 @@ fn fog_mix_params(world: vec3<f32>) -> vec4<f32> {
 }
 
 fn fog_glow(world: vec3<f32>) -> vec3<f32> {
+    let town = town_fog_glow(world - g.camera.xyz);
     if (g.fog_opts.x < 1.5) {
-        return vec3<f32>(0.0);
+        return town;
     }
-    return air_glow(world);
+    return town + air_glow(world);
 }
 
 fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {

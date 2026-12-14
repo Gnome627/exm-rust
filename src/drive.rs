@@ -8340,6 +8340,9 @@ impl Drive {
         // машин не под игроком — ночью (`Vehicle::Update`: `ActivateHeadLights(GetCurrentDayTime() == GTP_NIGHT_TIME)`).
         let night = w.day_time == weather::NIGHT;
         renderer.set_lamps(game, w.lamps());
+        if let Some(script) = &self.script {
+            renderer.sync_town_fog(game, &script.shared.borrow().world);
+        }
         // Машины других игроков сети — с фарами владельца (поза, issue #34).
         for u in self.others.iter_mut().filter(|u| !u.dead && !u.remote) {
             u.set_headlights(night);

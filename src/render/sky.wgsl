@@ -117,7 +117,8 @@ fn sky_fog(color: vec3<f32>, dir: vec3<f32>, visibility: f32) -> vec3<f32> {
     let ray = normalize(dir);
     let point = g.camera.xyz + ray * (g.params.w * 1.35);
     let through = fog_transmit(point);
-    let fogged = mix(fog_color_dir(ray), color, visibility * through);
+    let town_ray = ray * (g.fog.w / max(dot(ray, g.forward.xyz), 0.05));
+    let fogged = mix(fog_color_dir(ray), color, visibility * through) + town_fog_glow(town_ray);
     if (g.fog_opts.x >= 1.5 && g.fog_grid.w > 0.5) {
         let c = project_relative(ray);
         let uv = c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5;

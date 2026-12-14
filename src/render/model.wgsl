@@ -256,7 +256,8 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
         fog = fog_color_dir(in.world - g.camera.xyz);
     }
     if (g.lights.y > 1.5) {
-        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y), out_a);
+        let glow = town_fog_glow(in.world - g.camera.xyz);
+        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y) + glow, out_a);
     }
     return vec4<f32>(mix(color, fog, in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
 }
