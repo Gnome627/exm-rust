@@ -713,14 +713,23 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
 
 // Рассеянный свет поселения на моделях. Максимум у стен, ниже центра ореола в воздухе.
 fn town_surface_light(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    if (g.blend.w < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let eye_distance = distance(world, g.camera.xyz);
     var light = 0.0;
     for (var i = 0u; i < u32(g.blend.w); i++) {
         let town = g.town_fog[i];
-        let offset = (world - town.center.xyz) * town.inverse_radii.xyz;
+        let inverse_radii = town.inverse_radii.xyz;
+        let offset = (world - town.center.xyz) * inverse_radii;
         let across = 1.0 - smoothstep(0.13, 0.81, dot(offset.xz, offset.xz));
         let height = 1.0 - smoothstep(0.42, 0.89, abs(offset.y + 0.22));
-        let size = 1.0 - 68.0 * town.inverse_radii.x;
-        light = max(light, across * height * size);
+        let size = 1.0 - 68.0 * inverse_radii.x;
+        // От стены виден слабый местный свет. У крупного города переход к дальнему виду растянут на большее расстояние.
+        let near = max(0.32, 65.0 * inverse_radii.x);
+        let far = max(2.4, 360.0 * inverse_radii.x);
+        let distance_fade = mix(0.20, 1.0, smoothstep(near, far, eye_distance * inverse_radii.x));
+        light = max(light, across * height * size * distance_fade);
     }
     let walls = 1.0 - 0.38 * abs(normal.y);
     return vec3<f32>(0.42, 0.27, 0.14) * (g.blend.y * light * walls);
