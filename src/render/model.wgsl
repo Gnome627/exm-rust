@@ -665,10 +665,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
     }
-    // Источники света (опция «Источники света»): фонари и фары.
-    var ls = vec3<f32>(0.0);
+    // Рассеянный свет поселения и направленный свет фонарей и фар ложатся на фактуру до тумана.
+    var ls = town_surface_light(in.world, vn);
     if (g.lights.x > 0.5) {
-        ls = light_sum(in.world, n);
+        ls += light_sum(in.world, n);
     }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
 }
