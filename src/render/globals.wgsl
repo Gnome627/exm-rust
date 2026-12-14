@@ -761,10 +761,8 @@ const FROXEL_NEAR: f32 = 0.5;
 const AIR_LIGHT: f32 = 0.03;
 const AIR_HALO_POINT: f32 = 2.5;
 const AIR_HALO_SPOT: f32 = 5.0;
-// Выборок ореола вдоль луча: у огня цвет во все стороны один — одна (окно и тень — в середине ореола), у фары — две
-// (пятно конуса). Три на каждый давали траве (десятки слоёв на точку) +1,6 мс видеокарты в 2K.
-const AIR_SAMPLES_POINT: u32 = 1u;
-const AIR_SAMPLES_SPOT: u32 = 2u;
+const AIR_SAMPLES_LOCAL: u32 = 4u;
+const AIR_SAMPLES_HEADLIGHT: u32 = 2u;
 
 // Номер грани и её локальные оси совпадают с `air_light_grid`.
 fn air_light_mask(ray: vec3<f32>) -> vec4<u32> {
@@ -801,7 +799,7 @@ fn air_glow(world: vec3<f32>) -> vec3<f32> {
     let len = length(ray);
     var light = vec3<f32>(0.0);
     if (g.forward.w > 0.0) {
-        light = vec3<f32>(soft_headlight_limit(sample_air_headlights(uv, len), 0.08, 0.10));
+        light = vec3<f32>(soft_light_limit(sample_air_headlights(uv, len), 0.08, 0.10));
     }
     if (g.fog_grid.z > 0.5) {
         let z = sqrt(len / g.lights.z) * (AIR_LIGHT_VOLUME_SIZE.z - 1.0);
@@ -832,7 +830,7 @@ fn air_glow_at(world: vec3<f32>) -> vec3<f32> {
     let use_headlight_grid = in_view && g.forward.w > 0.0;
     if (use_headlight_grid && g.fog_grid.z < 0.5) {
         // Если в кадре только фары, весь их свет уже в сетке.
-        return vec3<f32>(soft_headlight_limit(sample_air_headlights(uv, len), 0.08, 0.10));
+        return vec3<f32>(soft_light_limit(sample_air_headlights(uv, len), 0.08, 0.10));
     }
     var mask = air_light_mask(ray);
     var cached = 0.0;
@@ -841,7 +839,7 @@ fn air_glow_at(world: vec3<f32>) -> vec3<f32> {
         mask = mask & ~light_frame.air_headlights;
     }
     let glow = air_glow_integral(ray / len, len, mask, uv);
-    return glow.rgb + vec3<f32>(soft_headlight_limit(glow.a + cached, 0.08, 0.10));
+    return glow.rgb + vec3<f32>(soft_light_limit(glow.a + cached, 0.08, 0.10));
 }
 
 fn sample_air_headlights(uv: vec2<f32>, len: f32) -> f32 {
@@ -892,8 +890,9 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
         // выборка света не даст, и атангенсы, туман и выборки не считаются: днём одна фара радиусом 80 м иначе стоила
         // этого почти каждой точке экрана, неба тоже.
         let chord = sqrt(r * r - b2);
-        var span = vec2<f32>(max(t0 - chord, 0.0), min(min(t0 + chord, len), fade));
-        if (span.x >= span.y) {
+        let end = select(fade, min(fade, len), headlight);
+        var span = vec2<f32>(max(t0 - chord, 0.0), min(t0 + chord, end));
+        if (span.x >= min(span.y, len)) {
             continue;
         }
         var eye = vec4<f32>(0.0);
@@ -906,26 +905,35 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
             span = clip_span(span, eye.w - eye.x, along.w - along.x);
             span = clip_span(span, eye.w + eye.y, along.w + along.y);
             span = clip_span(span, eye.w - eye.y, along.w - along.y);
-            if (span.x >= span.y) {
+            if (span.x >= min(span.y, len)) {
                 continue;
             }
         }
         let h = select(AIR_HALO_POINT, AIR_HALO_SPOT, kind > 0.5);
-        let samples = select(AIR_SAMPLES_POINT, AIR_SAMPLES_SPOT, kind > 0.5);
+        let samples = select(AIR_SAMPLES_LOCAL, AIR_SAMPLES_HEADLIGHT, headlight);
         let c = sqrt(b2 + h * h);
-        // У узкого луча точки движутся вместе с его пересечением с лучом камеры.
-        // Иначе при движении целая выборка внезапно перескакивает через границу конуса.
-        let a0 = atan((select(0.0, span.x, headlight) - t0) / c);
-        let a1 = atan((select(len, span.y, headlight) - t0) / c);
+        // У фонарей и штатных прожекторов точки выборки задаёт весь освещённый отрезок.
+        // Глубина поверхности обрезает только вес последней выборки, поэтому не переносит уже учтённый свет в тень.
+        let a0 = atan((span.x - t0) / c);
+        let a1 = atan((span.y - t0) / c);
+        var limit = a1;
+        if (len < span.y) {
+            limit = atan((len - t0) / c);
+        }
         // ∫ h²/((t − t0)² + c²) dt = h²/c · Δatan; на выборку — его доля.
-        let total = h * h / c * (a1 - a0);
-        if (total < 0.002) {
+        let scale = h * h / c;
+        if (headlight && scale * (a1 - a0) < 0.002) {
             continue;
         }
-        let part = total / f32(samples);
+        let step = (a1 - a0) / f32(samples);
         var light = vec3<f32>(0.0);
         for (var s = 0u; s < samples; s = s + 1u) {
-            let t = t0 + c * tan(mix(a0, a1, (f32(s) + 0.5) / f32(samples)));
+            let start = a0 + f32(s) * step;
+            let weight = min(step, limit - start);
+            if (weight <= 0.0) {
+                break;
+            }
+            let t = t0 + c * tan(start + step * 0.5);
             let p = g.camera.xyz + dir * t;
             let to = pos.xyz - p;
             let k = dot(to, to) / (r * r);
@@ -962,11 +970,11 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
                 visibility = air_point_shadow(layer, p, -to);
             }
             let win = 1.0 - k * k;
-            light = light + color * (win * win * ff * visibility);
+            light = light + color * (weight * win * win * ff * visibility);
         }
         // Ослабление туманом до ближайшей к источнику точки — только когда свет есть (выборка сетки воздуха).
         if (any(light > vec3<f32>(0.0))) {
-            let near = clamp(t0, 0.0, len);
+            let near = clamp(t0, 0.0, select(span.y, len, headlight));
             let depth = dot(dir, g.forward.xyz) * near;
             var through = 1.0;
             if (near > 1.0e-4) {
@@ -977,10 +985,11 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
                     through = fog_transmit(g.camera.xyz + dir * near);
                 }
             }
+            let scattered = light * (scale * through);
             if (headlight) {
-                headlights = headlights + light.r * (part * through);
+                headlights = headlights + scattered.r;
             } else {
-                sum = sum + light * (part * through);
+                sum = sum + scattered;
             }
         }
     }
@@ -1220,11 +1229,11 @@ fn light_sum(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
             }
         }
     }
-    return sum + vec3<f32>(soft_headlight_limit(headlights, 0.7, 0.8));
+    return sum + vec3<f32>(soft_light_limit(headlights, 0.7, 0.8));
 }
 
 // Слабые пятна складываются как прежде. У ярких сохраняется рисунок перекрывающихся теней.
-fn soft_headlight_limit(value: f32, knee: f32, excess: f32) -> f32 {
+fn soft_light_limit(value: f32, knee: f32, excess: f32) -> f32 {
     let over = max(value - knee, 0.0);
     return min(value, knee) + over / (1.0 + over / excess);
 }
@@ -1265,9 +1274,18 @@ fn surface_light(i: u32, world: vec3<f32>, n: vec3<f32>, ff: f32, improved: bool
     if (improved) {
         let k = dist2 / (r * r);
         let win = clamp(1.0 - k * k, 0.0, 1.0);
-        let power = select(select(0.18, 0.03, kind > 0.5), 0.012, light_frame.sources[i].info.y < 0.0) * r * r;
+        let headlight = light_frame.sources[i].info.y < 0.0;
+        let power = select(select(0.18, 0.03, kind > 0.5), 0.012, headlight) * r * r;
         let e = min(power * win * win / (dist2 + 1.0), 4.0) * dp;
-        return color * e * ff * light_visibility(i, world, n);
+        var lit = color * e;
+        if (!headlight) {
+            // Высокий пик одного фонаря выбеливает фактуру. Сжимаем его, сохраняя цвет и рисунок полутени.
+            let peak = max(lit.r, max(lit.g, lit.b));
+            if (peak > 0.30) {
+                lit = lit * (soft_light_limit(peak, 0.30, 0.35) / peak);
+            }
+        }
+        return lit * ff * light_visibility(i, world, n);
     }
     let df = clamp(1.0 - (dist - r * 0.5) / (r * 0.5), 0.0, 1.0);
     return color * clamp(ff * df * pow(dp, 0.3), 0.0, 1.0);
