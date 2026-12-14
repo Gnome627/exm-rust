@@ -711,6 +711,21 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.95, 0.62, 0.32) * (g.blend.y * light / (1.0 + 2.0 * light));
 }
 
+// Рассеянный свет поселения на моделях. Максимум у стен, ниже центра ореола в воздухе.
+fn town_surface_light(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    var light = 0.0;
+    for (var i = 0u; i < u32(g.blend.w); i++) {
+        let town = g.town_fog[i];
+        let offset = (world - town.center.xyz) * town.inverse_radii.xyz;
+        let across = 1.0 - smoothstep(0.13, 0.81, dot(offset.xz, offset.xz));
+        let height = 1.0 - smoothstep(0.42, 0.89, abs(offset.y + 0.22));
+        let size = 1.0 - 68.0 * town.inverse_radii.x;
+        light = max(light, across * height * size);
+    }
+    let walls = 1.0 - 0.38 * abs(normal.y);
+    return vec3<f32>(0.42, 0.27, 0.14) * (g.blend.y * light * walls);
+}
+
 // С высотой редеет приземный туман, но воздушная перспектива остаётся и над ним. Даль постепенно теряет контраст,
 // а у границы сцены полностью растворяется в цвете горизонта, чтобы не было видно отсечения блоков.
 fn fog_far_transmittance(ray_length: f32, depth: f32) -> f32 {
