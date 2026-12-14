@@ -319,6 +319,7 @@ pub struct World {
     /// (`CreateObject` → `SetRandomSkin`) им не выпадает.
     pub passed: std::collections::HashSet<i32>,
     pub entities: Vec<Entity>,
+    towns: Vec<i32>,
     by_name: HashMap<String, i32>,
     /// Прототипы по номеру (`GetPrototypeId`).
     pub prototypes: Vec<String>,
@@ -1690,12 +1691,19 @@ impl World {
             let props = self.walker_props.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or_default();
             self.walkers.entry(id).or_insert_with(|| crate::walkers::Walker::new(props));
         }
+        if e.class == "Town" {
+            self.towns.push(id);
+        }
         if own.is_some() {
             self.entities[id as usize] = e;
         } else {
             self.entities.push(e);
         }
         id
+    }
+
+    pub fn town_entities(&self) -> impl Iterator<Item = &Entity> {
+        self.towns.iter().filter_map(|&id| self.get(id)).filter(|town| town.alive)
     }
 
     /// Дети заготовки, только что созданной скриптом (`ObjPrefab::CreateChildren`): `<имя>_Child<N>` на своих местах от

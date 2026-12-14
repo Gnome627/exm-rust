@@ -164,6 +164,7 @@ impl Planar {
         globals.options[2] = 1.0; // Отражаемые модели не читают SSR и не создают обратную связь.
         globals.options[3] = height + 0.025;
         globals.ao[0] = 0.0; // Карта затенения (№307) снята с камеры кадра.
+        scene.town_fog.fill(&mut globals, &super::side_planes(vp));
         scene
             .queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));

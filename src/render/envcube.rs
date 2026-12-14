@@ -229,9 +229,10 @@ impl EnvCube {
             globals.update_fog_layers();
             // Плотность сохраняет качество кадра. Куб считает туман по формуле со своей камеры.
             globals.fog_opts[0] = globals.fog_opts[0].min(1.0);
+            let planes = side_planes(vp);
+            scene.town_fog.fill(&mut globals, &planes);
             scene.queue.write_buffer(&self.globals[face], 0, bytemuck::bytes_of(&globals));
             let bind = binds[face].clone();
-            let planes = side_planes(vp);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("куб окружения"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
