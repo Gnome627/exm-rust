@@ -6,12 +6,13 @@ use glam::{Vec3, Vec4};
 use std::collections::HashMap;
 
 pub(super) const MAX_TOWNS: usize = 16;
-// Рассеянный свет в воздухе захватывает пригород вокруг модели поселения.
-const FOG_SCALE: Vec3 = Vec3::new(2.0, 1.0, 2.0);
+// Ореол тянется далеко в стороны над пригородом и немного выше над крышами.
+const FOG_SCALE: Vec3 = Vec3::new(2.4, 1.25, 2.4);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct Volume {
+    // xyz — центр ореола, w — обратная высота подсветки фасадов.
     center: [f32; 4],
     // xyz — обратные полуоси ореола, w — обратный радиус подсветки фасадов.
     inverse_radii: [f32; 4],
@@ -80,7 +81,7 @@ impl TownFog {
         }
         for (dst, &(_, i)) in globals.town_fog.iter_mut().zip(&nearest[..count]) {
             let (center, radii) = self.volumes[i];
-            dst.center = center.extend(0.0).into();
+            dst.center = center.extend(radii.y.recip()).into();
             dst.inverse_radii = (radii * FOG_SCALE).recip().extend(radii.x.recip()).into();
         }
         globals.blend[3] = count as f32;
@@ -132,15 +133,16 @@ mod tests {
         globals.lights[1] = 2.0;
         globals.forward[2] = 1.0;
         globals.fog[3] = 1000.0;
-        // В кадр входит пригород, хотя прежний объём (92 м) остаётся за краем.
-        let planes = [Vec4::new(1.0, 0.0, 0.0, -140.0), Vec4::ZERO, Vec4::ZERO, Vec4::ZERO];
+        // В кадр входит мягкая окраина ореола за пределами удвоенного радиуса (184 м).
+        let planes = [Vec4::new(1.0, 0.0, 0.0, -200.0), Vec4::ZERO, Vec4::ZERO, Vec4::ZERO];
         town_fog.fill(&mut globals, &planes);
 
         assert_eq!(globals.blend[3], 1.0);
+        assert_eq!(globals.town_fog[0].center[3], radii.y.recip());
         assert_eq!(globals.town_fog[0].inverse_radii, [
-            (2.0 * radii.x).recip(),
-            radii.y.recip(),
-            (2.0 * radii.z).recip(),
+            (2.4 * radii.x).recip(),
+            (1.25 * radii.y).recip(),
+            (2.4 * radii.z).recip(),
             radii.x.recip(),
         ]);
     }
