@@ -122,16 +122,16 @@ impl Dust {
             let y = ground.terrain.surface(at.x, at.y);
             let water = ground.water.level_at(at.x, at.y);
             let shore = if water > 0.0 { smooth(-1.2, 0.25, y - water) } else { 1.0 };
-            let pos = Vec3::new(at.x, y + 0.24 + 0.81 * age, at.y);
+            let pos = Vec3::new(at.x, y + 0.38 + 1.24 * age, at.y);
             let dist = pos.distance(camera);
             let depth = (pos - camera).dot(fwd);
-            let span = (1.4 + (2.6 + 2.1 * axis.abs()) * age) * (0.8 + 0.6 * unit(hash(p.seed ^ 17)));
+            let span = (2.8 + (5.8 + 4.2 * axis.abs()) * age) * (0.8 + 0.6 * unit(hash(p.seed ^ 17)));
             if depth < 0.5 || dist > RANGE + span {
                 continue;
             }
             let life = smooth(0.0, 0.16, age) * (1.0 - smooth(0.25, 1.0, age));
             let fade = smooth(3.0, 9.0, dist) * (1.0 - smooth(0.72 * RANGE, RANGE, dist));
-            let alpha = (67.0 * p.strength * life * dry * fade * shore) as u32;
+            let alpha = (110.0 * p.strength * life * dry * fade * shore) as u32;
             if alpha > 1 {
                 visible.push((depth, pos, span, age, alpha, p.seed));
             }
@@ -141,7 +141,7 @@ impl Dust {
         for (_, pos, span, age, alpha, seed) in visible {
             // Неровный низкий шлейф: высота растёт по мере рассеивания, верх уносит дальше по ветру.
             let cross = right * span;
-            let rise = up * (0.57 + 0.88 * age) + right * (axis * 0.24 * span);
+            let rise = up * (0.88 + 1.30 * age) + right * (axis * 0.24 * span);
             let corners = [pos - cross - rise, pos + cross - rise, pos + cross + rise, pos - cross + rise];
             let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
             let vertices = corners.map(|point| Vertex {
