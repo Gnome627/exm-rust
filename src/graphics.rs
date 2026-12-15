@@ -175,6 +175,7 @@ pub struct Graphics {
     /// Объёмные облака (№226, решение пользователя 10.11.2026; у оригинала — облака на куполе): флажок под «Тенями от
     /// облаков», по умолчанию включён (решение пользователя 10.11.2026; `render/vclouds.rs`).
     pub vol_clouds: bool,
+    pub improved_wind: bool,
     pub cloud_placement: CloudPlacement,
     /// Затенение окружения моделей (№307, пользователь 18.11.2026, у оригинала нет; `render/ao.rs`): флажок и сила, %
     /// ([`AO_MIN`]…[`AO_MAX`]; 100 — видимость неба как есть, больше — её степень). Строка — под Ground Ambient.
@@ -228,7 +229,7 @@ impl Default for Graphics {
         // Туман «Ультра» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
         // Отражения Cubemap с трассировкой на поддерживаемой видеокарте — решение пользователя 02.12.2026 (№408).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, motion_blur: true, motion_blur_power: MOTION_BLUR_DEFAULT, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, shadow_quality: ShadowQuality::default(), cloud_shadows: 1, vol_clouds: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, motion_blur: true, motion_blur_power: MOTION_BLUR_DEFAULT, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, shadow_quality: ShadowQuality::default(), cloud_shadows: 1, vol_clouds: true, improved_wind: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -454,6 +455,7 @@ impl Graphics {
             "exm_ray_reflection_quality" | "exm_ray_shadows" | "exm_ray_shadow_quality" => return true,
             "exm_vol_clouds" => self.vol_clouds = n.unwrap_or(0) != 0,
             "exm_sun" => self.sun = n.unwrap_or(1) != 0,
+            "exm_improved_wind" => { self.improved_wind = n.unwrap_or(1) != 0; return true; }
             "exm_halo" => { self.halo = n.unwrap_or(0) != 0; return true; }
             "exm_chromatic_aberration" => { self.chromatic_aberration = n.unwrap_or(0) != 0; return true; }
             "exm_motion_blur" => { self.motion_blur = n.unwrap_or(0) != 0; return true; }
@@ -488,6 +490,7 @@ impl Graphics {
         s += &format!("\n\texm_shadow_distance=\"{}\"", self.shadow_distance);
         s += &format!("\n\texm_ray_tracing=\"{}\"", self.ray_tracing as u8);
         s += &format!("\n\texm_vol_clouds=\"{}\"", self.vol_clouds as u8);
+        s += &format!("\n\texm_improved_wind=\"{}\"", self.improved_wind as u8);
         s += &format!("\n\texm_sun=\"{}\"", self.sun as u8);
         s += &format!("\n\texm_halo=\"{}\"\n\texm_chromatic_aberration=\"{}\"", self.halo as u8, self.chromatic_aberration as u8);
         s += &format!("\n\texm_motion_blur=\"{}\"\n\texm_motion_blur_power=\"{}\"", self.motion_blur as u8, self.motion_blur_power);
@@ -524,7 +527,9 @@ mod tests {
         assert!(g.high_materials);
         assert_eq!(g.cloud_placement, CloudPlacement::Weather);
         assert_eq!(g.cloud_shadows, 1);
-        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0,cloud_placement=1,cloud_shadows=2");
+        assert!(g.improved_wind);
+        g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0,cloud_placement=1,cloud_shadows=2,improved_wind=0");
+        assert!(!g.improved_wind);
         assert_eq!(g.cloud_placement, CloudPlacement::Random);
         assert_eq!(g.cloud_shadows, 2);
         assert_eq!(g.water, Water::Improved);

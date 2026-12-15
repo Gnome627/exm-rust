@@ -20,6 +20,7 @@ pub mod film;
 pub mod gputime;
 pub mod overdraw;
 mod grassorder;
+mod wind_dust;
 mod grade;
 pub(crate) mod preview_light;
 pub mod lights;
@@ -187,6 +188,8 @@ struct Globals {
     /// Качание растений (№171, `wind_term`): x, y — изгиб деревьев `m_treeBendTerm`, z — фаза качания травы (2·t),
     /// w — дальность травы `g_grassDrawDist`.
     wind: [f32; 4],
+    /// Сглаженная скорость XZ, накопленный снос XZ. Нули при выключенном улучшенном ветре.
+    airflow: [f32; 4],
     /// Динамические отражения (№208, `envcube.rs`): середина куба окружения и радиус поправки параллакса (0 — нет куба).
     probe: [f32; 4],
     /// Отражения и материалы: x — дальность луча, y — свет фонарей в точке попадания, z — отладка зеркал,
@@ -256,6 +259,7 @@ pub struct Look {
     /// Высота купола неба погоды (`skyDomeFactor`), в смене погоды — долей (№330).
     pub sky_dome: f32,
     pub water_seconds: f32,
+    pub airflow: crate::weather::Airflow,
     pub sky: Vec3,
     pub fog: Vec3,
     pub ambient: Vec3,
@@ -1007,6 +1011,8 @@ pub struct Renderer {
     /// Клубы дымовой завесы кадра (`set_smoke`) и система, чьими текстурой и светом они рисуются.
     smoke: Vec<(Vec3, f32, u32)>,
     smoke_system: Option<usize>,
+    wind_dust: wind_dust::Dust,
+    airflow: crate::weather::Airflow,
     pub stats: Stats,
     /// Интерфейс поверх кадра.
     pub ui: ui::UiPass,
@@ -1812,6 +1818,7 @@ impl Renderer {
             // Тени берутся на самом куполе (`cloud_light`): его высота над камерой — до смены погоды (`set_clouds`).
             clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), level.sky_dome_height, 0.0],
             wind: wind_term(0.0, game.config_f32("g_grassDrawDist", 150.0)),
+            airflow: [0.0; 4],
             probe: [0.0; 4],
             trace: [0.0; 4],
             vclouds: [0.0; 4],
@@ -2427,6 +2434,8 @@ impl Renderer {
             decals: Default::default(),
             smoke: Vec::new(),
             smoke_system: None,
+            wind_dust: wind_dust::Dust::new(&level.tiles),
+            airflow: Default::default(),
             water,
             water_reflection,
             env_cube,
@@ -2520,6 +2529,7 @@ impl Renderer {
         self.water.weather(look.water_waves, look.water_from, look.water_seconds);
         self.set_dome(look.sky_dome);
         self.globals.wind = wind_term(look.water_seconds, self.globals.wind[3]);
+        self.airflow = look.airflow;
         self.fog_seconds = look.water_seconds;
         self.globals.sun = look.sun.extend(0.0).into();
         self.globals.ambient = look.ambient.extend(1.0).into();
@@ -4647,7 +4657,25 @@ impl Renderer {
         let aspect_now = self.size.0 as f32 / self.size.1.max(1) as f32;
         let view_planes = side_planes(camera.view_proj(aspect_now));
         let ultra = self.graphics.lights == crate::graphics::Lights::Ultra;
-        let mut pframe = self.particles.frame(camera.pos, right, fwd.cross(right).normalize_or(Vec3::Y), Some((&view_planes, fwd, draw_far)), ultra);
+        let up = fwd.cross(right).normalize_or(Vec3::Y);
+        let mut pframe = self.particles.frame(camera.pos, right, up, Some((&view_planes, fwd, draw_far)), ultra);
+        let airflow = self.airflow;
+        self.globals.airflow = if self.graphics.improved_wind {
+            if let Some(ground) = self.particles.ground() {
+                self.wind_dust.draw(ground, camera.pos, fwd, right, up, airflow,
+                    self.fog_seconds, self.wet.max(self.inclement), &mut pframe);
+            }
+            [airflow.velocity.x, airflow.velocity.y, airflow.travel.x, airflow.travel.y]
+        } else {
+            self.wind_dust.clear();
+            [0.0; 4]
+        };
+        // Знак фазы отличает режимы и при полном штиле.
+        self.globals.wind[2] = if self.graphics.improved_wind {
+            -1.0 - 2.0 * self.fog_seconds
+        } else {
+            (self.fog_seconds as f64 * 2.0).rem_euclid(std::f64::consts::TAU) as f32
+        };
         lap(0, &mut self.prof);
         // Следы колёс — у оригинала с ландшафтом, до объектов; глубину они не пишут, так что рисуются первыми в кадре
         // частиц.

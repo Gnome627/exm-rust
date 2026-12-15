@@ -32,7 +32,7 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     o.glow_depth = glow_depth;
     var c = bgra.zyxw;
     let packed = i32(shader + 0.5);
-    let kind = packed % 8;
+    let kind = select(packed % 8, -1, shader < 0.0);
     o.kind = kind;
     o.near = f32(packed / 8) * 0.1;
     if (kind == 4) {
@@ -47,6 +47,18 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
         let lit = g.diffuse.rgb * sun + g.ambient.rgb;
         c = vec4<f32>(c.rgb * lit, c.a);
     }
+    if (kind == -1) {
+        // Высота в атрибуте — поверхность под шлейфом. Берём тот же лайтмап и ту же тень,
+        // что видны на грунте, включая запечённый свет, смену погоды, каскады и тень склона.
+        let ground = vec3<f32>(pos.x, glow_depth, pos.z);
+        let size = max(g.params.x, 1.0);
+        let lm_uv = vec2<f32>(ground.x / size, 1.0 - ground.z / size);
+        let baked = lightmap_level(lm_uv) * 2.0;
+        let vis = ground_visibility(ground, ground, baked);
+        let lit = ground_sky_light(ground, baked, baked * shade(vis));
+        c = vec4<f32>(lit * 0.76, c.a);
+        o.near = -shader - 1.0; // Индекс формы шлейфа.
+    }
     // Туман. У оригинала (`VertexFog` в `ps_light.fx`/`ps_dust.fx`) весь цвет с альфой — к нулю от начала до конца
     // тумана по глубине. Свечению (сложение) это и есть туман, а дыму (смешивание `Alpha`) — «к чёрному»: тёмный
     // дым вдали темнее дымки, в которой стоит. №317 (пользователь 19.11.2026: «дым чёрный даже вдали»; у оригинала
@@ -56,7 +68,7 @@ fn vs(@location(0) pos: vec3<f32>, @location(1) bgra: vec4<f32>, @location(2) uv
     // как у травы: дым — много слоёв на экране.
     o.fog = vec4<f32>(0.0, 0.0, 0.0, -1.0);
     o.fog_alpha = 1.0;
-    if (kind == 0 || kind == 1 || kind == 5 || kind == 6) {
+    if (kind == 0 || kind == 1 || kind == 5 || kind == 6 || kind == -1) {
         o.fog = fog_mix_params(pos);
         let depth = dot(pos - g.camera.xyz, g.forward.xyz);
         o.fog_alpha = clamp((g.params.w - depth) / max(g.params.w - g.params.z, 0.001), 0.0, 1.0);
@@ -126,6 +138,35 @@ fn particle_alpha_color(i: Out) -> vec4<f32> {
     return c;
 }
 
+fn dust_noise(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let h = fract(sin(dot(cell, vec2<f32>(127.1, 311.7)) + vec4<f32>(0.0, 127.1, 311.7, 438.8)) * 43758.5453);
+    return mix(mix(h.x, h.y, w.x), mix(h.z, h.w, w.x), w.y);
+}
+
+fn wind_dust(i: Out, sample_index: i32) -> vec4<f32> {
+    let depth = textureLoad(scene_depth, vec2<i32>(i.pos.xy), sample_index);
+    if (depth <= i.pos.z) {
+        discard;
+    }
+    // Мягкое пересечение шлейфа с землёй, техникой и постройками.
+    let inv_gap = (depth - i.pos.z) / -g.clip_origin.z;
+    let gap = inv_gap / max(i.pos.w * (i.pos.w - inv_gap), 1e-6);
+    let soft = smoothstep(0.0, 0.85, gap);
+    let p = i.uv * 2.0 - 1.0;
+    let seed = vec2<f32>(12.13, 7.17) * i.near;
+    let drift = vec2<f32>(g.wind.z * 0.09, g.wind.z * 0.065);
+    let broad = dust_noise(p * vec2<f32>(3.4, 1.8) + seed + drift);
+    let detail = dust_noise(p * vec2<f32>(7.1, 4.2) + seed - drift * 1.4);
+    let body = vec2<f32>(p.x, p.y + 0.18 + 0.24 * (broad - 0.5));
+    let edge = 1.0 - smoothstep(0.16, 0.98, length(body) + 0.22 * (detail - 0.5));
+    let borders = smoothstep(0.0, 0.16, min(i.uv.y, 1.0 - i.uv.y));
+    let alpha = i.color.a * edge * borders * soft * i.fog_alpha * (0.27 + 0.73 * broad) * (0.52 + 0.48 * detail);
+    return vec4<f32>(mix(i.color.rgb, i.fog.rgb, i.fog.a), alpha);
+}
+
 // Для перспективной проекции глубина = A + B/z. Разность обратных глубин позволяет получить
 // расстояние между ближайшей поверхностью и спрайтом в метрах, без обратной матрицы.
 fn glow_visibility(i: Out, sample_index: i32) -> f32 {
@@ -142,6 +183,9 @@ fn fs_glow(i: Out GLOW_SAMPLE_ARG) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_glow_alpha(i: Out GLOW_SAMPLE_ARG) -> @location(0) vec4<f32> {
+    if (i.kind == -1) {
+        return wind_dust(i, GLOW_SAMPLE_INDEX);
+    }
     let c = particle_alpha_color(i);
     return vec4<f32>(c.rgb, c.a * glow_visibility(i, GLOW_SAMPLE_INDEX));
 }
