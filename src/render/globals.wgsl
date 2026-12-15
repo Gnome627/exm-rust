@@ -794,9 +794,10 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
         // Воздух над крышами тоже рассеивает свет. Подсветка остаётся заметной у городов на возвышенности,
         // где оба слоя фонового тумана могут почти исчезнуть.
         let density = max(local_density, 0.78 * g.fog_layer_eye.z);
-        light += (1.0 - exp(-density * weighted_length)) * fog_transmittance(y, sample_at);
+        // Усиливаем рассеяние в компактном объёме, сохраняя мягкий спад к его границе.
+        light += (1.0 - exp(-1.65 * density * weighted_length)) * fog_transmittance(y, sample_at);
     }
-    return vec3<f32>(0.95, 0.62, 0.32) * (g.blend.y * light / (1.0 + 2.0 * light));
+    return vec3<f32>(1.12, 0.65, 0.25) * (g.blend.y * light / (1.0 + 2.0 * light));
 }
 
 // Рассеянный свет поселения на моделях. Максимум у стен, ниже центра ореола в воздухе.
