@@ -126,10 +126,11 @@ struct Credits {
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
-/// Списки теней от облаков, материалов и тумана — копии строки сглаживания (`add_fps_rows`).
-const GFX_SLOTS: [(&str, &str, &str); 11] = [
+/// Дополнительные списки — копии строки сглаживания (`add_fps_rows`).
+const GFX_SLOTS: [(&str, &str, &str); 12] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
+    ("cbShadowQuality", "lblShadowQuality", "emboss_cbShadowQuality"),
     ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
     ("cbVolClouds", "lblVolClouds", "emboss_cbVolClouds"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
@@ -143,12 +144,12 @@ const GFX_SLOTS: [(&str, &str, &str); 11] = [
 
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
-/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, Ground Ambient и затенение окружения
+/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под качеством теней, Ground Ambient и затенение окружения
 /// (№307) — под объёмными облаками, флажок трассировки — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
 const INLINE_ROWS: [(&str, &str); 8] = [
-    ("ShadowDist", "exm_filtering"),
+    ("ShadowDist", "exm_shadow_quality"),
     ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
     ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path"),
     ("Halo", "exm_bloom"), ("ChromaticAberration", "exm_bloom"), ("MotionBlur", "exm_bloom"),
@@ -1330,7 +1331,7 @@ impl Menu {
             }
         }
         // Дополнительные списки: копии строки сглаживания, место ставит `update_page`.
-        for slot in ["Fog", "CloudShadows", "VolClouds", "Materials"] {
+        for slot in ["ShadowQuality", "Fog", "CloudShadows", "VolClouds", "Materials"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -4044,6 +4045,14 @@ mod tests {
         }
         assert!(visible(&m, "cbShadows"));
         // Выбор в списке — сразу в настройки.
+        let cb = m.page_child(0, "cbShadowQuality").unwrap();
+        assert!(visible(&m, "cbShadowQuality"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblShadowQuality").unwrap()].caption, "Качество теней");
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Medium);
+        m.on_combo(cb, 1);
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::High);
+        m.on_combo(cb, 2);
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Ultra);
         let check = m.page_child(0, "checkAmbient").unwrap();
         m.on_check(check, true);
         assert_eq!(m.settings.graphics.lighting, crate::graphics::Lighting::Enhanced);

@@ -102,6 +102,8 @@ const CASCADES: usize = 5;
 const CASCADE_PARAMS: usize = 20;
 // Солнечные каскады используют одинаковое разрешение, поскольку лежат в массиве текстур.
 const SHADOW_SIZE: u32 = 2048;
+// Совпадает с полосой смешивания в cascade_visibility (globals.wgsl).
+const CASCADE_BLEND_START: f32 = 0.9;
 /// Каскады до опции (№124): ближний до 40 м, средний до 150, дальний — до конца теней 520 м.
 const SHADOW_SPLITS: [f32; 3] = [40.0, 150.0, 520.0];
 /// Во сколько раз каскад детальных теней может быть дальше предыдущего: тексель каскада растёт с его дальней
@@ -3609,7 +3611,8 @@ impl Renderer {
     }
 
     pub fn vehicle_sky_enabled(&self) -> bool {
-        self.globals.sky[3] > 0.0 && self.ao_power() > 0.0
+        self.graphics.shadow_quality != crate::graphics::ShadowQuality::Medium
+            || (self.globals.sky[3] > 0.0 && self.ao_power() > 0.0)
     }
 
     pub fn clear_vehicle_sky(&mut self) {
@@ -4481,7 +4484,7 @@ impl Renderer {
             let view = Mat4::look_to_lh(eye, dir, light_up);
             let proj = Mat4::orthographic_lh(-radius, radius, -radius, radius, 0.0, radius * 2.0 + SHADOW_PULLBACK);
             result[i] = proj * view;
-            near = far;
+            near = if self.graphics.shadow_quality == crate::graphics::ShadowQuality::Medium { far } else { far * CASCADE_BLEND_START };
         }
         result
     }
@@ -4518,7 +4521,10 @@ impl Renderer {
             .enumerate()
             .map(|(i, (&far, c))| {
                 let (d0, d1) = (near, far);
-                near = far;
+                near = if self.graphics.shadow_quality == crate::graphics::ShadowQuality::Medium { far } else { far * CASCADE_BLEND_START };
+                // В «Ультра» радиус ближней полутени — до четырёх текселей, плюс
+                // запас для билинейной выборки и сдвига по нормали поверхности.
+                let filter_margin = if i == 0 && self.graphics.shadow_quality == crate::graphics::ShadowQuality::Ultra { 7.0 } else { 4.0 };
                 // Тексель каскада, м: у ортогональной матрицы строка x — 1/радиус (как `sun_texel`).
                 let texel = 2.0 / (c.row(0).truncate().length().max(1e-6) * size);
                 let mut points = Vec::with_capacity(2 * RING);
@@ -4528,7 +4534,7 @@ impl Renderer {
                             points.push(camera.pos + forward * d + right * (sx * d * tan * aspect) + up * (sy * d * tan));
                         }
                     }
-                    4.0 * texel
+                    filter_margin * texel
                 } else {
                     let Some(widen) = widen else { return CascadeCut::whole(self.shadow_size) };
                     for d in [d0, d1] {
@@ -4716,6 +4722,10 @@ impl Renderer {
         // солнце сменилось или тени только что включились — перерисовываются все. В кадре с шагом мира очередной каскад
         // ждёт кадра без шага, но не больше двух кадров (№146): так шаг и запись теней реже сходятся в одном кадре.
         let far = cascade_splits(self.graphics.shadow_distance as f32);
+        let shadow_quality = self.graphics.shadow_quality as u8 as f32;
+        if self.globals.ao[3] != shadow_quality {
+            self.shadows_drawn = false;
+        }
         if far != self.cascade_far {
             self.cascade_far = far;
             self.shadows_drawn = false;
@@ -4811,6 +4821,10 @@ impl Renderer {
                 self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }
             None => self.globals.ao = [0.0; 4],
+        }
+        self.globals.ao[3] = shadow_quality;
+        if shadow_quality > 0.0 {
+            self.globals.ao[2] = if contact_shadows.is_some() { ao::FAR } else { 0.0 };
         }
         // x — сила Ground Ambient (0 — выключен, 1 — 100%).
         let ambient = if self.graphics.lighting == crate::graphics::Lighting::Enhanced { self.graphics.lighting_power.clamp(crate::graphics::AMBIENT_MIN, crate::graphics::AMBIENT_MAX) as f32 * 0.01 } else { 0.0 };
