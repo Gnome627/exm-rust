@@ -6,8 +6,6 @@
 @group(1) @binding(3) var heights: texture_2d<f32>;
 
 const TILE: f32 = 32.0;
-// Шаг сетки высот (`level::CELL`).
-const CELL: f32 = 8.0;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -100,7 +98,7 @@ fn terrain_normal(xz: vec2<f32>) -> vec3<f32> {
 // лайтмапа без его яркости: ночной лайтмап тёмный, а свет фонаря показывает землю как есть.
 fn ground_with_lights(color: vec3<f32>, tile: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> vec3<f32> {
     if (g.lights.x < 0.5) {
-        return apply_fog(color, lit);
+        return apply_fog(color, lit, true);
     }
     let lm = ground_light(world);
     let hue = clamp(lm / max(dot(lm, vec3<f32>(0.299, 0.587, 0.114)), 0.05), vec3<f32>(0.0), vec3<f32>(2.0));
@@ -128,7 +126,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
     // Лайтмап — не ближе полутора текселей к краю (#71): крайний тексель в данных тёмный, у края карты сквозь воду шла
     // тёмная нить, а склон дна за горой у края (`water::seabed_beyond`) выходил чёрной каймой. За краем с удалением —
     // размытый мип: иначе цвет каждого столбца края тянется наружу полосой.
-    let edge = g.params.x - CELL;
+    let edge = g.params.x - TERRAIN_CELL;
     let inset = 1.5 * g.params.x / f32(textureDimensions(lightmap).x);
     let inner = clamp(in.world.xz, vec2<f32>(inset), vec2<f32>(edge - inset));
     var light = ground_light(vec3<f32>(inner.x, in.world.y, inner.y));
@@ -151,19 +149,7 @@ fn ground_color(in: VsOut) -> vec3<f32> {
         area = puddle_area(in.world, g.puddles.x * puddle_soil(in.world));
     }
     let wet = wet_ground(color, in.world, area, vis, impact);
-    let lit = ground_with_lights(wet, tile, in.world, in.world);
-    if (g.fog_opts.x < 0.5 || away > 0.0) {
-        return lit;
-    }
-    // За границей карты вершины сетки кончаются. На дальнем краю прячем её срез, особенно заметный с высокой камеры.
-    let border = min(min(in.world.x, in.world.z), edge - max(in.world.x, in.world.z));
-    if (border >= 220.0) {
-        return lit;
-    }
-    let ray = in.world - g.camera.xyz;
-    let far = smoothstep(0.4, 0.8, length(ray) / max(g.params.w, 1.0));
-    let fade = far * (1.0 - smoothstep(0.0, 220.0, border));
-    return mix(lit, fog_color_dir(ray) + fog_glow(in.world), fade);
+    return ground_with_lights(wet, tile, in.world, in.world);
 }
 
 // `ground_light` с выбранным мипом лайтмапа.
@@ -180,7 +166,7 @@ fn ground_light_level(xz: vec2<f32>, level: f32) -> vec3<f32> {
 // диагональ ячейки — из её восточного угла в северный).
 fn ground_height(xz: vec2<f32>) -> f32 {
     let n = i32(textureDimensions(heights).x);
-    let p = clamp(xz / CELL, vec2<f32>(0.0), vec2<f32>(f32(n - 1)));
+    let p = clamp(xz / TERRAIN_CELL, vec2<f32>(0.0), vec2<f32>(f32(n - 1)));
     let c = min(vec2<i32>(floor(p)), vec2<i32>(n - 2));
     let f = p - vec2<f32>(c);
     let a = textureLoad(heights, c, 0).r;

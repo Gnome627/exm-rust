@@ -639,6 +639,8 @@ fn shade(visibility: f32) -> vec3<f32> {
 // Оба качества делят два слоя: общую дымку и плотный приземный слой. Низкое солнце поднимает оба слоя;
 // в котловинах рост плотности ограничен. Дальность погоды задаёт плотность воздуха в метре.
 const FOG_FLOOR: vec2<f32> = vec2<f32>(-38.0, 0.0);
+// Шаг сетки высот (`level::CELL`).
+const TERRAIN_CELL: f32 = 8.0;
 
 // Средняя плотность слоя вдоль луча. Участок ниже подошвы имеет постоянную плотность, выше — экспоненциальную.
 fn fog_layers_mean(a: f32, b: f32, at_a: vec2<f32>) -> vec2<f32> {
@@ -738,16 +740,27 @@ fn town_surface_light(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 
 // С высотой редеет приземный туман, но воздушная перспектива остаётся и над ним. Даль постепенно теряет контраст,
 // а у границы сцены полностью растворяется в цвете горизонта, чтобы не было видно отсечения блоков.
-fn fog_far_transmittance(ray_length: f32, depth: f32) -> f32 {
+fn fog_far_transmittance(world_xz: vec2<f32>, ray_length: f32, depth: f32, fade_map_edge: bool) -> f32 {
     if (g.fog.w <= 0.0) {
         return 1.0;
     }
-    let distance = max(ray_length / max(g.params.w, 1.0) - 0.25, 0.0);
+    let fog_distance = ray_length / max(g.params.w, 1.0);
+    let distance = max(fog_distance - 0.25, 0.0);
     let edge = smoothstep(g.fog.w * 0.78, g.fog.w, depth);
     if (distance == 0.0) {
         return 1.0 - edge;
     }
-    return exp(-0.32 * distance * distance) * (1.0 - edge);
+    let through = exp(-0.32 * distance * distance) * (1.0 - edge);
+    // Рельеф и модели у среза сетки должны растворяться вместе. Снаружи сетки знак отступа сохраняет дымку.
+    if (fade_map_edge && fog_distance > 0.4) {
+        let map_edge = g.params.x - TERRAIN_CELL;
+        let border = min(min(world_xz.x, world_xz.y), map_edge - max(world_xz.x, world_xz.y));
+        if (border < 220.0) {
+            let fade = smoothstep(0.4, 0.8, fog_distance) * (1.0 - smoothstep(0.0, 220.0, border));
+            return through * (1.0 - fade);
+        }
+    }
+    return through;
 }
 
 // Цвет тумана в направлении `dir` от камеры: у объёмного в сторону солнца он светлеет до цвета его света (рассеяние
@@ -773,15 +786,15 @@ fn fog_color_ray(dir: vec3<f32>, ray_length: f32) -> vec3<f32> {
 }
 
 // rgb — накопленный свет, a — доля исходного света. Вне сетки и в «Высоком» работает интеграл по высоте.
-fn fog_sample(world: vec3<f32>) -> vec4<f32> {
+fn fog_sample(world: vec3<f32>, fade_map_edge: bool) -> vec4<f32> {
     let ray = world - g.camera.xyz;
     let depth = dot(ray, g.forward.xyz);
-    return fog_sample_at(world.y, ray, depth, fog_volume_at(ray, depth));
+    return fog_sample_at(world, ray, depth, fog_volume_at(ray, depth), fade_map_edge);
 }
 
-fn fog_sample_at(world_y: f32, ray: vec3<f32>, depth: f32, volume: vec4<f32>) -> vec4<f32> {
+fn fog_sample_at(world: vec3<f32>, ray: vec3<f32>, depth: f32, volume: vec4<f32>, fade_map_edge: bool) -> vec4<f32> {
     let ray_length = length(ray);
-    let far_through = fog_far_transmittance(ray_length, depth);
+    let far_through = fog_far_transmittance(world.xz, ray_length, depth, fade_map_edge);
     if (volume.a >= 0.0 && far_through == 1.0) {
         return volume;
     }
@@ -789,12 +802,12 @@ fn fog_sample_at(world_y: f32, ray: vec3<f32>, depth: f32, volume: vec4<f32>) ->
     if (volume.a >= 0.0) {
         return mix(vec4<f32>(tint, 0.0), volume, far_through);
     }
-    let through = fog_transmittance(world_y, ray_length) * far_through;
+    let through = fog_transmittance(world.y, ray_length) * far_through;
     return vec4<f32>(tint * (1.0 - through), through);
 }
 
 // Доля аналитического тумана для вершин на «Оригинальном» и «Высоком».
-fn fog_analytic_amount(world: vec3<f32>) -> f32 {
+fn fog_analytic_amount(world: vec3<f32>, fade_map_edge: bool) -> f32 {
     if (g.fog_opts.x < 0.5) {
         let depth = dot(world - g.camera.xyz, g.forward.xyz);
         return clamp((depth - g.params.z) / (g.params.w - g.params.z), 0.0, 1.0);
@@ -802,15 +815,15 @@ fn fog_analytic_amount(world: vec3<f32>) -> f32 {
     let ray = world - g.camera.xyz;
     let len = length(ray);
     let depth = dot(ray, g.forward.xyz);
-    return 1.0 - fog_transmittance(world.y, len) * fog_far_transmittance(len, depth);
+    return 1.0 - fog_transmittance(world.y, len) * fog_far_transmittance(world.xz, len, depth, fade_map_edge);
 }
 
 // Цвет для смешивания и доля тумана из одной выборки.
 fn fog_mix_params(world: vec3<f32>) -> vec4<f32> {
     if (g.fog_opts.x < 1.5 && g.blend.w < 0.5) {
-        return vec4<f32>(fog_color_dir(world - g.camera.xyz), fog_analytic_amount(world));
+        return vec4<f32>(fog_color_dir(world - g.camera.xyz), fog_analytic_amount(world, false));
     }
-    let v = fog_sample(world);
+    let v = fog_sample(world, false);
     let haze = 1.0 - v.a;
     return vec4<f32>((v.rgb + fog_glow(world)) / max(haze, 1.0e-4), haze);
 }
@@ -823,11 +836,11 @@ fn fog_glow(world: vec3<f32>) -> vec3<f32> {
     return town + air_glow(world);
 }
 
-fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+fn apply_fog(color: vec3<f32>, world: vec3<f32>, fade_map_edge: bool) -> vec3<f32> {
     if (g.fog_opts.x < 0.5) {
-        return mix(color, g.fog.rgb, fog_analytic_amount(world));
+        return mix(color, g.fog.rgb, fog_analytic_amount(world, fade_map_edge));
     }
-    let v = fog_sample(world);
+    let v = fog_sample(world, fade_map_edge);
     return color * v.a + v.rgb + fog_glow(world);
 }
 
@@ -1465,6 +1478,6 @@ fn surface_light(i: u32, world: vec3<f32>, n: vec3<f32>, ff: f32, improved: bool
 fn fog_and_lights(color: vec3<f32>, albedo: vec3<f32>, ls: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let improved = g.lights.y > 1.5;
     let lit = color + select(vec3<f32>(0.0), albedo * ls, improved);
-    let fogged = apply_fog(lit, world);
+    let fogged = apply_fog(lit, world, true);
     return fogged * (vec3<f32>(1.0) + select(ls, vec3<f32>(0.0), improved));
 }

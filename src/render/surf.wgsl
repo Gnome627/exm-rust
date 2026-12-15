@@ -24,5 +24,5 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>
     let tex = textureSampleGrad(foam_tex, foam_sampler, uv, dpdx(in.uv), dpdy(in.uv));
     let edge = select(in.edge, smoothstep(0.0, 0.8, in.edge), w.clock.y > 0.5);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
-    return vec4<f32>(apply_fog(tex.rgb * light, in.world), tex.a * edge * w.surf.z);
+    return vec4<f32>(apply_fog(tex.rgb * light, in.world, false), tex.a * edge * w.surf.z);
 }
