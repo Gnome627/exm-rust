@@ -254,8 +254,7 @@ pub struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn dyn_quest(&self, key: i32) -> Option<&DynQuest> {
-        // Поручения гостей у хоста (№220) — не его журнала.
-        is_dynamic(key).then(|| self.world.dynamic.get(key - DYNAMIC)).flatten().filter(|q| q.owner.is_none())
+        is_dynamic(key).then(|| self.world.dynamic.get(key - DYNAMIC)).flatten()
     }
 
     fn info(&self, infos: &QuestInfos, id: i32) -> Option<QuestInfo> {
@@ -374,7 +373,7 @@ impl Journal {
     /// `MakeNavPointOnFirstFitDynamicQuest`: первый по номеру динамический квест, которому удалось
     /// поставить побочную метку на этой карте.
     fn first_fit_dynamic(&mut self, ctx: &Ctx) -> Option<i32> {
-        let ids: Vec<i32> = ctx.world.dynamic.quests.values().filter(|q| q.owner.is_none()).map(|q| q.id).collect();
+        let ids: Vec<i32> = ctx.world.dynamic.quests.values().map(|q| q.id).collect();
         ids.into_iter().find_map(|q| self.add_for_quest(ctx, ctx.level, NavKind::UserQuest, DYNAMIC + q, false))
     }
 

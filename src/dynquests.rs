@@ -57,19 +57,6 @@ pub enum Status {
     Forgotten,
 }
 
-impl Status {
-    /// Число свойства `status` сейва (и зеркала сети).
-    pub fn from_i32(v: i32) -> Status {
-        match v {
-            1 => Status::Processing,
-            2 => Status::Complete,
-            3 => Status::Failed,
-            4 => Status::Forgotten,
-            _ => Status::NotTaken,
-        }
-    }
-}
-
 /// Числа прототипа квеста (`DynamicQuest*PrototypeInfo`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Proto {
@@ -112,17 +99,10 @@ pub struct Quest {
     pub location: i32,
     too_far: f32,
     had_vehicles: bool,
-    /// Кто взял квест (объект игрока): деньги и награда — ему. `None` — не взят или загружен из сейва (тогда — хост); не сохраняется.
-    pub taker: Option<i32>,
     arrived: Vec<i32>,
     /// Охота: убитые враги и сколько сезона прошло (`-1` — не начат).
     pub frags: i32,
     pub time_passed: f32,
-    /// Сеть, у хоста (№220): чьё поручение — гостя с таким NetId; `None` — своё. Чужое хост ведёт (цель, караван,
-    /// сроки, мир), а деньги, сообщения и журнал — у владельца по зеркалу (`apply_mirror`).
-    pub owner: Option<String>,
-    /// Чужое: каким сообщением хост отметил бы провал — владельцу (`fm_convoy_failed` и т. п.).
-    pub fail_msg: Option<&'static str>,
 }
 
 impl Quest {
@@ -150,26 +130,6 @@ pub struct TownState {
     pub caravan_dest: String,
     pub vehicles: String,
     pub caravans: usize,
-    /// Сеть, у хоста: гости, у которых в этом городе своё нерешённое поручение (`generated` — у хоста).
-    pub guests: std::collections::BTreeSet<String>,
-}
-
-/// Поручения в сети (№220, решение пользователя 10.11.2026): у каждого игрока в каждом баре свои. Ведёт их хост — у
-/// него машины ИИ, караваны и отношения; гость держит зеркало своих (`apply_mirror`), просит взять (`takes`) и сам
-/// платит и показывает сообщения по сменам состояния. Цель «уничтожить» у разных игроков разная.
-#[derive(Default)]
-pub struct NetQuests {
-    /// Хост: гости на связи (NetId) и их машины в реестре (призраки).
-    pub host: bool,
-    pub guests: BTreeMap<String, Option<i32>>,
-    /// Гость: свой NetId; поручения — только зеркало хоста.
-    pub mirror: bool,
-    pub me: String,
-    /// Гость: свой номер квеста по номеру хоста и что о нём последним сказал хост.
-    pub ids: BTreeMap<i32, i32>,
-    pub host_status: BTreeMap<i32, Status>,
-    /// Гость: взятые, о которых хост ещё не знает (номер хоста → когда просили, наши часы).
-    pub takes: BTreeMap<i32, f64>,
 }
 
 /// Просьба к миру поставить машину каравана (`Settlement::_SpawnVehicle`): у точки `deploy`
@@ -204,15 +164,11 @@ pub struct Manager {
     /// Что пришло из боя: группировки убитых игроком машин (`ConsiderPlayerKill`), группировки,
     /// ставшие врагами игроку (`GE_RELATION_CHANGED`) — у второго ещё и квест на мир.
     pub kills: Vec<i32>,
-    /// Группировка и чей разрыв: `None` — хоста (одиночной игры), `Some` — гостя (#115: отношения личные, проваливаются
-    /// только его поручения).
-    pub relation_changes: Vec<(i32, Option<String>)>,
+    pub relation_changes: Vec<i32>,
     /// Полные имена объектов карты (`object_names.xml`): цель уничтожения должна его иметь.
     full_names: HashMap<String, String>,
     /// Цена мира от силы игрока, а не от денег (`cp_peacePriceBase = schwarz`).
     peace_from_schwarz: bool,
-    /// Сеть (№220).
-    pub net: NetQuests,
 }
 
 impl Manager {
@@ -268,7 +224,7 @@ impl Manager {
     pub fn add_town(&mut self, id: i32, node: &xml::Element, vehicles: &str) {
         let flag = |n: &xml::Element| n.attr("QuestsGenerated").map(|v| matches!(v.trim(), "1" | "true"));
         let generated = node.child("Runtime").and_then(flag).or_else(|| flag(node)).unwrap_or(false);
-        self.towns.insert(id, TownState { generated, caravan_dest: node.attr("CaravansDest").unwrap_or("").trim().to_string(), vehicles: vehicles.trim().to_string(), caravans: 0, guests: Default::default() });
+        self.towns.insert(id, TownState { generated, caravan_dest: node.attr("CaravansDest").unwrap_or("").trim().to_string(), vehicles: vehicles.trim().to_string(), caravans: 0 });
     }
 
     /// Квест из сейва (`DynamicQuest`: свойства `targetName`, `hirerName`, `status`, `reward` и
@@ -278,7 +234,13 @@ impl Manager {
         let rt = obj.child("Runtime");
         let int = |k: &str| rt.and_then(|r| r.attr(k)).and_then(|v| v.trim().parse::<i32>().ok());
         let float = |k: &str| rt.and_then(|r| r.attr_f32(k));
-        let status = Status::from_i32(obj.attr("status").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0));
+        let status = match obj.attr("status").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0) {
+            1 => Status::Processing,
+            2 => Status::Complete,
+            3 => Status::Failed,
+            4 => Status::Forgotten,
+            _ => Status::NotTaken,
+        };
         let hunt = kind == Type::Hunt;
         let target = int("TargetObjId").unwrap_or(-1);
         let q = Quest {
@@ -300,13 +262,10 @@ impl Manager {
             location: int("LocationId").unwrap_or(-1),
             too_far: float("TimePlayerIsTooFar").unwrap_or(0.0),
             had_vehicles: int("CaravanId").is_some_and(|c| c != -1),
-            taker: None,
             arrived: Vec::new(),
             // Убитые за охоту: `m_fragsAtStart` оригинала — сам счётчик (растёт с каждым убийством).
             frags: int("FragsAtStart").unwrap_or(0),
             time_passed: float("TimePassed").unwrap_or(-1.0),
-            owner: None,
-            fail_msg: None,
         };
         if hunt && status == Status::Processing {
             self.hunt_taken = true;
@@ -344,33 +303,12 @@ impl Manager {
 
     /// `Town::GetDynamicQuestIds`: квесты города по номерам, без охоты, если игрок её уже взял.
     pub fn town_quests(&self, town: i32) -> Vec<i32> {
-        self.quests.values().filter(|q| q.owner.is_none() && q.status != Status::Forgotten && q.hirer == town && !(q.kind == Type::Hunt && self.hunt_taken)).map(|q| q.id).collect()
+        self.quests.values().filter(|q| q.status != Status::Forgotten && q.hirer == town && !(q.kind == Type::Hunt && self.hunt_taken)).map(|q| q.id).collect()
     }
 
     /// Взятая охота (`CounterWnd::OnStartLevel`): из идущих — взятая последней.
     pub fn active_hunt(&self) -> Option<&Quest> {
-        self.quests.values().filter(|q| q.owner.is_none() && q.kind == Type::Hunt && q.status == Status::Processing).max_by_key(|q| q.take_time)
-    }
-
-    /// Сеть, у хоста: поручение гостя (в сейв и журнал хоста не идёт).
-    pub fn is_foreign(&self, id: i32) -> bool {
-        self.quests.get(&id).is_some_and(|q| q.owner.is_some())
-    }
-
-    /// Машина того, чьё поручение: гостя — его призрак в реестре хоста, своё — взявшего (хоста).
-    fn owner_vehicle(&self, w: &World, q: &Quest) -> Option<i32> {
-        match &q.owner {
-            Some(o) => self.net.guests.get(o).copied().flatten(),
-            None => q.taker.or(w.player).and_then(|p| w.player_vehicle_of(p)),
-        }
-    }
-
-    /// Группировка того, чьё поручение (свой — объект игрока, гость — его машина).
-    fn owner_belong(&self, w: &World, q: &Quest) -> Option<i32> {
-        match &q.owner {
-            Some(_) => self.owner_vehicle(w, q).and_then(|v| w.get(v)).map(|e| e.belong),
-            None => q.taker.or(w.player).and_then(|p| w.get(p)).map(|e| e.belong),
-        }
+        self.quests.values().filter(|q| q.kind == Type::Hunt && q.status == Status::Processing).max_by_key(|q| q.take_time)
     }
 
     /// `IntRandom(n)` города: `n * rand() / 0x8000`.
@@ -410,10 +348,10 @@ fn is_town(world: &World, id: i32) -> bool {
     world.get(id).is_some_and(|e| e.class == "Town")
 }
 
-/// Сила игрока `who` (`Player::GetSchwarz`): деньги (если `cp_schwarzIncludesMoney`) плюс сила машины.
-fn player_schwarz(world: &World, who: i32) -> u32 {
-    let money = if world.schwarz_money { world.money_of(who) as u32 } else { 0 };
-    money.wrapping_add(world.player_vehicle_of(who).and_then(|v| world.schwarz.get(&v).copied()).unwrap_or(0))
+/// Сила игрока (`Player::GetSchwarz`): деньги (если `cp_schwarzIncludesMoney`) плюс сила машины.
+fn player_schwarz(world: &World) -> u32 {
+    let money = if world.schwarz_money { world.player.and_then(|p| world.get(p)).map_or(0, |e| e.money) as u32 } else { 0 };
+    money.wrapping_add(world.player_vehicle().and_then(|v| world.schwarz.get(&v).copied()).unwrap_or(0))
 }
 
 /// Сообщения поручений, которые оригинал шлёт в список важных (`SM_IMPORTANT_FADING_MESSAGE`, 66564): смена
@@ -451,12 +389,6 @@ fn with<R>(sh: &mut Shared, f: impl FnOnce(&mut Manager, &mut Shared) -> R) -> R
 impl Manager {
     /// `DynamicQuestManager::CreateQuest`: объект квеста, его цель и наниматель, награда.
     pub fn create(&mut self, sh: &mut Shared, kind: Type, target: i32, hirer: i32) -> Option<i32> {
-        self.create_for(sh, kind, target, hirer, None)
-    }
-
-    /// `CreateQuest` для игрока `owner` (сеть, у хоста: `Some` — гостя). Награду чужого, кроме «уничтожить» (она по
-    /// цели), считает сам гость — по своим деньгам и машине (`apply_mirror`).
-    fn create_for(&mut self, sh: &mut Shared, kind: Type, target: i32, hirer: i32, owner: Option<String>) -> Option<i32> {
         let (Some(t), Some(h)) = (sh.world.get(target), sh.world.get(hirer)) else {
             println!("Error: couldn't create dynamic quest");
             return None;
@@ -493,20 +425,13 @@ impl Manager {
             location: -1,
             too_far: 0.0,
             had_vehicles: false,
-            taker: None,
             arrived: Vec::new(),
             frags: 0,
             time_passed: -1.0,
-            owner: owner.clone(),
-            fail_msg: None,
         };
         self.quests.insert(id, q);
+        let reward = self.calc_reward(sh, id);
         let p = self.protos[kind as usize];
-        let reward = match (&owner, kind) {
-            (None, _) => self.calc_reward(sh, id, sh.world.player),
-            (Some(_), Type::Destroy) => self.destroy_reward(sh, id),
-            (Some(_), _) => p.min_reward,
-        };
         let q = self.quests.get_mut(&id).unwrap();
         q.reward = reward;
         // `_OnCreate`: уничтожение ждёт гибели цели; мир показывает до взятия «процент» цены.
@@ -515,27 +440,19 @@ impl Manager {
             Type::Peace => q.reward = (p.part * 100.0) as i32,
             _ => {}
         }
-        println!("динамический квест {id} ({}) создан: цель '{}', наниматель '{}', награда {}{}", kind.suffix(), q.target_name, q.hirer_name, q.reward, owner.as_ref().map_or(String::new(), |o| format!(", игроку {o}")));
-        if kind == Type::Peace && owner.is_none() {
+        println!("динамический квест {id} ({}) создан: цель '{}', наниматель '{}', награда {}", kind.suffix(), q.target_name, q.hirer_name, q.reward);
+        if kind == Type::Peace {
             message(sh, "fm_relation_changed", Vec::new());
         }
         Some(id)
     }
 
-    /// Награда «уничтожить» — доля силы цели (`_CalcReward`), не меньше наименьшей.
-    fn destroy_reward(&self, sh: &Shared, id: i32) -> i32 {
-        let p = self.protos[Type::Destroy as usize];
-        let r = (sh.world.schwarz.get(&self.quests[&id].target).copied().unwrap_or(0) as f32 * p.part) as i32;
-        if r > p.min_reward { r } else { p.min_reward }
-    }
-
-    /// `_CalcReward` по виду квеста для игрока `who` (нет игрока — наименьшая награда).
-    fn calc_reward(&self, sh: &Shared, id: i32, who: Option<i32>) -> i32 {
+    /// `_CalcReward` по виду квеста.
+    fn calc_reward(&self, sh: &Shared, id: i32) -> i32 {
         let q = &self.quests[&id];
         let p = self.protos[q.kind as usize];
         let w = &sh.world;
-        let Some(who) = who else { return p.min_reward };
-        let Some(vehicle) = w.player_vehicle_of(who) else { return p.min_reward };
+        let Some(vehicle) = w.player_vehicle() else { return p.min_reward };
         let at_least = |r: i32| if r > p.min_reward { r } else { p.min_reward };
         match q.kind {
             // Чем сильнее цель, тем больше плата.
@@ -548,13 +465,16 @@ impl Manager {
             }
             // Мир стоит доли денег игрока (или его силы) — награда отрицательная.
             Type::Peace => {
-                let Some(player) = w.get(who) else { return 0 };
-                let base = if self.peace_from_schwarz { player_schwarz(w, who) as f32 } else { player.money as f32 };
+                let Some(player) = w.player.and_then(|p| w.get(p)) else { return 0 };
+                let base = if self.peace_from_schwarz { player_schwarz(w) as f32 } else { player.money as f32 };
                 let price = (base * p.part) as i32;
                 -at_least(price)
             }
             Type::Hunt => {
-                at_least((player_schwarz(w, who) as f32 * p.part) as i32)
+                if w.player.is_none() {
+                    return 0;
+                }
+                at_least((player_schwarz(w) as f32 * p.part) as i32)
             }
         }
     }
@@ -568,13 +488,9 @@ impl Manager {
             return;
         }
         q.status = new;
-        let (kind, reward, hirer, show_money, complete_msg, taker) = (q.kind, q.reward, q.hirer, q.show_money, q.complete_msg, q.taker);
-        // Поручение гостя у хоста: деньги, сообщения и его охота — у гостя по зеркалу (№220).
-        let foreign = q.owner.is_some();
+        let (kind, reward, hirer, show_money, complete_msg) = (q.kind, q.reward, q.hirer, q.show_money, q.complete_msg);
         println!("Dynamic quest id {id} status changed to {new:?}");
-        // Кому идут деньги и охота: взявший квест игрок, а у не взятого — хост.
-        let who = taker.or(sh.world.player);
-        let player = who.is_some() && !foreign;
+        let player = sh.world.player.is_some();
         match new {
             Status::Processing => {
                 self.on_take(sh, id);
@@ -586,7 +502,7 @@ impl Manager {
                 if !player {
                     return self.after_status(sh, id, hirer);
                 }
-                if let Some(p) = who {
+                if let Some(p) = sh.world.player {
                     sh.world.add_money(p, reward as i64);
                 }
                 if kind == Type::Hunt {
@@ -627,51 +543,16 @@ impl Manager {
     /// Конец `_SetStatus`: город нанимателя пересматривает, есть ли у него идущее поручение
     /// (`GenerateNewDynamicQuestIfNeeded`), интерфейс узнаёт о смене (`66547`).
     fn after_status(&mut self, _sh: &mut Shared, id: i32, hirer: i32) {
-        // В сети город занят для каждого игрока отдельно: своё нерешённое поручение есть только у него.
-        let owner = self.quests.get(&id).and_then(|q| q.owner.clone());
         if self.towns.contains_key(&hirer) {
-            let busy = self.quests.values().any(|q| q.hirer == hirer && q.owner == owner && q.status < Status::Complete);
-            let t = self.towns.get_mut(&hirer).unwrap();
-            match owner.clone() {
-                None => t.generated = busy,
-                Some(o) if busy => _ = t.guests.insert(o),
-                Some(o) => _ = t.guests.remove(&o),
-            }
+            let busy = self.quests.values().any(|q| q.hirer == hirer && q.status < Status::Complete);
+            self.towns.get_mut(&hirer).unwrap().generated = busy;
         }
-        // Журнал хоста чужих поручений не знает.
-        if owner.is_none() {
-            self.changed.push(id);
-        }
+        self.changed.push(id);
     }
 
-    /// `DynamicQuest::Take` хостом.
+    /// `DynamicQuest::Take`.
     pub fn take(&mut self, sh: &mut Shared, id: i32) {
-        let who = sh.world.host();
-        self.take_by(sh, id, who);
-    }
-
-    /// `DynamicQuest::Take` игроком `who`: награда и деньги за квест достанутся ему.
-    pub fn take_by(&mut self, sh: &mut Shared, id: i32, who: i32) {
-        let vehicle = sh.world.player_vehicle_of(who);
-        if let Some(q) = self.quests.get_mut(&id) {
-            if q.status == Status::NotTaken && who >= 0 {
-                q.taker = Some(who);
-                // Охота второго игрока идёт за его машиной; у хоста цель остаётся привязанной при создании (как в одиночной игре).
-                if let (Type::Hunt, Some(v), true) = (q.kind, vehicle, Some(who) != sh.world.player) {
-                    q.target = v;
-                }
-            }
-        }
         self.set_status(sh, id, Status::Processing);
-    }
-
-    /// Сеть, у хоста: гость `guest` берёт своё поручение (номер хоста). Повторы просьбы и чужое — мимо.
-    pub fn take_foreign(&mut self, sh: &mut Shared, guest: &str, id: i32) -> bool {
-        if !self.quests.get(&id).is_some_and(|q| q.owner.as_deref() == Some(guest) && q.status == Status::NotTaken) {
-            return false;
-        }
-        self.set_status(sh, id, Status::Processing);
-        true
     }
 
     /// `_OnTake` по виду: время взятия; мир решается сразу; охота начинает сезон; караван выходит.
@@ -681,15 +562,12 @@ impl Manager {
         q.take_time = time;
         match q.kind {
             Type::Peace => {
-                let target = q.target;
-                let q = self.quests[&id].clone();
-                // Цену мира гостя считает и платит он сам (по своим деньгам); отношения общие — у хоста.
-                if q.owner.is_none() {
-                    let reward = self.calc_reward(sh, id, q.taker.or(sh.world.player));
-                    self.quests.get_mut(&id).unwrap().reward = reward;
-                }
+                let (target, _) = (q.target, ());
+                let reward = self.calc_reward(sh, id);
+                self.quests.get_mut(&id).unwrap().reward = reward;
                 self.set_status(sh, id, Status::Complete);
-                if let Some(me) = self.owner_belong(&sh.world, &q) {
+                if let Some(p) = sh.world.player.and_then(|p| sh.world.get(p)) {
+                    let me = p.belong;
                     sh.world.relations.borrow_mut().set(me, target, 2.0);
                 }
             }
@@ -702,10 +580,6 @@ impl Manager {
     /// `DynamicQuestConvoy::_OnTake`: город нанимателя отправляет караван к локации цели
     /// (`Town::SpawnCaravanToLocation`).
     fn convoy_take(&mut self, sh: &mut Shared, id: i32) {
-        // Гость каравана не ставит: его выводит хост, гостю он виден призраками.
-        if self.net.mirror {
-            return;
-        }
         let (town, target) = (self.quests[&id].hirer, self.quests[&id].target);
         if !is_town(&sh.world, town) {
             println!("Error: NULL town in OnTake for dynamic quest {id}");
@@ -767,28 +641,15 @@ impl Manager {
             return;
         }
         let q = q.clone();
-        self.fail_message(sh, id, "fm_dynamic_quest_failed_because_hirer_becames_enemy", &q);
+        quest_message(sh, "fm_dynamic_quest_failed_because_hirer_becames_enemy", &q);
         self.set_status(sh, id, Status::Failed);
     }
 
-    /// Сообщение о провале: своё — сразу, чужое — владельцу с зеркалом (`fail_msg`).
-    fn fail_message(&mut self, sh: &mut Shared, id: i32, text: &'static str, q: &Quest) {
-        if q.owner.is_some() {
-            self.quests.get_mut(&id).unwrap().fail_msg = Some(text);
-        } else if text == "fm_convoy_failed" {
-            message(sh, text, Vec::new());
-        } else {
-            quest_message(sh, text, q);
-        }
-    }
-
     /// `DynamicQuestHunt::ConsiderPlayerKill`: враг игроку не из группировки нанимателя — в счёт.
-    /// Охоту гостя считает гость (`Op::Credit`), у хоста — только свои.
     fn consider_kill(&mut self, sh: &Shared, victim_belong: i32) {
         let w = &sh.world;
-        for q in self.quests.values_mut().filter(|q| q.owner.is_none() && q.kind == Type::Hunt && q.status == Status::Processing) {
-            // Враг игрока, взявшего охоту (хоста, если взял он).
-            let Some(me) = q.taker.or(w.player).and_then(|p| w.get(p)).map(|e| e.belong) else { continue };
+        let Some(me) = w.player.and_then(|p| w.get(p)).map(|e| e.belong) else { return };
+        for q in self.quests.values_mut().filter(|q| q.kind == Type::Hunt && q.status == Status::Processing) {
             let Some(hirer) = w.get(q.hirer) else { continue };
             if w.relations.borrow().tolerance(victim_belong, me) <= crate::game::ENEMY && victim_belong != hirer.belong {
                 q.frags += 1;
@@ -804,13 +665,13 @@ impl Manager {
             return self.set_status(sh, id, Status::Forgotten);
         }
         self.set_status(sh, id, Status::Complete);
-        // Охоту гостя оплатит он сам по своему счёту.
-        if self.is_foreign(id) {
+        if sh.world.player.is_none() {
             return;
         }
-        let Some(who) = self.quests[&id].taker.or(sh.world.player) else { return };
         let (reward, frags) = (self.quests[&id].reward, self.quests[&id].frags);
-        sh.world.add_money(who, (reward * (frags - 1)) as i64);
+        if let Some(p) = sh.world.player {
+            sh.world.add_money(p, (reward * (frags - 1)) as i64);
+        }
         let total = reward * frags;
         if total > 0 {
             message(sh, "fm_player_add_money", vec![MsgParam::Num(total as i64)]);
@@ -820,28 +681,15 @@ impl Manager {
     }
 
     /// `Town::_GenerateDynamicQuest`: до трёх попыток квеста случайного вида.
-    /// В сети хост даёт поручения и каждому гостю с машиной — отдельно (№220).
     fn generate(&mut self, sh: &mut Shared, town: i32) {
-        self.generate_for(sh, town, None);
-        let guests: Vec<String> = self.net.guests.iter().filter(|(_, v)| v.is_some()).map(|(g, _)| g.clone()).collect();
-        for g in guests {
-            self.generate_for(sh, town, Some(g));
-        }
-    }
-
-    fn generate_for(&mut self, sh: &mut Shared, town: i32, owner: Option<String>) {
         let Some(state) = self.towns.get_mut(&town) else { return };
-        match &owner {
-            None if state.generated => return,
-            None => state.generated = true,
-            Some(o) if state.guests.contains(o) => return,
-            Some(o) => _ = state.guests.insert(o.clone()),
+        if state.generated {
+            return;
         }
+        state.generated = true;
         if sh.rand.unit() > self.probability {
             return;
         }
-        // Цели «уничтожить» других игроков — не наши: у каждого свой бандит.
-        let taken: Vec<i32> = self.quests.values().filter(|q| q.kind == Type::Destroy && q.owner != owner && q.status <= Status::Processing).map(|q| q.target).collect();
         let mut made = None;
         for _ in 0..3 {
             if made.is_some() {
@@ -862,7 +710,6 @@ impl Manager {
                         // hta.exe 0x6f095d/0x6f099d: принимается пустое имя ИЛИ пустой FullName.
                         // В восстановленном Town::_GenerateDynamicQuest это условие перевёрнуто.
                         .filter(|e| e.name.is_empty() || self.full_names.get(&e.name.to_ascii_lowercase()).is_none_or(|f| f.is_empty()))
-                        .filter(|e| !taken.contains(&e.id))
                         .map(|e| e.id)
                         .collect();
                     if candidates.is_empty() {
@@ -871,14 +718,14 @@ impl Manager {
                     let target = candidates[Self::int_random(candidates.len(), sh)];
                     let name = self.random_target_name(sh);
                     sh.world.rename(target, &name);
-                    made = self.create_for(sh, Type::Destroy, target, town, owner.clone());
+                    made = self.create(sh, Type::Destroy, target, town);
                 }
                 // Доехать до другого города.
                 1 => {
                     let towns: Vec<i32> = sh.world.entities.iter().filter(|e| e.class == "Town" && e.id != town && e.alive && !e.name.is_empty()).map(|e| e.id).collect();
                     if !towns.is_empty() {
                         let t = towns[Self::int_random(towns.len(), sh)];
-                        made = self.create_for(sh, Type::Reach, t, town, owner.clone());
+                        made = self.create(sh, Type::Reach, t, town);
                     }
                 }
                 // Проводить караван туда, куда ходят караваны города.
@@ -893,7 +740,7 @@ impl Manager {
                         continue;
                     };
                     if !is_town(&sh.world, dest) {
-                        made = self.create_for(sh, Type::Convoy, dest, town, owner.clone());
+                        made = self.create(sh, Type::Convoy, dest, town);
                         continue;
                     }
                     if !sh.world.get(dest).is_some_and(|e| e.alive) {
@@ -903,16 +750,12 @@ impl Manager {
                         println!("Error: town for dynamic quest hasn't caravan location: '{dest_name}'");
                         continue;
                     }
-                    made = self.create_for(sh, Type::Convoy, dest, town, owner.clone());
+                    made = self.create(sh, Type::Convoy, dest, town);
                 }
-                // Охота на врагов: цель — сам игрок (в сети — машина того, чьё поручение).
+                // Охота на врагов: цель — сам игрок.
                 _ => {
-                    let v = match &owner {
-                        None => sh.world.player_vehicle(),
-                        Some(o) => self.net.guests.get(o).copied().flatten(),
-                    };
-                    if let Some(v) = v {
-                        made = self.create_for(sh, Type::Hunt, v, town, owner.clone());
+                    if let Some(v) = sh.world.player_vehicle() {
+                        made = self.create(sh, Type::Hunt, v, town);
                     }
                 }
             }
@@ -930,13 +773,6 @@ impl Manager {
 
     /// Шаг квестов (`Update` объектов): проверки целей, въезд в локации, караван, сезон охоты.
     fn step(&mut self, sh: &mut Shared, dt: f32, deaths: &[String], events: &[(String, i32)]) {
-        // Гость: решает хост (зеркало); сам он ведёт только таймер своей охоты — для окна счёта.
-        if self.net.mirror {
-            for q in self.quests.values_mut().filter(|q| q.kind == Type::Hunt && q.status == Status::Processing) {
-                q.time_passed = (q.time_passed + dt).min(self.protos[Type::Hunt as usize].season);
-            }
-            return;
-        }
         let ids: Vec<i32> = self.quests.keys().copied().collect();
         for id in ids {
             let Some(q) = self.quests.get(&id).cloned() else { continue };
@@ -967,9 +803,9 @@ impl Manager {
                         continue;
                     }
                     // Город поднимает `GE_OBJECT_ENTERS_LOCATION`, когда машина въезжает в его
-                    // локацию въезда; квест выполнен, если это машина игрока (в сети — того, чьё поручение).
+                    // локацию въезда; квест выполнен, если это машина игрока.
                     let w = &sh.world;
-                    let now = match (self.owner_vehicle(w, &q).and_then(|v| w.get(v)), settlement_location(w, q.target, LocationType::Enter).and_then(|l| w.get(l))) {
+                    let now = match (w.player_vehicle().and_then(|v| w.get(v)), settlement_location(w, q.target, LocationType::Enter).and_then(|l| w.get(l))) {
                         (Some(v), Some(l)) => v.pos.distance(l.pos) <= l.radius,
                         _ => false,
                     };
@@ -1013,7 +849,7 @@ impl Manager {
         } else if q.had_vehicles {
             // Опустевшая команда исчезает (`RemoveWhenChildrenDead`) — `GE_OBJECT_DIE`.
             if q.status == Status::Processing {
-                self.fail_message(sh, id, "fm_convoy_failed", &q);
+                message(sh, "fm_convoy_failed", Vec::new());
             }
             self.set_status(sh, id, Status::Forgotten);
             self.convoy_unsubscribe(id);
@@ -1032,8 +868,8 @@ impl Manager {
                 return;
             }
         }
-        // `Update`: расстояние от ближайшей машины каравана до машины игрока (в сети — того, чьё поручение).
-        let Some(player) = self.owner_vehicle(&sh.world, &q).and_then(|v| sh.world.get(v)).map(|e| e.pos) else { return };
+        // `Update`: расстояние от ближайшей машины каравана до машины игрока.
+        let Some(player) = sh.world.player_vehicle().and_then(|v| sh.world.get(v)).map(|e| e.pos) else { return };
         let dist = members.iter().filter_map(|&v| sh.world.get(v)).map(|e| e.pos.distance(player)).fold(1.0e10_f32, f32::min);
         let p = self.protos[Type::Convoy as usize];
         let qm = self.quests.get_mut(&id).unwrap();
@@ -1043,176 +879,11 @@ impl Manager {
         }
         qm.too_far += dt;
         if qm.too_far >= p.critical_time {
-            // Чужому — до смены состояния: зеркало несёт сообщение вместе с ней.
-            if q.owner.is_some() {
-                self.fail_message(sh, id, "fm_convoy_failed", &q);
-            }
             self.set_status(sh, id, Status::Forgotten);
             self.convoy_unsubscribe(id);
-            if q.owner.is_none() {
-                message(sh, "fm_convoy_failed", Vec::new());
-            }
+            message(sh, "fm_convoy_failed", Vec::new());
         }
     }
-}
-
-/// Сеть (№220): хост ведёт поручения гостей, гость держит зеркало своих.
-impl Manager {
-    /// Хост: поручения гостей, которых больше нет на связи, — прочь (без сообщений: показать их уже некому).
-    fn drop_departed(&mut self, sh: &mut Shared) {
-        let gone: Vec<i32> = self.quests.values().filter(|q| q.owner.as_ref().is_some_and(|o| !self.net.guests.contains_key(o))).map(|q| q.id).collect();
-        for id in gone {
-            let q = self.quests.remove(&id).unwrap();
-            if q.status != Status::Forgotten {
-                sh.world.remove(id);
-            }
-            let owner = q.owner.unwrap_or_default();
-            if let Some(t) = self.towns.get_mut(&q.hirer) {
-                t.guests.remove(&owner);
-            }
-            println!("динамический квест {id}: игрок {owner} ушёл — поручение снято");
-        }
-    }
-
-    /// Хост: поручения гостей в итог сюжета (`worldsync`), у каждого — `Owner`. Узел есть и пустым: пустой — у гостя
-    /// поручений нет вовсе.
-    pub fn mirror_node(&self) -> xml::Element {
-        let mut n = xml::Element::new("DynQuests");
-        for q in self.quests.values() {
-            let Some(owner) = q.owner.as_deref() else { continue };
-            let e = n.add(xml::Element::new("Q"));
-            e.set("Owner", owner).set("Id", q.id).set("Kind", q.kind.suffix()).set("Status", q.status as i32).set("Hirer", q.hirer).set("Target", q.target);
-            e.set("HirerName", &q.hirer_name).set("TargetName", &q.target_name).set("Reward", q.reward);
-            if let Some(m) = q.fail_msg {
-                e.set("Fail", m);
-            }
-        }
-        n
-    }
-
-    /// Гость: зеркало своих поручений хоста (`DynQuests` итога сюжета). Новое — свой объект-квест (номер свой, связь —
-    /// `NetQuests::ids`) с наградой по себе (кроме «уничтожить»: она по цели); смена состояния — через `set_status`, как
-    /// в одиночной игре: деньги, сообщения, журнал и охота — у себя; провал — с сообщением хоста. Чего у хоста больше
-    /// нет — забыто. Поручения не из зеркала (хоста из снимка) — забыты сразу.
-    fn apply_mirror(&mut self, sh: &mut Shared, node: &xml::Element) -> String {
-        let me = self.net.me.clone();
-        let mut log = Vec::new();
-        let mirrored: std::collections::BTreeSet<i32> = self.net.ids.values().copied().collect();
-        let stray: Vec<i32> = self.quests.keys().copied().filter(|id| !mirrored.contains(id)).collect();
-        for id in stray {
-            self.set_status(sh, id, Status::Forgotten);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for e in node.children_named("Q").filter(|e| e.attr("Owner") == Some(me.as_str())) {
-            let int = |k: &str| e.attr(k).and_then(|v| v.trim().parse::<i32>().ok());
-            let (Some(hid), Some(kind)) = (int("Id"), Type::ALL.into_iter().find(|t| e.attr("Kind") == Some(t.suffix()))) else { continue };
-            let status = Status::from_i32(int("Status").unwrap_or(0));
-            seen.insert(hid);
-            let id = match self.net.ids.get(&hid) {
-                Some(&l) => l,
-                // Решённое до нас (у хоста ещё не убрано) — не заводить.
-                None if status > Status::Processing => continue,
-                None => {
-                    let Some(l) = self.mirror_create(sh, kind, e) else { continue };
-                    self.net.ids.insert(hid, l);
-                    log.push(format!("новое {} {hid}→{l}", kind.suffix()));
-                    l
-                }
-            };
-            self.net.host_status.insert(id, status);
-            if status != Status::NotTaken {
-                self.net.takes.remove(&hid);
-            }
-            let Some(local) = self.quests.get(&id).map(|q| q.status) else { continue };
-            if local > Status::Processing || status == local || status == Status::NotTaken {
-                continue;
-            }
-            if local == Status::NotTaken {
-                self.set_status(sh, id, Status::Processing);
-            }
-            if status > Status::Processing {
-                if let Some(text) = e.attr("Fail").and_then(|t| IMPORTANT_MESSAGES.into_iter().find(|m| *m == t)) {
-                    let q = self.quests[&id].clone();
-                    if text == "fm_convoy_failed" {
-                        message(sh, text, Vec::new());
-                    } else {
-                        quest_message(sh, text, &q);
-                    }
-                }
-                if kind == Type::Hunt && status == Status::Complete {
-                    self.hunt_completion(sh, id);
-                } else {
-                    self.set_status(sh, id, status);
-                }
-            }
-            log.push(format!("{} {hid}: {status:?}", kind.suffix()));
-        }
-        let gone: Vec<(i32, i32)> = self.net.ids.iter().filter(|(h, _)| !seen.contains(h)).map(|(&h, &l)| (h, l)).collect();
-        for (h, l) in gone {
-            self.net.ids.remove(&h);
-            self.net.takes.remove(&h);
-            self.net.host_status.remove(&l);
-            self.set_status(sh, l, Status::Forgotten);
-            log.push(format!("{h}: снято"));
-        }
-        if log.is_empty() { String::new() } else { format!("поручения: {}", log.join(", ")) }
-    }
-
-    /// Гость: свой объект-квест по узлу зеркала. Охота — за своей машиной.
-    fn mirror_create(&mut self, sh: &mut Shared, kind: Type, e: &xml::Element) -> Option<i32> {
-        let proto = format!("dynamicQuest{}", kind.suffix());
-        let (class, _) = sh.world.class_of(&proto);
-        if class.is_empty() {
-            return None;
-        }
-        let id = sh.world.add(Entity::new(String::new(), proto, class, Kind::Other, -1, None));
-        let int = |k: &str| e.attr(k).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(-1);
-        let hunt = kind == Type::Hunt;
-        let target = if hunt { sh.world.player_vehicle().unwrap_or(-1) } else { int("Target") };
-        self.quests.insert(id, Quest {
-            id,
-            kind,
-            status: Status::NotTaken,
-            hirer: int("Hirer"),
-            target,
-            hirer_name: e.attr("HirerName").unwrap_or("").to_string(),
-            target_name: e.attr("TargetName").unwrap_or("").to_string(),
-            reward: int("Reward"),
-            take_time: 0,
-            show_money: !hunt,
-            complete_msg: if hunt { "fm_hunt_completed" } else { "fm_dynamic_quest_completed" },
-            watching: false,
-            inside: false,
-            caravan: -1,
-            location: -1,
-            too_far: 0.0,
-            had_vehicles: false,
-            taker: None,
-            arrived: Vec::new(),
-            frags: 0,
-            time_passed: -1.0,
-            owner: None,
-            fail_msg: None,
-        });
-        match kind {
-            Type::Reach | Type::Convoy | Type::Hunt => {
-                let r = self.calc_reward(sh, id, sh.world.player);
-                self.quests.get_mut(&id).unwrap().reward = r;
-            }
-            // Мир до взятия показывает «процент» цены (`_OnCreate`).
-            Type::Peace => {
-                self.quests.get_mut(&id).unwrap().reward = (self.protos[Type::Peace as usize].part * 100.0) as i32;
-                message(sh, "fm_relation_changed", Vec::new());
-            }
-            Type::Destroy => {}
-        }
-        Some(id)
-    }
-}
-
-/// Сеть, гость: зеркало своих поручений из итога сюжета хоста.
-pub fn apply_mirror(sh: &mut Shared, node: &xml::Element) -> String {
-    with(sh, |m, sh| m.apply_mirror(sh, node))
 }
 
 /// `Team::Stop`: машины встают, путь бросается, ИИ — в ожидание (команда 3).
@@ -1236,19 +907,11 @@ fn stop_team(sh: &mut Shared, team: i32) {
 /// с ненулевым шагом даёт поручение), сами квесты. `events` — события объектов этого кадра.
 pub fn update(sh: &mut Shared, dt: f32, deaths: &[String], events: &[(String, i32)]) {
     with(sh, |m, sh| {
-        // Забытые квесты, о которых интерфейс уже знает, уходят из списка. Забытые поручения гостей хост держит, пока
-        // гость на связи: зеркало несёт ему смену (и сообщение о провале).
+        // Забытые квесты, о которых интерфейс уже знает, уходят из списка.
         let changed = m.changed.clone();
-        m.quests.retain(|id, q| q.status != Status::Forgotten || changed.contains(id) || q.owner.is_some());
-        if m.net.host {
-            m.drop_departed(sh);
-        }
-        // Гость: смены отношений и провалы из-за них решает хост.
-        if m.net.mirror {
-            m.relation_changes.clear();
-        }
-        for (belong, owner) in std::mem::take(&mut m.relation_changes) {
-            let ids: Vec<i32> = m.quests.values().filter(|q| q.status == Status::Processing && q.owner == owner && sh.world.get(q.hirer).is_some_and(|h| h.belong == belong)).map(|q| q.id).collect();
+        m.quests.retain(|id, q| q.status != Status::Forgotten || changed.contains(id));
+        for belong in std::mem::take(&mut m.relation_changes) {
+            let ids: Vec<i32> = m.quests.values().filter(|q| q.status == Status::Processing && sh.world.get(q.hirer).is_some_and(|h| h.belong == belong)).map(|q| q.id).collect();
             for id in ids {
                 m.hirer_became_enemy(sh, id);
             }
@@ -1256,7 +919,7 @@ pub fn update(sh: &mut Shared, dt: f32, deaths: &[String], events: &[(String, i3
         for belong in std::mem::take(&mut m.kills) {
             m.consider_kill(sh, belong);
         }
-        if dt != 0.0 && !m.net.mirror {
+        if dt != 0.0 {
             let towns: Vec<i32> = m.towns.keys().copied().filter(|&t| sh.world.get(t).is_some_and(|e| e.alive)).collect();
             for t in towns {
                 m.generate(sh, t);
@@ -1289,37 +952,16 @@ pub fn spawn_caravan(sh: &mut Shared, town: i32, location: i32) -> Option<i32> {
     with(sh, |m, sh| m.spawn_caravan(sh, town, location))
 }
 
-/// `DynamicQuest::Take` из скрипта реплики. Гость берёт у себя сразу (журнал, мир, охота) и просит хоста
-/// (`NetQuests::takes`, шлёт `sim`): решает хост, его зеркало придёт следом.
+/// `DynamicQuest::Take` из скрипта реплики.
 pub fn take(sh: &mut Shared, id: i32) {
-    with(sh, |m, sh| {
-        if m.net.mirror {
-            if let Some((&host, _)) = m.net.ids.iter().find(|(_, &l)| l == id) {
-                m.net.takes.insert(host, f64::MIN);
-            }
-        }
-        m.take(sh, id)
-    });
+    with(sh, |m, sh| m.take(sh, id));
 }
 
-/// Сеть, у хоста: просьба гостя взять поручение.
-pub fn take_foreign(sh: &mut Shared, guest: &str, id: i32) -> bool {
-    with(sh, |m, sh| m.take_foreign(sh, guest, id))
-}
-
-/// `UpdateBeforeShowInConversation`: охота пересчитывает награду под нынешнюю силу игрока (хоста).
+/// `UpdateBeforeShowInConversation`: охота пересчитывает награду под нынешнюю силу игрока.
 pub fn before_show(sh: &mut Shared, id: i32) {
-    let who = sh.world.player;
-    before_show_for(sh, id, who);
-}
-
-/// То же для игрока `who`, который говорит с городом.
-pub fn before_show_for(sh: &mut Shared, id: i32, who: Option<i32>) {
     with(sh, |m, sh| {
-        // Охота пересчитывается всегда (оригинал); гостю показывают и прочие виды: награда `create` считана по хосту.
-        let guest = who != sh.world.player;
-        if m.quests.get(&id).is_some_and(|q| q.kind == Type::Hunt || guest) {
-            let r = m.calc_reward(sh, id, who);
+        if m.quests.get(&id).is_some_and(|q| q.kind == Type::Hunt) {
+            let r = m.calc_reward(sh, id);
             m.quests.get_mut(&id).unwrap().reward = r;
         }
     });
@@ -1327,29 +969,13 @@ pub fn before_show_for(sh: &mut Shared, id: i32, who: Option<i32>) {
 
 /// Игрок нанёс урон и группировка стала ему врагом (`DecToleranceWhenDamageFromPlayerInflicted`):
 /// квесты её городов провалены, а первый город, где игрока ещё терпят, даёт квест на мир.
-pub fn relation_turned(sh: &mut Shared, victim: i32, who: i32) {
-    // Гость: отношения и поручения на мир — у хоста.
-    if sh.world.dynamic.net.mirror {
-        return;
-    }
+pub fn relation_turned(sh: &mut Shared, victim: i32) {
     let Some(belong) = sh.world.get(victim).map(|e| e.belong) else { return };
-    sh.world.dynamic.relation_changes.push((belong, None));
-    let Some(me) = sh.world.player_vehicle_of(who).and_then(|v| sh.world.get(v)).map(|e| e.belong) else { return };
+    sh.world.dynamic.relation_changes.push(belong);
+    let Some(me) = sh.world.player_vehicle().and_then(|v| sh.world.get(v)).map(|e| e.belong) else { return };
     let town = sh.world.entities.iter().find(|e| e.class == "Town" && sh.world.relations.borrow().tolerance(e.belong, me) > crate::game::ENEMY).map(|e| e.id);
     if let Some(town) = town {
         with(sh, |m, sh| m.create(sh, Type::Peace, victim, town));
-    }
-}
-
-/// Хост: группировка стала врагом гостю `owner` от его урона (#115, отношения личные) — проваливаются его поручения её
-/// городов, а первый город, где его терпят, даёт ему поручение на мир (как `relation_turned` хосту).
-pub fn relation_turned_guest(sh: &mut Shared, victim_belong: i32, victim: Option<i32>, owner: &str) {
-    sh.world.dynamic.relation_changes.push((victim_belong, Some(owner.to_string())));
-    let Some(victim) = victim.filter(|&v| sh.world.get(v).is_some()) else { return };
-    let Some(me) = sh.world.dynamic.net.guests.get(owner).copied().flatten().and_then(|v| sh.world.get(v)).map(|e| e.belong) else { return };
-    let town = sh.world.entities.iter().find(|e| e.class == "Town" && sh.world.relations.borrow().tolerance(e.belong, me) > crate::game::ENEMY).map(|e| e.id);
-    if let Some(town) = town {
-        with(sh, |m, sh| m.create_for(sh, Type::Peace, victim, town, Some(owner.to_string())));
     }
 }
 
@@ -1521,199 +1147,5 @@ mod tests {
         assert_eq!(sh.world.get(player).unwrap().money, money - price);
         let me = sh.world.get(player).unwrap().belong;
         assert!((sh.world.relations.borrow().value(me, 1002) - 2.0).abs() < 1e-6);
-    }
-
-    /// Поручение, взятое вторым игроком, платит и берёт деньги с него: мир с группировкой стоит долю его денег.
-    #[test]
-    fn second_player_takes_quest() {
-        let s = south();
-        let mut sh = s.shared.borrow_mut();
-        let sh = &mut *sh;
-        let town = sh.world.find("TheTown").unwrap();
-        let host = sh.world.player.unwrap();
-        sh.world.get_mut(host).unwrap().money = 1000;
-        let guest = sh.world.add_test_player(10_000);
-        let bandit = sh.world.entities.iter().find(|e| e.belong == 1002).unwrap().id;
-        let peace = with(sh, |m, sh| m.create(sh, Type::Peace, bandit, town)).unwrap();
-        with(sh, |m, sh| m.take_by(sh, peace, guest));
-        assert_eq!(sh.world.dynamic.get(peace).unwrap().status, Status::Complete);
-        assert_eq!(sh.world.dynamic.get(peace).unwrap().taker, Some(guest));
-        assert_eq!(sh.world.get(guest).unwrap().money, 10_000 - (10_000_f32 * 0.15) as i64);
-        assert_eq!(sh.world.get(host).unwrap().money, 1000);
-    }
-
-    /// Охота, взятая гостем, идёт за его машиной, а деньги и бой считаются по нему, не по хосту.
-    #[test]
-    fn second_player_hunt_and_reach() {
-        let s = south();
-        let mut sh = s.shared.borrow_mut();
-        let sh = &mut *sh;
-        let town = sh.world.find("TheTown").unwrap();
-        let host = sh.world.player.unwrap();
-        let hv = sh.world.player_vehicle().unwrap();
-        let guest = sh.world.add_test_player(10_000);
-        let gv = sh.world.player_vehicle_of(guest).unwrap();
-        sh.world.get_mut(gv).unwrap().belong = 1002;
-        let hunt = with(sh, |m, sh| m.create(sh, Type::Hunt, hv, town)).unwrap();
-        assert_eq!(sh.world.dynamic.get(hunt).unwrap().target, hv);
-        with(sh, |m, sh| m.take_by(sh, hunt, guest));
-        let q = sh.world.dynamic.get(hunt).unwrap();
-        assert_eq!((q.taker, q.target), (Some(guest), gv));
-        // Награда для гостя при показе — по его силе, а не по хосту.
-        let peace_target = sh.world.entities.iter().find(|e| e.belong == 1002 && e.id != gv).unwrap().id;
-        let peace = with(sh, |m, sh| m.create(sh, Type::Peace, peace_target, town)).unwrap();
-        before_show_for(sh, peace, Some(guest));
-        assert_eq!(sh.world.dynamic.get(peace).unwrap().reward, -((10_000_f32 * 0.15) as i32));
-        // Поручение, взятое гостем, не закрывается, пока в город въехал хост.
-        let oil = sh.world.find("TheOilVillage").unwrap();
-        let reach = with(sh, |m, sh| m.create(sh, Type::Reach, oil, town)).unwrap();
-        with(sh, |m, sh| m.take_by(sh, reach, guest));
-        let enter = settlement_location(&sh.world, oil, LocationType::Enter).and_then(|l| sh.world.get(l)).map(|l| l.pos).unwrap();
-        sh.world.get_mut(hv).unwrap().pos = enter;
-        with(sh, |m, sh| m.step(sh, 0.1, &[], &[]));
-        assert_eq!(sh.world.dynamic.get(reach).unwrap().status, Status::Processing);
-        sh.world.get_mut(gv).unwrap().pos = enter;
-        with(sh, |m, sh| m.step(sh, 0.1, &[], &[]));
-        assert_eq!(sh.world.dynamic.get(reach).unwrap().status, Status::Complete);
-        let _ = host;
-    }
-
-    /// Машина гостя в реестре хоста (как объект призрака): прототип и группировка — как у машины хоста.
-    fn guest_car(sh: &mut Shared) -> i32 {
-        let hv = sh.world.player_vehicle().and_then(|v| sh.world.get(v)).unwrap();
-        let (proto, belong) = (hv.prototype.clone(), hv.belong);
-        let v = sh.world.create(&proto);
-        let e = sh.world.get_mut(v).unwrap();
-        e.kind = Kind::Vehicle(Some(9));
-        e.belong = belong;
-        v
-    }
-
-    /// №220: у гостя своё поручение «уничтожить», и не на бандита, которого уже дали хосту; бар хоста его не видит.
-    #[test]
-    fn net_guest_gets_own_destroy_target() {
-        let s = south();
-        let mut sh = s.shared.borrow_mut();
-        let sh = &mut *sh;
-        let town = sh.world.find("TheTown").unwrap();
-        let bandits: Vec<_> = sh.world.entities.iter().filter(|e| e.class == "Vehicle" && matches!(e.belong, 1002 | 1005)).map(|e| e.id).collect();
-        for &id in &bandits {
-            sh.world.get_mut(id).unwrap().kind = Kind::Vehicle(None);
-        }
-        // Годятся только двое.
-        let (b1, b2) = (bandits[0], bandits[1]);
-        for (id, name) in [(b1, "B1"), (b2, "B2")] {
-            sh.world.rename(id, name);
-            sh.world.get_mut(id).unwrap().kind = Kind::Vehicle(Some(0));
-        }
-        let car = guest_car(sh);
-        let seed = (0..1000).find(|&seed| {
-            let mut rand = crate::combat::Rand::new(seed);
-            rand.unit();
-            4 * rand.next() / 0x8000 == 0
-        }).unwrap();
-        with(sh, |m, sh| {
-            m.probability = 1.0;
-            m.names = vec!["u1".into(), "u2".into()];
-            m.net.host = true;
-            m.net.guests.insert("GST1".into(), Some(car));
-            let mine = m.create(sh, Type::Destroy, b1, town).unwrap();
-            sh.rand = crate::combat::Rand::new(seed);
-            m.generate_for(sh, town, Some("GST1".into()));
-            let q = m.quests.values().find(|q| q.owner.as_deref() == Some("GST1")).expect("поручение гостя");
-            assert_eq!((q.kind, q.target), (Type::Destroy, b2), "цель хоста гостю не дают");
-            assert_eq!(m.town_quests(town), [mine], "бар хоста показывает только его поручения");
-            assert!(m.towns[&town].guests.contains("GST1"));
-            assert!(!m.changed.contains(&q.id), "журнал хоста о чужом не знает");
-        });
-    }
-
-    /// №220: поручение гостя ведёт хост, гость держит зеркало: берёт у себя и просит хоста, выполненное хостом платит
-    /// гостю (не хосту); ушёл гость — поручение у хоста снято.
-    #[test]
-    fn net_guest_mirror_take_and_complete() {
-        let (hs, gs) = (south(), south());
-        let mut hs = hs.shared.borrow_mut();
-        let hs = &mut *hs;
-        let mut gs = gs.shared.borrow_mut();
-        let gs = &mut *gs;
-        let town = hs.world.find("TheTown").unwrap();
-        let oil = hs.world.find("TheOilVillage").unwrap();
-        let car = guest_car(hs);
-        hs.world.dynamic.net.host = true;
-        hs.world.dynamic.net.guests.insert("GST1".into(), Some(car));
-        let host_player = hs.world.player.unwrap();
-        let host_money = hs.world.get(host_player).unwrap().money;
-        let reach = with(hs, |m, sh| m.create_for(sh, Type::Reach, oil, town, Some("GST1".into()))).unwrap();
-        assert!(!hs.world.dynamic.town_quests(town).contains(&reach));
-        gs.world.dynamic.net.mirror = true;
-        gs.world.dynamic.net.me = "GST1".into();
-        // Чужое (другого гостя) гость не берёт.
-        let other = with(hs, |m, sh| m.create_for(sh, Type::Reach, oil, town, Some("GST2".into()))).unwrap();
-        hs.world.dynamic.net.guests.insert("GST2".into(), None);
-        apply_mirror(gs, &hs.world.dynamic.mirror_node());
-        let local = gs.world.dynamic.town_quests(town);
-        assert_eq!(local.len(), 1, "у гостя только своё");
-        let lq = local[0];
-        assert_eq!(gs.world.dynamic.get(lq).unwrap().kind, Type::Reach);
-        take(gs, lq);
-        assert_eq!(gs.world.dynamic.get(lq).unwrap().status, Status::Processing);
-        assert_eq!(gs.world.dynamic.net.takes.keys().copied().collect::<Vec<_>>(), [reach]);
-        assert!(take_foreign(hs, "GST1", reach));
-        assert!(!take_foreign(hs, "GST1", reach), "повтор просьбы — мимо");
-        assert!(!take_foreign(hs, "GST1", other), "чужое не взять");
-        apply_mirror(gs, &hs.world.dynamic.mirror_node());
-        assert!(gs.world.dynamic.net.takes.is_empty(), "хост ответил — просьба снята");
-        // Гость въехал в город цели (у хоста — его машина), хост засчитывает.
-        let enter = settlement_location(&hs.world, oil, LocationType::Enter).and_then(|l| hs.world.get(l)).map(|l| l.pos).unwrap();
-        hs.world.get_mut(car).unwrap().pos = enter;
-        with(hs, |m, sh| m.step(sh, 0.1, &[], &[]));
-        assert_eq!(hs.world.dynamic.quests[&reach].status, Status::Complete);
-        assert_eq!(hs.world.get(host_player).unwrap().money, host_money, "хосту за чужое не платят");
-        let gp = gs.world.player.unwrap();
-        let (before, reward) = (gs.world.get(gp).unwrap().money, gs.world.dynamic.get(lq).unwrap().reward);
-        assert!(reward > 0);
-        apply_mirror(gs, &hs.world.dynamic.mirror_node());
-        assert_eq!(gs.world.dynamic.get(lq).unwrap().status, Status::Complete);
-        assert_eq!(gs.world.get(gp).unwrap().money, before + reward as i64);
-        assert!(gs.messages.iter().any(|m| m.text == "fm_dynamic_quest_completed"));
-        // Гость ушёл.
-        hs.world.dynamic.net.guests.clear();
-        update(hs, 0.0, &[], &[]);
-        assert!(!hs.world.dynamic.quests.contains_key(&reach) && !hs.world.dynamic.quests.contains_key(&other));
-    }
-
-    /// №220: провал поручения гостя у хоста (наниматель стал врагом) — сообщение показывает гость, не хост.
-    #[test]
-    fn net_guest_fail_message_goes_to_owner() {
-        let (hs, gs) = (south(), south());
-        let mut hs = hs.shared.borrow_mut();
-        let hs = &mut *hs;
-        let mut gs = gs.shared.borrow_mut();
-        let gs = &mut *gs;
-        let town = hs.world.find("TheTown").unwrap();
-        let oil = hs.world.find("TheOilVillage").unwrap();
-        let car = guest_car(hs);
-        hs.world.dynamic.net.host = true;
-        hs.world.dynamic.net.guests.insert("GST1".into(), Some(car));
-        (gs.world.dynamic.net.mirror, gs.world.dynamic.net.me) = (true, "GST1".into());
-        let reach = with(hs, |m, sh| m.create_for(sh, Type::Reach, oil, town, Some("GST1".into()))).unwrap();
-        apply_mirror(gs, &hs.world.dynamic.mirror_node());
-        let lq = gs.world.dynamic.town_quests(town)[0];
-        take(gs, lq);
-        assert!(take_foreign(hs, "GST1", reach));
-        hs.messages.clear();
-        let belong = hs.world.get(town).unwrap().belong;
-        // Разрыв хоста чужое не трогает (#115).
-        hs.world.dynamic.relation_changes.push((belong, None));
-        update(hs, 0.0, &[], &[]);
-        assert_eq!(hs.world.dynamic.quests[&reach].status, Status::Processing);
-        hs.world.dynamic.relation_changes.push((belong, Some("GST1".into())));
-        update(hs, 0.0, &[], &[]);
-        assert_eq!(hs.world.dynamic.quests[&reach].status, Status::Failed);
-        assert!(hs.messages.is_empty(), "хосту о чужом провале не пишут");
-        apply_mirror(gs, &hs.world.dynamic.mirror_node());
-        assert_eq!(gs.world.dynamic.get(lq).unwrap().status, Status::Failed);
-        assert!(gs.messages.iter().any(|m| m.text == "fm_dynamic_quest_failed_because_hirer_becames_enemy"));
     }
 }

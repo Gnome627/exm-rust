@@ -188,11 +188,6 @@ const ITEM_HAND_VELOCITY: f32 = 0.174_532_94;
 const COMPLEX_HAND_VELOCITY: f32 = 0.017_453_292;
 
 impl ModelWnd {
-    /// Цвет, с которым выводится текстура модели (`m_curClr`): приглушить портрет.
-    pub fn set_color(&mut self, color: u32) {
-        self.color = color;
-    }
-
     fn new(wnd: usize, framing: Framing, hand_velocity: f32, full: bool, color: u32) -> ModelWnd {
         ModelWnd {
             wnd,
@@ -316,10 +311,6 @@ impl ModelWnd {
         ModelWnd::new(wnd, Framing::Item, ITEM_HAND_VELOCITY, true, 0xFFFF_FFFF)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// Ничего не показывать (`ClearCurrentModelWnd`, `GameDataClear`).
     pub fn clear(&mut self, ui: &mut Ui) {
         self.nodes.clear();
@@ -361,11 +352,6 @@ impl ModelWnd {
         if let Some(a) = self.anim.as_mut() {
             a.info.move_frame(&a.model, &a.clips, ms);
         }
-    }
-
-    /// Есть ли у модели анимация действия.
-    pub fn has_action(&self, action: usize) -> bool {
-        self.anim.as_ref().is_some_and(|a| a.clips.has(action))
     }
 
     /// Действие текущей анимации, её кадр и число кадров (`GetCurAnimation`, `CurAnimFrame`).

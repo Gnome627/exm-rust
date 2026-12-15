@@ -313,8 +313,6 @@ pub struct PrefabChild {
 
 #[derive(Default)]
 pub struct World {
-    /// Машины других игроков по сети (у хоста, `drive/ghosts.rs`): в сейв не пишутся.
-    pub remote: Vec<i32>,
     /// Объекты, приехавшие с игроком с другой карты (`put_passed`): их не создают заново, и случайный скин
     /// (`CreateObject` → `SetRandomSkin`) им не выпадает.
     pub passed: std::collections::HashSet<i32>,
@@ -329,10 +327,8 @@ pub struct World {
     /// Ящики «земли» (`FlushInReferenceChests`): бой ставит их на свободное место радиуса 1 м у точки
     /// (`GetValidPosition`), а не в саму машину.
     pub place_free: std::collections::HashSet<i32>,
-    /// Игрок для скриптов (`g_Player`): в сетевой игре — хост.
+    /// Игрок для скриптов (`g_Player`).
     pub player: Option<i32>,
-    /// Объекты всех игроков: первый — хост (он же `player`), остальные — подключённые (`add_player`).
-    pub players: Vec<i32>,
     pub level_name: String,
     /// Сторона карты, м.
     pub level_size: f32,
@@ -359,11 +355,6 @@ pub struct World {
     pub pass_cell: f32,
     /// Отношения группировок (`relationship.xml`): общая таблица с боем, её меняют и скрипты.
     pub relations: crate::game::SharedRelations,
-    /// Гость сети: свои личные отклонения отношений к себе (#115) — их ведёт хост (итог сюжета, `NetRelations`), гость
-    /// кладёт их поверх таблицы хоста и хранит в своём сейве.
-    pub net_relations: HashMap<i32, f32>,
-    /// Гость: свои отклонения из сейва отправлены хосту (раз за мир).
-    pub net_relations_sent: bool,
     /// Предметы и склады (`repository.rs`): размеры по типам ресурсов, кузова; склады машин и
     /// ящиков по номеру владельца.
     pub items: Rc<Catalog>,
@@ -935,7 +926,6 @@ impl World {
             }
             if kind == Kind::Player && self.player.is_none() {
                 self.player = Some(id);
-                self.players.insert(0, id);
                 if let Some(n) = obj.child("Runtime").and_then(|r| r.attr("NumVehicleWithoutName")).and_then(|v| v.trim().parse().ok()) {
                     self.vehicles_without_name = n;
                 }
@@ -1008,7 +998,7 @@ impl World {
                 if let (Some(p), Some(slot)) = (parent, obj.attr("SlotNum").and_then(|v| v.trim().parse::<i32>().ok()).filter(|&s| s >= 0)) {
                     if matches!(self.entities.get(p as usize).map(|e| &e.kind), Some(Kind::Vehicle(_))) {
                         self.gadgets.entry(p).or_default().insert(slot, id);
-                        if !self.from_save || obj.attr(crate::netsave::FRESH_START).is_some() {
+                        if !self.from_save {
                             crate::gadgets::apply_loaded(self, p, id);
                         } else if obj.attr(crate::gadgets::STACK_MARK).is_none() {
                             self.unmarked_gadgets.insert(id);
@@ -1028,15 +1018,7 @@ impl World {
                 };
                 self.npcs.insert(id, npc);
             }
-            let fill_start_tank = obj.attr(crate::netsave::FRESH_START).is_some() && !self.fuel.contains_key(&id);
             self.collect(game, obj, Some(id));
-            // Гость пропускает вступление, которое в nektomod заправляет машину. Ёмкость уже учитывает гаджет бака.
-            if fill_start_tank {
-                if let Some(chassis) = self.part_in(id, "CHASSIS") {
-                    let max = crate::affix::get(self, chassis, crate::affix::MAX_FUEL).max(0.0);
-                    self.fuel.insert(id, (max, max));
-                }
-            }
             // Машина игрока из сцены или сейва входит через `Player::AddChild`: безымянная получает имя
             // `PlayerVehicle_<игрок>_<n>` по счётчику, уже прочитанному из `Runtime`. Без имени скрипты её не находят
             // (r3m2: `GetName` прежней машины → `GarVehName`, обратно со Scout'а не пересесть).
@@ -1300,7 +1282,7 @@ impl World {
         }
     }
 
-    /// Предмет прилавка из узла `Item` (сцена карты, сейв, прилавки хоста по сети — `netshop`): объект с частями или
+    /// Предмет прилавка из узла `Item` (сцена карты, сейв): объект с частями или
     /// свойствами — на свою клетку, а занята — на первую свободную; не влез — пропадает.
     fn load_counter_item(&mut self, game: &Game, counter: Counter, id: i32, item: &xml::Element) {
         let Some(proto) = item.attr("Prototype").filter(|p| self.classes.contains_key(&p.to_ascii_lowercase())) else { return };
@@ -1362,41 +1344,6 @@ impl World {
             self.saved_trailers.insert(trailer, t.clone());
             // `_AttachExistingTrailer` → `LinkToParent`: и при загрузке старого сейва.
             self.set_belong(trailer, self.entities[id as usize].belong);
-        }
-    }
-
-    /// Сеть, гость (`netshop`): прилавки здания — как у хоста: прежние предметы уходят, узлы хоста встают на их места.
-    pub fn replace_counters(&mut self, game: &Game, building: i32, node: &xml::Element) {
-        for counter in Counter::ALL {
-            let Some(n) = node.child(counter.node()) else { continue };
-            let id = match self.counters.get(&(building, counter)) {
-                Some(&id) => id,
-                None => {
-                    let id = self.new_counter(building, counter);
-                    if counter == Counter::GunsAndGadgets {
-                        self.repos.get_mut(&id).unwrap().set_sorted(true);
-                    }
-                    id
-                }
-            };
-            let old: Vec<i32> = self.repos.get(&id).map(|r| r.items.iter().map(|it| it.obj).collect()).unwrap_or_default();
-            for o in old {
-                self.remove(o);
-            }
-            for item in n.children_named("Item") {
-                self.load_counter_item(game, counter, id, item);
-            }
-        }
-    }
-
-    /// Сеть, хост (`netshop::apply_trade`): предметы узла — на прилавки здания поверх того, что там лежит (гость продал).
-    pub fn add_counter_items(&mut self, game: &Game, building: i32, node: &xml::Element) {
-        for counter in Counter::ALL {
-            let Some(n) = node.child(counter.node()) else { continue };
-            let Some(&id) = self.counters.get(&(building, counter)) else { continue };
-            for item in n.children_named("Item") {
-                self.load_counter_item(game, counter, id, item);
-            }
         }
     }
 
@@ -1490,7 +1437,6 @@ impl World {
     /// `SaveVisitedMap`, уже без игрока.
     pub fn take_passed(&mut self) -> Option<Passed> {
         let player = self.player.take()?;
-        self.players.retain(|&p| p != player);
         let mut ids = Vec::new();
         let mut stack = vec![player];
         // Спутники (`NPCMotionController::SetPassedToAnotherMapStatus`): контроллер с машиной, а машина в
@@ -1582,7 +1528,6 @@ impl World {
     /// убирается), его машина — с ним. Машина игрока ждёт пересборки боем (`parts_changed`).
     pub fn put_passed(&mut self, p: Passed) {
         if let Some(old) = self.player.take() {
-            self.players.retain(|&p| p != old);
             self.remove(old);
         }
         let top = p.entities.iter().map(|e| e.id as usize + 1).max().unwrap_or(0);
@@ -1629,7 +1574,6 @@ impl World {
         self.time = p.time;
         self.relations = p.relations;
         self.player = Some(p.player);
-        self.players.insert(0, p.player);
         if let Some(v) = self.player_vehicle() {
             self.parts_changed.insert(v);
         }
@@ -1826,69 +1770,13 @@ impl World {
         self.player_vehicle_of(self.player?)
     }
 
-    /// Группировка игрока: его машины, нет машины — его самого.
-    pub fn player_belong(&self) -> Option<i32> {
-        self.player_vehicle().or(self.player).and_then(|id| self.get(id)).map(|e| e.belong)
-    }
-
-    /// Гость (#115): свои личные отклонения отношений — поверх таблицы хоста (после её загрузки или итога сюжета).
-    pub fn overlay_net_relations(&mut self) {
-        if let (false, Some(base)) = (self.net_relations.is_empty(), self.player_belong()) {
-            self.relations.borrow_mut().overlay(base, &self.net_relations);
-        }
-    }
-}
-
-/// Личные отклонения отношений игрока сети (#115) узлом `NetRelations`: `<Belong id tolerance/>` по группировкам.
-pub fn net_relations_node(values: &HashMap<i32, f32>) -> crate::formats::xml::Element {
-    let mut n = crate::formats::xml::Element::new("NetRelations");
-    let mut ids: Vec<&i32> = values.keys().collect();
-    ids.sort();
-    for b in ids {
-        n.add(crate::formats::xml::Element::new("Belong")).set("id", *b).set("tolerance", format!("{:.3}", values[b]));
-    }
-    n
-}
-
-pub fn parse_net_relations(e: &crate::formats::xml::Element) -> HashMap<i32, f32> {
-    e.children_named("Belong").filter_map(|b| Some((b.attr("id")?.trim().parse().ok()?, b.attr_f32("tolerance")?))).filter(|(_, v): &(i32, f32)| v.is_finite()).map(|(b, v)| (b, v.clamp(0.0, 3.0))).collect()
-}
-
-impl World {
-
     /// Машина игрока `who` (объект `Player`) — первая машина среди его детей.
     pub fn player_vehicle_of(&self, who: i32) -> Option<i32> {
         let player = self.get(who)?;
         player.children.iter().copied().find(|&c| matches!(self.entities[c as usize].kind, Kind::Vehicle(_)))
     }
 
-    /// Завести ещё одного игрока (сетевая игра): объект `Player` с деньгами. Хост остаётся первым и `World::player`.
-    #[allow(dead_code)] // зовёт сетевой слой (следующий этап), пока — тесты
-    pub fn add_player(&mut self, id: i32) {
-        if !self.players.contains(&id) {
-            self.players.push(id);
-        }
-    }
-
-    /// Второй игрок для проверок: объект `Player` того же прототипа, что у хоста, с деньгами `money` и своей машиной
-    /// (того же прототипа, что у машины хоста).
-    #[cfg(test)]
-    pub fn add_test_player(&mut self, money: i64) -> i32 {
-        let host = self.player.expect("хост");
-        let proto = self.get(host).unwrap().prototype.clone();
-        let vehicle_proto = self.player_vehicle().and_then(|v| self.get(v)).unwrap().prototype.clone();
-        let id = self.create(&proto);
-        assert_eq!(self.get(id).unwrap().kind, Kind::Player);
-        self.get_mut(id).unwrap().money = money;
-        let v = self.create(&vehicle_proto);
-        self.get_mut(v).unwrap().kind = Kind::Vehicle(None);
-        self.adopt(id, v);
-        self.add_player(id);
-        id
-    }
-
-    /// Хост для вызовов «кто» из окон и скриптов одиночной игры: `World::player` или −1, если игрока нет (`get(-1)` пуст).
-    pub fn host(&self) -> i32 {
+    pub fn player_id(&self) -> i32 {
         self.player.unwrap_or(-1)
     }
 
@@ -1944,8 +1832,6 @@ impl World {
 
     /// Убрать объект из мира вместе с детьми (`Obj::Remove`); предмет уходит и со склада.
     pub fn remove(&mut self, id: i32) {
-        // Ушедший игрок (отключился гость) не остаётся в списке висячим номером.
-        self.players.retain(|&p| p != id);
         if self.get(id).is_some_and(|e| e.alive) {
             self.detach_removed(id);
         }
@@ -2229,44 +2115,11 @@ impl World {
         self.to_ground(vehicle, left);
     }
 
-    /// Сеть (№286): выложенное из кузова на «землю» сразу получает ящик — первый из ящиков «земли» или новый у машины,
-    /// как при закрытии окна (`close_ground`). У оригинала ящик заводится только при закрытии, а окно держит мир; в сети
-    /// мир идёт, и пока окно открыто, выложенного не видел никто. Предмет остаётся на «земле», ящик лишь помнит его
-    /// (`ground_origin`) — общие ящики (`netchest::contents`) несут его другим сразу. Ответ — завёлся ли новый ящик.
-    pub fn ground_bind_dropped(&mut self, vehicle: i32) -> bool {
-        let Some(ground) = self.repos.get(&GROUND) else { return false };
-        let alive = |w: &Self, c: i32| w.get(c).is_some_and(|e| e.alive);
-        let loose: Vec<i32> = ground.items.iter().map(|it| it.obj).filter(|o| self.ground_origin.get(o).is_none_or(|&c| !alive(self, c))).collect();
-        if loose.is_empty() {
-            return false;
-        }
-        let mut chests = self.ground_chests.clone();
-        chests.sort_unstable();
-        let (chest, new) = match chests.into_iter().find(|&c| alive(self, c)) {
-            Some(c) => (c, false),
-            None => {
-                let c = self.create(GROUND_CHEST);
-                let pos = self.get(vehicle).map_or(Vec3::ZERO, |e| e.pos);
-                if let Some(e) = self.get_mut(c) {
-                    e.pos = pos;
-                }
-                self.place_free.insert(c);
-                self.created.push(c);
-                self.ground_chests.push(c);
-                (c, true)
-            }
-        };
-        for o in loose {
-            self.ground_origin.insert(o, chest);
-        }
-        new
-    }
-
     /// «Взять всё» (`GroundWnd::PickUpAll` → `PickUpNearbyObjects` без пересбора «земли»): всё, что
-    /// влезает, — с «земли» в кузов, кроме предметов ящиков вне досягаемости (`far`, сеть). Возвращает, сколько было и
+    /// влезает, — с «земли» в кузов. Возвращает, сколько было и
     /// сколько взято.
-    pub fn ground_pick_all(&mut self, vehicle: i32, far: &std::collections::HashSet<i32>) -> (usize, usize) {
-        let items: Vec<_> = self.repos.get(&GROUND).map_or(Vec::new(), |r| r.items.iter().filter(|it| !far.contains(&it.obj)).copied().collect());
+    pub fn ground_pick_all(&mut self, vehicle: i32) -> (usize, usize) {
+        let items: Vec<_> = self.repos.get(&GROUND).map_or(Vec::new(), |r| r.items.clone());
         let mut added = 0;
         if self.repos.contains_key(&vehicle) {
             for it in &items {
@@ -2477,7 +2330,7 @@ impl World {
         self.name_player_vehicle_of(player, vehicle);
     }
 
-    /// То же для игрока `player` (машина гостя именуется по его номеру).
+    /// То же для игрока `player`.
     pub fn name_player_vehicle_of(&mut self, player: i32, vehicle: i32) {
         if self.get(vehicle).is_some_and(|e| e.name.is_empty() && matches!(e.kind, Kind::Vehicle(_))) {
             let name = format!("PlayerVehicle_{player}_{}", self.vehicles_without_name);
@@ -2535,7 +2388,6 @@ impl World {
         if self.player_vehicle() != Some(vehicle) { self.left_vehicles.insert(vehicle); }
     }
 
-    /// То же для игрока `player`: пересаживается он, а не хост, и прежнюю машину теряет он.
     pub fn change_player_vehicle_of(&mut self, player: i32, new: i32) -> Option<i32> {
         self.get(player)?;
         self.get(new)?;
@@ -2724,29 +2576,6 @@ mod tests {
     }
 
     #[test]
-    fn guest_start_tank_uses_installed_capacity() {
-        use crate::affix::MAX_FUEL;
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
-        let map = game.root.join("data/maps/r1m1");
-        let chassis = crate::generator::default_parts(&game, "Bug01")["CHASSIS"].clone();
-        for starting_fuel in ["", r#"<Runtime Fuel="0"/>"#] {
-            let scene = crate::formats::xml::parse(&format!(r#"<DynamicScene>
-                <Object Prototype="player"><Object Name="GuestCar" Prototype="Bug01" ExmFresh="1">
-                    <Parts><CHASSIS present="yes" Prototype="{chassis}">{starting_fuel}</CHASSIS></Parts>
-                    <Object Prototype="additional_fuel_tank" SlotNum="0" ExmFresh="1"/>
-                </Object></Object>
-            </DynamicScene>"#)).unwrap();
-            let mut world = super::World::load(&game, &map, "r1m1", 4096.0);
-            world.from_save = true;
-            world.collect(&game, &scene, None);
-            let car = world.find("GuestCar").unwrap();
-            let base = crate::affix::default(&world, &chassis, MAX_FUEL).unwrap().0;
-            let max = base * 1.5;
-            assert_eq!(world.fuel[&car], (if starting_fuel.is_empty() { max } else { 0.0 }, max));
-        }
-    }
-
-    #[test]
     fn saved_trailer_inherits_tractor_belong() {
         let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
         let mut world = super::World::default();
@@ -2763,29 +2592,6 @@ mod tests {
         assert_eq!(world.get(trailer).unwrap().belong, 1001);
         world.set_belong(tractor, 1025);
         assert_eq!(world.get(trailer).unwrap().belong, 1025);
-    }
-
-    /// Игроки: хост (`World::player`) первый в `players`, у второго своя машина и свои деньги.
-    #[test]
-    fn players_list() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
-        let game = crate::game::Game::open(root).expect("игра");
-        let mut world = super::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
-        let host = world.player.expect("хост");
-        assert_eq!(world.players, [host]);
-        assert_eq!(world.host(), host);
-        let guest = world.add_test_player(500);
-        assert_eq!(world.players, [host, guest]);
-        assert_eq!(world.player, Some(host));
-        assert_eq!(world.money_of(guest), 500);
-        let (hv, gv) = (world.player_vehicle().unwrap(), world.player_vehicle_of(guest).unwrap());
-        assert_eq!(world.player_vehicle_of(host), Some(hv));
-        assert_ne!(hv, gv);
-        // Передача на другую карту уносит хоста; гость остаётся в списке.
-        let passed = world.take_passed().expect("переезд");
-        assert_eq!(world.players, [guest]);
-        world.put_passed(passed);
-        assert_eq!(world.players, [host, guest]);
     }
 
     /// Безымянная машина игрока из сейва получает имя при загрузке (`Player::AddChild` после `LoadRuntimeValues`):
