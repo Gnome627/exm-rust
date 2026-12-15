@@ -148,13 +148,13 @@ const GFX_SLOTS: [(&str, &str, &str); 12] = [
 /// (№307) — под объёмными облаками, флажок трассировки — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
-const INLINE_ROWS: [(&str, &str); 8] = [
+const INLINE_ROWS: [(&str, &str); 9] = [
     ("ShadowDist", "exm_shadow_quality"),
-    ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
+    ("ImprovedWind", "exm_cloud_placement"), ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
     ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path"),
     ("Halo", "exm_bloom"), ("ChromaticAberration", "exm_bloom"), ("MotionBlur", "exm_bloom"),
 ];
-const CHECK_ROWS: [&str; 10] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace", "Halo", "ChromaticAberration", "MotionBlur"];
+const CHECK_ROWS: [&str; 11] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace", "Halo", "ChromaticAberration", "MotionBlur", "ImprovedWind"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
@@ -162,7 +162,7 @@ const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 /// Строки `CHECK_ROWS` с одним флажком.
-const NO_SLIDER: [&str; 3] = ["RayTrace", "Halo", "ChromaticAberration"];
+const NO_SLIDER: [&str; 4] = ["RayTrace", "Halo", "ChromaticAberration", "ImprovedWind"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -1300,7 +1300,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing")), ("Halo", tr("gfx.halo")), ("ChromaticAberration", tr("gfx.chromatic_aberration")), ("MotionBlur", tr("gfx.motion_blur"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing")), ("Halo", tr("gfx.halo")), ("ChromaticAberration", tr("gfx.chromatic_aberration")), ("MotionBlur", tr("gfx.motion_blur")), ("ImprovedWind", tr("gfx.improved_wind"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1520,6 +1520,7 @@ impl Menu {
         self.set_check(self.page_child(0, "checkHalo"), g.halo);
         self.set_check(self.page_child(0, "checkChromaticAberration"), g.chromatic_aberration);
         self.set_check(self.page_child(0, "checkVolClouds"), g.vol_clouds);
+        self.set_check(self.page_child(0, "checkImprovedWind"), g.improved_wind);
         for (name, enabled) in [
             ("checkRayTrace", ray_supported),
             ("cbVolClouds", g.vol_clouds),
@@ -2439,6 +2440,7 @@ impl Menu {
             "checkChromaticAberration" => self.settings.graphics.chromatic_aberration = on,
             "checkMotionBlur" => self.settings.graphics.motion_blur = on,
             "checkAo" => self.settings.graphics.ao = on,
+            "checkImprovedWind" => self.settings.graphics.improved_wind = on,
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => {
                 self.settings.graphics.vol_clouds = on;
@@ -3890,6 +3892,11 @@ mod tests {
         assert_eq!(y(&m, "lblVolClouds"), y(&m, "lblCloudShadows") + step);
         let cloud_check = m.page_child(0, "checkVolClouds").unwrap();
         let cloud_combo = m.page_child(0, "cbVolClouds").unwrap();
+        let wind = m.page_child(0, "checkImprovedWind").unwrap();
+        assert_eq!(y(&m, "lblImprovedWind"), y(&m, "lblVolClouds") + step);
+        assert!(m.settings.graphics.improved_wind);
+        m.on_check(wind, false);
+        assert!(!m.settings.graphics.improved_wind);
         let check = m.ui.wnds[cloud_check].bounds;
         let list = m.ui.wnds[cloud_combo].bounds;
         assert!((check.y + 0.5 * check.h - list.y - 0.5 * list.h).abs() <= 3.0);

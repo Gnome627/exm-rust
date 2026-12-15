@@ -8084,6 +8084,7 @@ impl Drive {
             water_from: w.water_waves().1,
             sky_dome: w.sky_dome(self.sky_dome_base),
             water_seconds: w.water_seconds,
+            airflow: w.airflow(self.physics.render_alpha),
             sky: w.color(weather::SKY),
             fog: w.color(weather::FOG),
             ambient: w.color(weather::AMBIENT),

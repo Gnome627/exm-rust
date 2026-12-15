@@ -110,7 +110,27 @@ fn tree_bend(p: vec3<f32>) -> vec3<f32> {
 fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at: vec3<f32>, pressed: f32) -> vec3<f32> {
     let draw = g.wind.w;
     let d = distance(at, g.camera.xyz);
-    if (uv.y > 0.3 || d > 0.75 * draw || draw <= 0.0) {
+    if (draw <= 0.0) {
+        return world;
+    }
+    if (g.wind.z < 0.0) {
+        let speed = length(g.airflow.xy);
+        let direction = g.airflow.xy / max(speed, 0.001);
+        let crosswind = vec2<f32>(-direction.y, direction.x);
+        let p = at.xz - g.airflow.zw;
+        // Те же две волны по координатам мира, что и у пыли (`wind_dust.rs`).
+        let gust = 0.5 + 0.30 * sin(dot(p, vec2<f32>(0.086, 0.061)))
+                       + 0.20 * sin(dot(p, vec2<f32>(0.048, -0.095)) + 1.7);
+        let flutter = sin(dot(at.xz, vec2<f32>(1.4, 0.76)) - g.wind.z * 1.3);
+        let exposure = speed / (4.0 + speed);
+        let tip = 1.0 - smoothstep(0.15, 0.91, uv.y);
+        let bend = tip * (1.0 - pressed) * (1.0 - smoothstep(0.67 * draw, draw, d));
+        let shift = (direction * (0.13 + 0.81 * gust) + crosswind * (0.09 * flutter))
+            * exposure * bend;
+        let height = max(pos.y, 0.0) * length(m1);
+        return world + vec3<f32>(shift.x, -0.45 * dot(shift, shift), shift.y) * height;
+    }
+    if (uv.y > 0.3 || d > 0.75 * draw) {
         return world;
     }
     let k = 1.0 - min(d, draw) / draw;

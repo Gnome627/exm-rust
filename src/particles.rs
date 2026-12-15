@@ -1254,6 +1254,22 @@ pub struct Ground {
 const ROAD_CELL: f32 = 32.0;
 
 impl Ground {
+    pub fn on_road(&self, p: glam::Vec2) -> bool {
+        let cell = (p / ROAD_CELL).floor().as_ivec2();
+        self.roads.get(&(cell.x, cell.y)).is_some_and(|tris| tris.iter().any(|t| {
+            let [a, b, c] = t.map(|v| glam::Vec2::new(v.x, v.z));
+            let ab = b - a;
+            let ac = c - a;
+            let det = ab.perp_dot(ac);
+            if det.abs() < 1e-5 {
+                return false;
+            }
+            let u = (p - a).perp_dot(ac) / det;
+            let v = ab.perp_dot(p - a) / det;
+            u >= 0.0 && v >= 0.0 && u + v <= 1.0
+        }))
+    }
+
     pub fn new(level: &crate::level::Level) -> Ground {
         let mut roads: HashMap<(i32, i32), Vec<[Vec3; 3]>> = HashMap::new();
         for b in level.roads.iter().filter(|b| b.ground) {
@@ -1297,6 +1313,10 @@ const OWN_KEYS: u64 = 1 << 56;
 pub const WORLD_KEYS: u64 = 1 << 57;
 
 impl Particles {
+    pub fn ground(&self) -> Option<&Ground> {
+        self.ground.as_ref()
+    }
+
     /// Имена систем: `<ParticlesServer><Item id file>` из `commonservers.xml` и `servers.xml` карты (первое имя
     /// остаётся, как `AddItem` с уже известным именем).
     pub fn new(game: &Game, map_dir: Option<&std::path::Path>, ground: Option<Ground>) -> Particles {
