@@ -720,7 +720,7 @@ fn town_surface_light(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     var light = 0.0;
     for (var i = 0u; i < u32(g.blend.w); i++) {
         let town = g.town_fog[i];
-        let inverse_radii = town.inverse_radii.xyz;
+        let inverse_radii = town.inverse_radii.wyw;
         let offset = (world - town.center.xyz) * inverse_radii;
         let across = 1.0 - smoothstep(0.13, 0.81, dot(offset.xz, offset.xz));
         let height = 1.0 - smoothstep(0.42, 0.89, abs(offset.y + 0.22));
