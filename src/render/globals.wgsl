@@ -664,10 +664,10 @@ fn fog_transmit(world: vec3<f32>) -> f32 {
     return fog_transmittance(world.y, length(world - g.camera.xyz));
 }
 
-// Первообразная плавного спада яркости (1 − x²)² от середины до края объёма.
+// Первообразная кубического спада (1 − x²)³. У границы ореол плавно растворяется в небе.
 fn town_fog_integral(x: f32) -> f32 {
     let x2 = x * x;
-    return x * (1.0 - x2 * (2.0 / 3.0 - x2 * 0.2));
+    return x * (1.0 - x2 * (1.0 - x2 * (0.6 - x2 / 7.0)));
 }
 
 fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
@@ -699,7 +699,7 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
         // а дымка между ним и камерой ослабляет дошедший свет.
         let a = (start - middle) / half_width;
         let b = (end - middle) / half_width;
-        let weighted_length = (town_fog_integral(b) - town_fog_integral(a)) * half_width * peak * peak;
+        let weighted_length = (town_fog_integral(b) - town_fog_integral(a)) * half_width * peak * peak * peak;
         let sample_at = (start + end) * 0.5;
         let y = g.camera.y + dir.y * sample_at;
         let local_density = dot(exp(-max(vec2<f32>(y - g.fog_opts.y), FOG_FLOOR) * g.fog_layer_shape.zw), g.fog_layer_eye.zw);
@@ -720,7 +720,7 @@ fn town_surface_light(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     var light = 0.0;
     for (var i = 0u; i < u32(g.blend.w); i++) {
         let town = g.town_fog[i];
-        let inverse_radii = town.inverse_radii.xyz;
+        let inverse_radii = vec3<f32>(town.inverse_radii.w, town.center.w, town.inverse_radii.w);
         let offset = (world - town.center.xyz) * inverse_radii;
         let across = 1.0 - smoothstep(0.13, 0.81, dot(offset.xz, offset.xz));
         let height = 1.0 - smoothstep(0.42, 0.89, abs(offset.y + 0.22));
