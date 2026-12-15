@@ -76,7 +76,7 @@ impl Dust {
                     continue;
                 }
                 let p = (Vec2::new(x as f32, z as f32) + Vec2::new(unit(hash(seed)), unit(hash(seed ^ 29)))) * PATCH;
-                let gust = gust_at(p - air.travel);
+                let gust = air.gust_at(p);
                 let strength = smooth(2.0, 6.5, speed * (0.65 + 0.95 * gust));
                 let loose = self.loose_at(p);
                 if unit(hash(seed ^ 71)) > loose * dry * strength || p.distance_squared(camera) > RANGE * RANGE {
@@ -157,11 +157,6 @@ impl Dust {
             out.draws.push(Draw { texture: None, blend: Blend::Alpha, soft_glow: true, first, count });
         }
     }
-}
-
-fn gust_at(p: Vec2) -> f32 {
-    0.5 + 0.30 * p.dot(Vec2::new(0.086, 0.061)).sin()
-        + 0.20 * (p.dot(Vec2::new(0.048, -0.095)) + 1.7).sin()
 }
 
 fn smooth(lo: f32, hi: f32, value: f32) -> f32 {

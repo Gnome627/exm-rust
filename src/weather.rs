@@ -117,6 +117,15 @@ pub struct Airflow {
     pub travel: Vec2,
 }
 
+impl Airflow {
+    /// Те же волны порывов в мировых координатах, что двигают траву в `model.wgsl`.
+    pub fn gust_at(self, xz: Vec2) -> f32 {
+        let p = xz - self.travel;
+        0.5 + 0.30 * p.dot(Vec2::new(0.086, 0.061)).sin()
+            + 0.20 * (p.dot(Vec2::new(0.048, -0.095)) + 1.7).sin()
+    }
+}
+
 /// Гроза (`WeatherThunderstorm`): числа в миллисекундах.
 #[derive(Clone)]
 struct Thunder {

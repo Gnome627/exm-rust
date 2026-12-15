@@ -118,7 +118,7 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
         let direction = g.airflow.xy / max(speed, 0.001);
         let crosswind = vec2<f32>(-direction.y, direction.x);
         let p = at.xz - g.airflow.zw;
-        // Те же две волны по координатам мира, что и у пыли (`wind_dust.rs`).
+        // Те же две волны по координатам мира, что и у пыли (`Airflow::gust_at`).
         let gust = 0.5 + 0.30 * sin(dot(p, vec2<f32>(0.086, 0.061)))
                        + 0.20 * sin(dot(p, vec2<f32>(0.048, -0.095)) + 1.7);
         let flutter = sin(dot(at.xz, vec2<f32>(1.4, 0.76)) - g.wind.z * 1.3);
