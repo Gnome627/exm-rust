@@ -39,13 +39,14 @@ const SHADOW_SIZE: u32 = 512;
 /// Фонарей с тенями (по шесть слоёв) и фар с тенями (по слою).
 const POINT_SHADOWS: usize = 6;
 const SPOT_SHADOWS: usize = 6;
-const ULTRA_SPOT_SHADOWS: usize = 20;
+// Динамические карты ближайших фар. Остальные сохраняют свои лучи без отдельной карты.
+const HEADLIGHT_SHADOWS: usize = 8;
 /// Граней кэша статики фонарей за кадр: фонарь, вошедший в ближайшие, набирает их за несколько кадров и до того
 /// светит без тени (кэш фонаря целиком — ~1 мс процессора, несколько сразу давали кадр в 5 мс).
 const CACHE_FACES_PER_FRAME: u32 = 2;
 /// Все шесть граней кэша нарисованы.
 const ALL_FACES: u8 = 0x3F;
-const LAYERS: usize = POINT_SHADOWS * 6 + ULTRA_SPOT_SHADOWS;
+const LAYERS: usize = POINT_SHADOWS * 6 + SPOT_SHADOWS + HEADLIGHT_SHADOWS;
 /// Атлас карт теней: клеток по ширине и высоте (клетка = слой `LAYERS`, строками). Шейдер (`light_visibility`) делит так же.
 const TILES_X: usize = 7;
 const TILES_Y: usize = LAYERS.div_ceil(TILES_X);
@@ -179,7 +180,7 @@ struct GpuLight {
 fn light_bounds(light: &GpuLight) -> (Vec3, Vec3) {
     let pos = Vec3::from_array([light.pos[0], light.pos[1], light.pos[2]]);
     let r = light.pos[3];
-    if light.info[1] >= 0.0 {
+    if light.color[3] < 0.5 {
         return (pos - Vec3::splat(r), pos + Vec3::splat(r));
     }
     let vp = Mat4::from_cols_array_2d(&light.vp).transpose();
@@ -675,6 +676,7 @@ impl LightPass {
         let mut views = Vec::new();
         let mut spots = 0;
         let mut projectors = 0;
+        let mut headlights = 0;
         for (_, s) in &near {
             let pos = s.at.w_axis.truncate();
             let mut l = GpuLight { pos: pos.extend(self.radius(s.desc)).into(), color: [0.0; 4], dir: [0.0; 4], info: [-1.0, 0.0, 0.0, 0.0], vp: Mat4::IDENTITY.to_cols_array_2d() };
@@ -724,7 +726,7 @@ impl LightPass {
                     l.dir = dir.extend(strength * s.dim).into();
                     l.info[1] = texture;
                     l.vp = vp.to_cols_array_2d();
-                    if lens.is_some() {
+                    if ultra {
                         let (lo, hi) = light_bounds(&l);
                         let center = (lo + hi) * 0.5;
                         let extent = (hi - lo) * 0.5;
@@ -732,15 +734,12 @@ impl LightPass {
                             continue;
                         }
                     }
-                    let has_shadow = shadows && spots < ULTRA_SPOT_SHADOWS && (lens.is_some() || projectors < SPOT_SHADOWS);
-                    // За пределами бюджета дальняя фара не должна просвечивать сквозь преграды.
-                    if lens.is_some() && !has_shadow {
-                        continue;
-                    }
+                    let has_shadow = shadows && if lens.is_some() { headlights < HEADLIGHT_SHADOWS } else { projectors < SPOT_SHADOWS };
                     if has_shadow {
                         let layer = POINT_SHADOWS * 6 + spots;
                         spots += 1;
                         projectors += usize::from(lens.is_none());
+                        headlights += usize::from(lens.is_some());
                         faces[layer] = vp.to_cols_array();
                         l.info[0] = layer as f32;
                         views.push(View { pos, radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)], group: s.group, lens });

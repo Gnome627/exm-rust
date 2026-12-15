@@ -14,6 +14,7 @@ pub(crate) mod grasspress;
 mod contour;
 mod godrays;
 mod froxel;
+mod town_fog;
 mod terrainshadow;
 pub mod film;
 pub mod gputime;
@@ -173,7 +174,7 @@ struct Globals {
     /// Сторона текселя каскадов солнечных теней, м, по порядку каскадов (`[0]` — 0–3, `[1].x` — 4).
     sun_texel: [[f32; 4]; 2],
     /// Плавная смена времени суток (`weather.rs`, сеть): x — доля нового лайтмапа и облаков (1 — прежние не нужны),
-    /// y — сила звёзд.
+    /// y — доля ночи, z — сила теней моделей, w — число объёмов подсветки от поселений.
     blend: [f32; 4],
     /// Туман: x — качество, y — средняя высота земли, z — сила рассеяния к солнцу, w — сила сумеречного слоя.
     fog_opts: [f32; 4],
@@ -218,6 +219,7 @@ struct Globals {
     fog_layer_shape: [f32; 4],
     /// Плотности слоёв на высоте камеры и плотности на метр с учётом текущей погоды.
     fog_layer_eye: [f32; 4],
+    town_fog: [town_fog::Volume; town_fog::MAX_TOWNS],
 }
 
 impl Globals {
@@ -1033,6 +1035,7 @@ pub struct Renderer {
     /// Тени рельефа под текущее солнце (№233): текстура горизонта, привязка 21 группы 0.
     terrain_shadow: terrainshadow::TerrainShadow,
     fog_seconds: f32,
+    town_fog: town_fog::TownFog,
     /// Обводка цели: проход и узлы кадра по ячейкам (`contour::SLOTS`).
     contour: contour::ContourPass,
     contours: Vec<(usize, Vec<ContourNode>)>,
@@ -1819,6 +1822,7 @@ impl Renderer {
             fog_grid: [0.0; 4],
             fog_layer_shape: [0.0; 4],
             fog_layer_eye: [0.0; 4],
+            town_fog: bytemuck::Zeroable::zeroed(),
         };
         let globals_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -2455,6 +2459,7 @@ impl Renderer {
             froxel,
             terrain_shadow,
             fog_seconds: 0.0,
+            town_fog: town_fog::TownFog::default(),
             contour,
             contours: Vec::new(),
             last_view: None,
@@ -2531,6 +2536,12 @@ impl Renderer {
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
         self.wet = look.wet;
+    }
+
+    pub fn sync_town_fog(&mut self, game: &Game, world: &crate::world::World) {
+        if self.graphics.fog != crate::graphics::Fog::Original && self.graphics.lights != crate::graphics::Lights::Original {
+            self.town_fog.sync(game, world);
+        }
     }
 
     /// Сменить лайтмап земли (`ChangeLightmapTexture`).
@@ -2936,6 +2947,7 @@ impl Renderer {
             let half = 0.785_398_2f32 * 0.5;
             let fov_y = if px.0 >= px.1 { 2.0 * (half.tan() / aspect).atan() } else { half * 2.0 };
             let mut g = self.globals;
+            g.blend[3] = 0.0;
             g.fog_opts[0] = g.fog_opts[0].min(1.0);
             let projection = Mat4::perspective_lh(fov_y, aspect, 1.0, 1000.0);
             g.view_proj = projection.to_cols_array_2d();
@@ -4896,9 +4908,10 @@ impl Renderer {
         let (light_count, light_views, headlight_far, headlight_count) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
         self.globals.forward[3] = headlight_far;
         self.globals.fog_grid[2] = (light_count - headlight_count) as f32;
-        let sky_air = air && light_count > headlight_count && self.sky.is_some();
+        let sky_air = air && !ultra && light_count > headlight_count && self.sky.is_some();
         self.globals.fog_grid[3] = u8::from(sky_air) as f32;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
+        self.town_fog.fill(&mut self.globals, &view_planes);
         self.queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&self.globals));
         // Проход вывода применяет яркость и дизеринг после всех постэффектов.
         let gamma = self.graphics.gamma();
@@ -4980,7 +4993,7 @@ impl Renderer {
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
             if light_count > 0 {
-                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count);
+                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count, ultra);
                 if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "свет в тумане"); }
             }
             if sky_air {

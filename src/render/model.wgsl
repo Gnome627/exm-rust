@@ -173,7 +173,7 @@ fn vs(in: VsIn) -> VsOut {
             let ray = p - g.camera.xyz;
             let depth = dot(ray, g.forward.xyz);
             let volume = fog_volume_at(ray, depth);
-            let fog = fog_sample_at(p.y, ray, depth, volume);
+            let fog = fog_sample_at(p, ray, depth, volume, true);
             var glow = vec3<f32>(0.0);
             if (volume.a >= 0.0) {
                 glow = air_glow(p);
@@ -181,7 +181,7 @@ fn vs(in: VsIn) -> VsOut {
             haze = 1.0 - fog.a;
             out.plant_tint = (fog.rgb + glow) / max(haze, 1.0e-4);
         } else {
-            haze = fog_analytic_amount(p);
+            haze = fog_analytic_amount(p, true);
         }
         let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
         var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;
@@ -256,7 +256,8 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
         fog = fog_color_dir(in.world - g.camera.xyz);
     }
     if (g.lights.y > 1.5) {
-        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y), out_a);
+        let glow = town_fog_glow(in.world - g.camera.xyz);
+        return vec4<f32>(mix(color + tex.rgb * ls, fog, in.grass.y) + glow, out_a);
     }
     return vec4<f32>(mix(color, fog, in.grass.y) * (vec3<f32>(1.0) + ls), out_a);
 }
@@ -664,10 +665,10 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     if (g.weather.w > 0.5) {
         return vec4<f32>(color, 1.0);
     }
-    // Источники света (опция «Источники света»): фонари и фары.
-    var ls = vec3<f32>(0.0);
+    // Рассеянный свет поселения и направленный свет фонарей и фар ложатся на фактуру до тумана.
+    var ls = town_surface_light(in.world, vn);
     if (g.lights.x > 0.5) {
-        ls = light_sum(in.world, n);
+        ls += light_sum(in.world, n);
     }
     return vec4<f32>(fog_and_lights(color, tex.rgb * ambient, ls, in.world), out_a);
 }

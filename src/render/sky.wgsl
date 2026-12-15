@@ -117,7 +117,21 @@ fn sky_fog(color: vec3<f32>, dir: vec3<f32>, visibility: f32) -> vec3<f32> {
     let ray = normalize(dir);
     let point = g.camera.xyz + ray * (g.params.w * 1.35);
     let through = fog_transmit(point);
-    let fogged = mix(fog_color_dir(ray), color, visibility * through);
+    let town_ray = ray * (g.fog.w / max(dot(ray, g.forward.xyz), 0.05));
+    let fogged = mix(fog_color_dir(ray), color, visibility * through) + town_fog_glow(town_ray);
+    if (g.fog_opts.x >= 1.5 && g.lights.w > 0.5 && g.lights.x > 0.5) {
+        let c = project_relative(ray);
+        let uv = c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5;
+        var head = 0.0;
+        if (g.forward.w > 0.0) {
+            head = soft_light_limit(sample_air_volume(uv, HEADLIGHT_LAYERS - 1.0).r, 0.08, 0.10);
+        }
+        // За куполом нет поверхности. Берём полную длину каждого из двух диапазонов.
+        if (g.fog_grid.z > 0.5) {
+            return fogged + vec3<f32>(head) + sample_air_volume(uv, AIR_LIGHT_VOLUME_SIZE.z - 1.0).gba;
+        }
+        return fogged + vec3<f32>(head);
+    }
     if (g.fog_opts.x >= 1.5 && g.fog_grid.w > 0.5) {
         let c = project_relative(ray);
         let uv = c.xy / c.w * vec2<f32>(0.5, -0.5) + 0.5;

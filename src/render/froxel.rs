@@ -24,6 +24,8 @@
 pub const SIZE: (u32, u32, u32) = (160, 90, 64);
 /// Сетка ореолов, слои чаще у камеры. Совпадает с AIR_LIGHT_VOLUME_SIZE.
 const AIR_LIGHT_SIZE: (u32, u32, u32) = (160, 90, 32);
+/// Экранная часть сетки на «Ультра», совпадает с ULTRA_AIR_LIGHT_SIZE.
+const ULTRA_AIR_LIGHT_SIZE: (u32, u32) = (96, 54);
 const HEADLIGHT_LAYERS: u32 = 16;
 /// На куполе нет геометрии, которая меняет длину луча. Для его мягких ореолов достаточно экранной карты.
 const SKY_AIR_SIZE: (u32, u32) = (384, 216);
@@ -205,6 +207,87 @@ fn air_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     textureStore(air_light_out, id, vec4<f32>(head, local));
 }
+
+// Столбцы хранят приращение света между соседними глубинами. У каждой нити
+// свой столбец, а у нитей одной группы соседние адреса на одном слое.
+var<workgroup> air_columns: array<array<vec4<f32>, 32>, 32>;
+
+fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>) {
+    let light = light_frame.sources[i];
+    let span = air_light_span(light, dir);
+    if (span.bounds.x >= span.bounds.y) {
+        return;
+    }
+    let headlight = light.info.y < 0.0;
+    let far = select(g.lights.z, g.forward.w, headlight);
+    let last = select(AIR_LIGHT_VOLUME_SIZE.z, HEADLIGHT_LAYERS, headlight) - 1.0;
+    let h = select(AIR_HALO_POINT, AIR_HALO_SPOT, light.color.w > 0.5);
+    let scale = AIR_LIGHT * h * h / span.width;
+    let a0 = atan((span.bounds.x - span.center) / span.width);
+    let a1 = atan((span.bounds.y - span.center) / span.width);
+    let step = (a1 - a0) / f32(AIR_SAMPLES_LOCAL);
+    let depth_scale = dot(dir, g.forward.xyz);
+    var through = 1.0;
+    if (!headlight) {
+        let near = clamp(span.center, 0.0, span.bounds.y);
+        through = fog_volume_sample(uv, near * depth_scale).a;
+    }
+    var start = span.bounds.x;
+    for (var s = 0u; s < AIR_SAMPLES_LOCAL; s += 1u) {
+        let angle = a0 + f32(s) * step;
+        let t = span.center + span.width * tan(angle + step * 0.5);
+        let end = select(span.center + span.width * tan(angle + step), span.bounds.y, s + 1u == AIR_SAMPLES_LOCAL);
+        var light_at_sample = air_light_scatter(i, span, dir, t);
+        if (any(light_at_sample > vec3<f32>(0.0)) && end > start) {
+            if (headlight) {
+                through = fog_volume_sample(uv, t * depth_scale).a;
+            }
+            light_at_sample *= scale * through;
+            let value = select(vec4<f32>(0.0, light_at_sample), vec4<f32>(light_at_sample.r, 0.0, 0.0, 0.0), headlight);
+            let first = min(u32(sqrt(start / far) * last) + 1u, u32(last));
+            let final_layer = min(u32(ceil(sqrt(end / far) * last)), u32(last));
+            var left = angle;
+            for (var z = first; z <= final_layer; z += 1u) {
+                let f = f32(z) / last;
+                var right = angle + step;
+                if (z < final_layer) {
+                    right = clamp(atan((f * f * far - span.center) / span.width), left, right);
+                }
+                air_columns[z][lane] += value * (right - left);
+                left = right;
+            }
+        }
+        start = end;
+    }
+}
+
+@compute @workgroup_size(8, 4)
+fn ultra_air_lights(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let size = vec2<u32>(ULTRA_AIR_LIGHT_SIZE);
+    if (any(id.xy >= size)) {
+        return;
+    }
+    let uv = cell_uv(id.xy, size);
+    let dir = cell_dir(uv);
+    let mask = air_light_mask(dir);
+    if (any(mask != vec4<u32>(0u))) {
+        let words = (u32(g.lights.x) + 31u) / 32u;
+        for (var word = 0u; word < words; word += 1u) {
+            var bits = mask[word];
+            while (bits != 0u) {
+                let i = word * 32u + firstTrailingBit(bits);
+                bits &= bits - 1u;
+                inject_air_light(lane, i, uv, dir);
+            }
+        }
+    }
+    let layers = select(u32(HEADLIGHT_LAYERS), u32(AIR_LIGHT_VOLUME_SIZE.z), g.fog_grid.z > 0.5);
+    var sum = vec4<f32>(0.0);
+    for (var z = 0u; z < layers; z += 1u) {
+        sum += air_columns[z][lane];
+        textureStore(air_light_out, vec3<u32>(id.xy, z), sum);
+    }
+}
 "#;
 
 const SKY_AIR: &str = r#"
@@ -284,6 +367,7 @@ pub struct Froxel {
     inject_layout: wgpu::BindGroupLayout,
     integrate_layout: wgpu::BindGroupLayout,
     air_light_pass: wgpu::ComputePipeline,
+    ultra_air_light_pass: wgpu::ComputePipeline,
     air_light_layout: wgpu::BindGroupLayout,
     sky_air: wgpu::TextureView,
     sky_air_pass: wgpu::ComputePipeline,
@@ -333,6 +417,8 @@ impl Froxel {
         });
         let air_light_pass = pipeline("air light volume", format!("{}\n{AIR_LIGHTS}{COMMON}", crate::render::wgsl::GLOBALS),
             "air_lights", &[globals_layout, &air_light_layout]);
+        let ultra_air_light_pass = pipeline("ultra air light volume", format!("{}\n{AIR_LIGHTS}{COMMON}", crate::render::wgsl::GLOBALS),
+            "ultra_air_lights", &[globals_layout, &air_light_layout]);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("froxel"),
             size: std::mem::size_of::<Params>() as u64,
@@ -366,7 +452,7 @@ impl Froxel {
         let (scatter, volume) = Self::textures(device, false);
         let volume_view = volume.create_view(&Default::default());
         Froxel { on: false, scatter, volume, volume_view, air_lights: None, inject, integrate, inject_layout, integrate_layout,
-            air_light_pass, air_light_layout, sky_air, sky_air_pass, sky_air_bind, params, binds: None, air_light_bind: None }
+            air_light_pass, ultra_air_light_pass, air_light_layout, sky_air, sky_air_pass, sky_air_bind, params, binds: None, air_light_bind: None }
     }
 
     fn textures(device: &wgpu::Device, on: bool) -> (wgpu::TextureView, wgpu::Texture) {
@@ -453,7 +539,7 @@ impl Froxel {
         pass.dispatch_workgroups(SIZE.0.div_ceil(8), SIZE.1.div_ceil(8), 1);
     }
 
-    pub(super) fn draw_air_lights(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, local: bool) {
+    pub(super) fn draw_air_lights(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup, local: bool, ultra: bool) {
         let Some(air_lights) = &self.air_lights else { return };
         let output = self.air_light_bind.get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -466,15 +552,16 @@ impl Froxel {
             })
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("air light volume"), timestamp_writes: None });
-        pass.set_pipeline(&self.air_light_pass);
+        pass.set_pipeline(if ultra { &self.ultra_air_light_pass } else { &self.air_light_pass });
         pass.set_bind_group(0, &*globals, &[]);
         pass.set_bind_group(1, &*output, &[]);
         let layers = if local { AIR_LIGHT_SIZE.2 } else { HEADLIGHT_LAYERS };
-        pass.dispatch_workgroups(AIR_LIGHT_SIZE.0.div_ceil(8), AIR_LIGHT_SIZE.1.div_ceil(4), layers.div_ceil(2));
+        let (width, height) = if ultra { ULTRA_AIR_LIGHT_SIZE } else { (AIR_LIGHT_SIZE.0, AIR_LIGHT_SIZE.1) };
+        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(4), if ultra { 1 } else { layers.div_ceil(2) });
         drop(pass);
         let mut destination = self.volume.as_image_copy();
         destination.origin.z = SIZE.2;
-        encoder.copy_texture_to_texture(air_lights.as_image_copy(), destination, volume_extent((AIR_LIGHT_SIZE.0, AIR_LIGHT_SIZE.1, layers)));
+        encoder.copy_texture_to_texture(air_lights.as_image_copy(), destination, volume_extent((width, height, layers)));
     }
 
     pub(super) fn draw_sky_air(&self, encoder: &mut wgpu::CommandEncoder, globals: &wgpu::BindGroup) {

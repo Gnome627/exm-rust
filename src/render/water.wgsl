@@ -129,7 +129,7 @@ fn refracted(px: vec2<f32>, world: vec3<f32>, normal: vec3<f32>, fresnel: f32, d
     let foam = max(object * (1.0 - smoothstep(0.0, 0.7, thick)) * smoothstep(0.35, 0.75, ripple.x) * 0.6, cap * edge);
     let light = min(vec3<f32>(1.0), g.ambient.rgb + g.diffuse.rgb * max(0.0, g.sun.y));
     if (foam > 0.0) {
-        color = mix(color, apply_fog(light * 0.92, world), foam);
+        color = mix(color, apply_fog(light * 0.92, world, false), foam);
     }
     return color;
 }
@@ -307,5 +307,5 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let path = depth / max(0.15, view.y);
     let absorption = 1.0 - exp(-path * 0.16);
     let alpha = select(mix(0.65, 0.98, fresnel), mix(absorption, 1.0, fresnel) * smoothstep(0.0, 0.12, depth), w.clock.y > 0.5);
-    return vec4<f32>(apply_fog(color, in.world), alpha);
+    return vec4<f32>(apply_fog(color, in.world, false), alpha);
 }
