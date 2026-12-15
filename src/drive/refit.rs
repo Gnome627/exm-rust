@@ -17,7 +17,7 @@ impl Drive {
                     piece.fate = Fate::Gone;
                 }
             }
-            (unit.dead, unit.gone, unit.vanished) = (true, true, true);
+            (unit.dead, unit.gone) = (true, true);
             self.physics.detach_trailer(&mut unit.car);
             self.physics.disable_car(&unit.car);
             if let Some(id) = self.entities.get_mut(i + 1).and_then(Option::take) {
@@ -117,7 +117,7 @@ impl Drive {
             }
             self.physics.remove_car(&old.car);
             for piece in old.parts.iter().chain(&old.wheels) { if let Some(h) = piece.handle { renderer.release_dynamic(h); } }
-            // Поля поведения (водитель, цель, очередь выстрелов, смерть, сеть) остаются у того же Unit.
+            // Поля поведения (водитель, цель, очередь выстрелов, смерть) остаются у того же Unit.
             old.car = fresh.car; old.parts = fresh.parts; old.wheels = fresh.wheels; old.guns = fresh.guns;
             old.suspensions = fresh.suspensions; old.hitch = fresh.hitch; old.camera = fresh.camera;
             old.base_speed = fresh.base_speed; old.base_torque = fresh.base_torque; old.max_speed = fresh.max_speed;

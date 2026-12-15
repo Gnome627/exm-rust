@@ -86,10 +86,6 @@ impl TargetInfo {
     /// группировки (`Belong_<N>_abb`).
     fn name(ui: &Ui, st: &InfoStatus) -> String {
         let full = ui.object_names.get(&st.name.to_ascii_lowercase()).or_else(|| ui.model_names.get(&st.prototype.to_ascii_lowercase())).cloned().unwrap_or_default();
-        // Сеть: машина другого игрока — «ник (машина)».
-        if let Some(nick) = st.nick.as_ref() {
-            return if full.is_empty() { nick.clone() } else { format!("{nick} ({full})") };
-        }
         let abb = ui.string(&format!("Belong_{}_abb", st.belong));
         if abb.is_empty() { full } else { format!("{full} ({abb})") }
     }
@@ -1770,13 +1766,6 @@ impl Hud {
             return;
         }
         if let Some(ask) = drive.take_ask() {
-            // Сеть: триггер спрашивает, пока открыто снаряжение в пути (мир под ним идёт, машина въехала в локацию), —
-            // окно закрывается, как кнопкой, до вопроса (issue #21, решение пользователя 27.10.2026).
-            if drive.net.is_some() && drive.in_town.is_none() {
-                if let Some(inv) = self.inventory.as_mut().filter(|i| i.open && !i.talking()) {
-                    inv.escape(&mut self.ui, drive);
-                }
-            }
             self.msgbox = super::msgbox::MsgBox::show(&mut self.ui, game, "", &ask.text, ask.buttons);
             self.script_ask = self.msgbox.is_some();
             if self.msgbox.is_none() {

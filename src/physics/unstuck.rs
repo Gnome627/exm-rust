@@ -102,7 +102,7 @@ mod tests {
         p.colliders.insert_with_parent(ColliderBuilder::cuboid(20.0, 1.0, 20.0).translation(Vector3::new(200.0, 9.0, 200.0)), world, &mut p.bodies);
         p.refresh_queries(true);
         for _ in 0..120 {
-            p.step(&mut [], &mut []);
+            p.step(None, &mut []);
         }
         let place = p.car_transform(&car);
         let (_, rot, pos) = place.to_scale_rotation_translation();

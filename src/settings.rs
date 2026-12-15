@@ -80,16 +80,6 @@ pub struct Settings {
     /// Устройство вывода звука вкладки «Звук» (`exm_audio_device`, просьба пользователя 21.11.2026, №322; у FMOD 3
     /// оригинала выбора нет): имя устройства, пусто — системное по умолчанию.
     pub audio_device: String,
-    /// Сетевая игра (пожелания #34, `EXM_COOP_TELEPORT`, `EXM_COOP_TRIGGERS`): гость встаёт к хосту на сюжетных
-    /// моментах; у хоста триггеры локаций замечают машины гостей. По умолчанию — оба включены.
-    pub coop_teleport: bool,
-    pub coop_triggers: bool,
-    /// Окно «Новая игра» движка: режим (0 — одиночная) и поля кооператива по `ui::menu::COOP_FIELDS` (ник, IP, порт,
-    /// пароль, идентификатор) — своё, у оригинала нет (`EXM_COOP_MODE`, `EXM_COOP_0`…`4` в `exm_settings.xml` профиля).
-    pub coop_mode: usize,
-    pub coop: [String; 5],
-    /// Аватар сетевой игры (`модель:скин:облик`, `EXM_COOP_AVATAR`).
-    pub coop_avatar: String,
 }
 
 // ------------------------------------------------------------------ где что лежит
@@ -363,7 +353,7 @@ fn write_own(path: &Path, name: &str, attrs: &[(String, String)]) -> std::io::Re
 }
 
 /// Свой файл движка (`exm_config.xml`, `exm_settings.xml`): пишется в UTF-8, а `xml::load` читает cp1251, как файлы
-/// игры — ник кооператива по-русски выходил кракозябрами.
+/// игры.
 pub(crate) fn load_own(path: &Path) -> Option<xml::Element> {
     let bytes = std::fs::read(path).ok()?;
     xml::parse(&String::from_utf8_lossy(&bytes)).ok()
@@ -403,11 +393,6 @@ impl Settings {
             gear_sound: false,
             gear_sound_volume: 100,
             audio_device: String::new(),
-            coop_teleport: true,
-            coop_triggers: true,
-            coop_mode: 0,
-            coop: Default::default(),
-            coop_avatar: String::new(),
         };
         if let Some(doc) = load_own(&engine_config(&game.root)) {
             for (k, v) in &doc.attrs {
@@ -431,8 +416,6 @@ impl Settings {
         self.day_smooth = true;
         self.weather_change = true;
         self.gravity = Gravity::default();
-        (self.coop_teleport, self.coop_triggers) = (true, true);
-        (self.coop_mode, self.coop, self.coop_avatar) = (0, Default::default(), String::new());
         for (id, v) in profile_params(&profile_file(root, profile)) {
             self.apply_param(&id, &v);
         }
@@ -474,15 +457,6 @@ impl Settings {
             "exm_gear_sound" => self.gear_sound = b,
             "exm_gear_sound_volume" => self.gear_sound_volume = f.map_or(self.gear_sound_volume, |x| x.max(0.0) as u32),
             "exm_audio_device" => self.audio_device = v.to_string(),
-            "EXM_COOP_TELEPORT" => self.coop_teleport = b,
-            "EXM_COOP_TRIGGERS" => self.coop_triggers = b,
-            "EXM_COOP_MODE" => self.coop_mode = f.map_or(0, |x| x.max(0.0) as usize),
-            "EXM_COOP_AVATAR" => self.coop_avatar = v.to_string(),
-            _ if id.starts_with("EXM_COOP_") => {
-                if let Some(slot) = id["EXM_COOP_".len()..].parse::<usize>().ok().and_then(|i| self.coop.get_mut(i)) {
-                    *slot = v.to_string();
-                }
-            }
             _ => {
                 if self.graphics.apply_param(id, v) {
                     return;
@@ -565,17 +539,12 @@ impl Settings {
             params.push((id, (self.help_shown.contains(&id["PP_".len()..]) as u8).to_string()));
         }
         write_params(root, profile, &params)?;
-        let mut own: Vec<(String, String)> = vec![
+        let own: Vec<(String, String)> = vec![
             ("EXM_DAY_CYCLE".into(), (self.day_cycle as u8).to_string()),
             ("EXM_DAY_SMOOTH".into(), (self.day_smooth as u8).to_string()),
             ("EXM_WEATHER_CHANGE".into(), (self.weather_change as u8).to_string()),
             ("EXM_GRAVITY".into(), match self.gravity { Gravity::ComRem => "comrem", Gravity::Original => "original" }.into()),
-            ("EXM_COOP_TELEPORT".into(), (self.coop_teleport as u8).to_string()),
-            ("EXM_COOP_TRIGGERS".into(), (self.coop_triggers as u8).to_string()),
-            ("EXM_COOP_MODE".into(), self.coop_mode.to_string()),
-            ("EXM_COOP_AVATAR".into(), self.coop_avatar.clone()),
         ];
-        own.extend(self.coop.iter().enumerate().map(|(i, v)| (format!("EXM_COOP_{i}"), v.clone())));
         write_own(&engine_profile_file(root, profile), "profile", &own)
     }
 }
@@ -628,7 +597,7 @@ pub fn migrate(root: &Path) {
             for (k, v) in load_own(&from.join(file)).map(|d| d.attrs).unwrap_or_default() {
                 if k.starts_with("PP_") {
                     params.push((k, v));
-                } else {
+                } else if !k.starts_with("EXM_COOP_") {
                     own.retain(|(o, _)| *o != k);
                     own.push((k, v));
                 }
@@ -715,8 +684,6 @@ mod tests {
         let tmp = temp("roundtrip");
         s.apply_param("EXM_GRAVITY", "original");
         assert_eq!(s.gravity, Gravity::Original);
-        // Поля кооператива: кириллица и кавычки в нике и пароле переживают запись (файл — UTF-8).
-        s.coop_mode = 2;
         // Смена времени суток (динамическая и постоянная) и смена погоды по умолчанию включены (№299); выключенные
         // переживают запись.
         assert!(s.day_cycle && s.day_smooth && s.weather_change);
@@ -724,7 +691,6 @@ mod tests {
         s.help_shown.insert("HELP_ID_INVENTORY".into());
         // Имя устройства звука — как его даёт система, с кириллицей и скобками.
         s.audio_device = "Динамики (Realtek(R) Audio)".into();
-        s.coop = ["Игрок \"2\"".into(), "10.0.0.5".into(), "27500".into(), "п<&>".into(), "AB12".into()];
         s.save(&tmp, Some("Тест")).expect("запись");
         set_current_profile(&tmp, "Тест").expect("выбор");
         assert_eq!(current_profile_in(&tmp).as_deref(), Some("Тест"));
@@ -764,7 +730,7 @@ mod tests {
         std::fs::write(old.join("profiles/Жаба/saves/00000000/saveinfo.xml"), "<SaveInfo Name=\"мой\"/>").unwrap();
         std::fs::write(old.join("config.xml"), "<config r_width=\"1920\" exm_bloom=\"1\" exm_fov=\"100\" />").unwrap();
         std::fs::write(old.join("profile.txt"), "Жаба").unwrap();
-        std::fs::write(old.join("profiles/Жаба/settings.xml"), "<profile PP_DIFFICULTY_LEVEL=\"2\" EXM_COOP_0=\"Ник\" />").unwrap();
+        std::fs::write(old.join("profiles/Жаба/settings.xml"), "<profile PP_DIFFICULTY_LEVEL=\"2\" EXM_DAY_CYCLE=\"1\" EXM_COOP_3=\"old\" />").unwrap();
         std::fs::write(old.join("profiles/Жаба/keybindings.lua"), "IMPULSES:UnbindAll()\n").unwrap();
         migrate(&tmp);
         assert!(!old.exists() && tmp.join("exm_profile_old").is_dir());
@@ -772,7 +738,8 @@ mod tests {
         assert_eq!((cfg.get("r_width").map(String::as_str), cfg.get("g_posteffectbloom").map(String::as_str), cfg.get("profile").map(String::as_str)), (Some("1920"), Some("1"), Some("Жаба")));
         assert_eq!(load_own(&engine_config(&tmp)).unwrap().attr("exm_fov"), Some("100"));
         assert_eq!(profile_param(&tmp, "Жаба", "PP_DIFFICULTY_LEVEL").as_deref(), Some("2"));
-        assert_eq!(load_own(&engine_profile_file(&tmp, "Жаба")).unwrap().attr("EXM_COOP_0"), Some("Ник"));
+        assert_eq!(load_own(&engine_profile_file(&tmp, "Жаба")).unwrap().attr("EXM_DAY_CYCLE"), Some("1"));
+        assert!(load_own(&engine_profile_file(&tmp, "Жаба")).unwrap().attr("EXM_COOP_3").is_none());
         assert!(bindings_file(&tmp, "Жаба").is_file());
         assert!(tmp.join("data/profiles/Жаба/saves/00000001/saveinfo.xml").is_file());
         let _ = std::fs::remove_dir_all(&tmp);

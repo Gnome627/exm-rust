@@ -20,7 +20,6 @@ use super::{Rect, Sprite, Ui};
 use crate::game::Game;
 use crate::garage::{Service, TradeKind};
 use crate::world::World;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Промежуток между строками списка и край его подложки (`CBList::AuxInfo`).
@@ -228,16 +227,7 @@ pub struct GarageView {
     slider_ratio: f32,
     /// Ползунок, который тянут мышью (`m_tracking`): строка открытого списка и место ползунка на экране.
     dragging: Option<(usize, Rect)>,
-    /// Сеть (`netshop`): кабины, кузова и машины прилавка, за которые сейчас идёт сделка у другого игрока, — его ник.
-    /// Строка подписана им, кнопка покупки выключена (решение пользователя 26.10.2026). Ставит окно снаряжения.
-    pub busy: HashMap<i32, String>,
-    /// Сеть (`netshop`): прилавки ведёт хост и они меняются под открытым списком. Ставит окно снаряжения; в одиночной
-    /// игре — нет, и список ведёт себя как у оригинала.
-    pub net: bool,
 }
-
-/// Подпись детали или машины прилавка, за которую идёт сделка у другого игрока (сеть).
-pub const BUSY: &str = "net.garage_busy";
 
 /// Кнопки `GarageWnd` (`AuxInfo`) и картинки кнопок служб со списком (`ServiceBtn…_`).
 const GARAGE_BUTTONS: [(&str, Option<&str>); 10] = [
@@ -405,7 +395,7 @@ impl GarageView {
         let slider_tex = [tex("sliderLeft"), tex("sliderRight"), tex("sliderBody"), tex("sliderThumb")];
         let slider_ratio = schema.as_ref().and_then(|s| s.attr("sliderNotchWidthRatio")).and_then(|v| v.trim().parse().ok()).unwrap_or(1.0);
         ui.detach(wnd);
-        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false, services, svc: None, slider_tex, slider_ratio, dragging: None, busy: HashMap::new(), net: false })
+        Some(GarageView { wnd, left, left_view, room_view, buttons, prices, lists, cur: None, trade, showroom, showroom_open: false, pressed: None, skins, skins_open: false, skin_changes: Vec::new(), layout_changed: false, services, svc: None, slider_tex, slider_ratio, dragging: None })
     }
 
     /// Мастерская на экране (`OnWorkshop`, `OnBuyVehicle`): справа `GarageWnd` или окно машин,
@@ -478,12 +468,8 @@ impl GarageView {
         }
         let room = self.showroom.as_ref().unwrap();
         let cur = world.get(room.cur).filter(|_| room.cur != -1);
-        let busy = self.busy.get(&room.cur).filter(|_| cur.is_some());
         if let Some(p) = room.price {
-            ui.wnds[p].caption = match busy {
-                Some(nick) => format!("{}: {nick}", crate::strings::tr(BUSY)),
-                None => cur.map_or(String::new(), |_| crate::shop::object_sell_price(game, world, building, room.cur).to_string()),
-            };
+            ui.wnds[p].caption = cur.map_or(String::new(), |_| crate::shop::object_sell_price(game, world, building, room.cur).to_string());
         }
         // Окно машины прилавка (`VehicleWnd::SetVehicleId`): имя, модель, характеристики, кабина и кузов, орудия.
         if let Some(v) = self.room_view.as_mut() {
@@ -493,7 +479,7 @@ impl GarageView {
         let parts = crate::skins::world_parts(game, world, room.cur);
         let skin = cur.map_or(-1, |e| e.skin);
         let skin_to = |fwd: bool| cur.is_some() && crate::skins::step(game, &world.skins_to_load, &parts, skin, fwd).is_some();
-        for (b, on) in [(room.prev, step(&room.list, room.cur, false) != -1), (room.next, step(&room.list, room.cur, true) != -1), (room.buy, room.cur != -1 && busy.is_none()), (room.skin_prev, skin_to(false)), (room.skin_next, skin_to(true))] {
+        for (b, on) in [(room.prev, step(&room.list, room.cur, false) != -1), (room.next, step(&room.list, room.cur, true) != -1), (room.buy, room.cur != -1), (room.skin_prev, skin_to(false)), (room.skin_next, skin_to(true))] {
             if let Some(b) = b {
                 if on {
                     ui.wnds[b].style &= !super::WS_DISABLE;
@@ -577,12 +563,6 @@ impl GarageView {
                 b.is_selected = true;
             }
         }
-    }
-
-    /// Идёт примерка скина (окно скинов открыто): машина и скин, что был до окна (`m_savedSkinId`) — его видят
-    /// другие игроки сети, пока скин не куплен (№215).
-    pub fn skin_preview(&self) -> Option<(i32, i32)> {
-        self.skins.as_ref().filter(|s| self.skins_open && s.vehicle != -1 && s.saved != -1).map(|s| (s.vehicle, s.saved))
     }
 
     /// Скин куплен (`OnBuySkin`): он остаётся, окно закрывается.
@@ -676,7 +656,7 @@ impl GarageView {
         use crate::garage as g;
         let service = self.services[i].service;
         let row = &mut self.services[i].rows[k];
-        let money = world.money_of(world.host()) as i32;
+        let money = world.money_of(world.player_id()) as i32;
         let units = row.notch;
         let max = g::service_max_units(game, world, service, row.obj);
         let unit_price = g::service_unit_price(game, world, building, vehicle, service, row.obj);
@@ -884,18 +864,6 @@ impl GarageView {
                     _ => continue,
                 };
             }
-            // Сеть: за деталь идёт сделка у другого игрока — его ник у имени, купить нельзя.
-            let busy = self.busy.get(&row.obj);
-            if let (Some(nick), Some(&(_, w))) = (busy, row.vals.iter().find(|(n, _)| *n == "wndName")) {
-                ui.wnds[w].caption = format!("{} ({}: {nick})", ui.wnds[w].caption, crate::strings::tr(BUSY));
-            }
-            if let Some(b) = row.buy {
-                if busy.is_some() {
-                    ui.wnds[b].style |= super::WS_DISABLE;
-                } else {
-                    ui.wnds[b].style &= !super::WS_DISABLE;
-                }
-            }
         }
     }
 
@@ -975,9 +943,9 @@ impl GarageView {
     pub fn update(&mut self, ui: &mut Ui, game: &Game, world: &World, building: i32, vehicle: i32, st: Option<&crate::drive::PlayerStatus>, now: u64) {
         use crate::garage as g;
         let services = [
-            (g::units_to_refuel(world, vehicle), g::possible_refuel(world, world.host(), vehicle)),
-            (g::units_to_repair(world, vehicle), g::possible_repair(game, world, world.host(), building, vehicle)),
-            (g::units_to_recharge(game, world, vehicle), g::possible_recharge(game, world, world.host(), vehicle)),
+            (g::units_to_refuel(world, vehicle), g::possible_refuel(world, world.player_id(), vehicle)),
+            (g::units_to_repair(world, vehicle), g::possible_repair(game, world, world.player_id(), building, vehicle)),
+            (g::units_to_recharge(game, world, vehicle), g::possible_recharge(game, world, world.player_id(), vehicle)),
         ];
         for (k, (needed, (possible, price))) in services.iter().enumerate() {
             if let Some(w) = self.prices[k] {
@@ -1018,16 +986,6 @@ impl GarageView {
         }
         if close {
             self.close_list(ui);
-        }
-        // Открытый список деталей: прилавок сменился (сеть: прилавки хоста, `netshop`; у оригинала список строится при
-        // открытии, и прилавок под ним не меняется) — строки заново. Только в сети.
-        if let Some(i) = self.cur.filter(|_| self.net) {
-            let resource = if self.lists[i].kind == TradeKind::Cabin { "CABIN" } else { "BASKET" };
-            if g::compatible_parts(game, world, building, vehicle, resource) != self.lists[i].rows.iter().map(|r| r.obj).collect::<Vec<_>>() {
-                self.lists[i].sel = None;
-                self.create_rows(ui, game, world, building, vehicle, i);
-                self.layout(ui, i);
-            }
         }
         self.update_rows(ui, game, world, building);
         // Открытый список службы (`AdvancedList::GameDataUpdate`): сменились части машины — строки заново

@@ -335,9 +335,6 @@ pub struct Physics {
     wheel_grip: HashMap<ColliderHandle, WheelGrip>,
     /// Пространство машины по телу (корпус, колёса, прицеп): внутри него столкновений нет.
     spaces: HashMap<RigidBodyHandle, RigidBodyHandle>,
-    /// Тела, которые касаются только неподвижного мира (№286: остовы и ящики в сети — их места у игроков расходятся,
-    /// и машина билась о то, чего у другого нет): машины и прочее подвижное проходят сквозь них.
-    passable: HashSet<RigidBodyHandle>,
     /// Прицеп по телу тягача (`m_trailerObjId`): прицеп — ребёнок тягача и переезжает вместе с ним.
     tows: HashMap<RigidBodyHandle, RigidBodyHandle>,
     /// Замер шага (`EXM_PROFILE`): колёса и управление, шаг мира rapier, разбор ударов, секунды.
@@ -444,7 +441,6 @@ struct Hooks<'a> {
     /// друг с другом их геометрии не сталкиваются.
     spaces: &'a HashMap<RigidBodyHandle, RigidBodyHandle>,
     flyers: &'a HashSet<RigidBodyHandle>,
-    passable: &'a HashSet<RigidBodyHandle>,
     /// Оси колёс в мире на этом шаге (`Wheel::GetDirection`) по коллайдеру колеса.
     wheel_axles: &'a HashMap<ColliderHandle, Vector3<f32>>,
     wheel_grip: &'a HashMap<ColliderHandle, WheelGrip>,
@@ -477,10 +473,6 @@ impl PhysicsHooks for Hooks<'_> {
             return None;
         }
         if let (Some(a), Some(b)) = (c.rigid_body1, c.rigid_body2) {
-            // Проходимое (№286) — только с неподвижным миром: оба подвижны или кинематичны — касания нет.
-            if (self.passable.contains(&a) || self.passable.contains(&b)) && !c.bodies[a].is_fixed() && !c.bodies[b].is_fixed() {
-                return None;
-            }
             if self.spaces.get(&a).is_some_and(|x| self.spaces.get(&b) == Some(x)) {
                 return None;
             }
@@ -653,9 +645,6 @@ pub struct Car {
     pub cruise: f32,
     /// Момент, навязанный скриптом (`Vehicle::SetForcedMaxTorque`), — вместо момента кабины.
     pub forced_torque: Option<f32>,
-    /// Машина другого игрока по сети: руль владельца. Мотора нет — колёса катятся сами, корпус ведёт поток поз
-    /// (`drive_remote`).
-    pub remote: Option<f32>,
     /// Турбоускорение (`m_turboThrottleTime`, `m_turboThrottleValue`): пока время не вышло, момент, предельная
     /// скорость и обороты — × значение, сцепление с грунтом — × значение² (`TurboAccelerationPusher`).
     pub turbo: (f32, f32),
@@ -687,11 +676,6 @@ impl Car {
     pub fn set_max_fuel(&mut self, max: f32) {
         self.engine.max_fuel = max.max(0.0);
         self.fuel = self.fuel.min(self.engine.max_fuel);
-    }
-
-    /// Поворот руля, радианы.
-    pub fn steer(&self) -> f32 {
-        self.steer
     }
 
     pub fn requested_steer(&self) -> f32 { self.requested_steer }
@@ -791,7 +775,6 @@ impl Physics {
             impact_min_speed: f32::NEG_INFINITY,
             wheel_grip: HashMap::new(),
             spaces: HashMap::new(),
-            passable: HashSet::new(),
             tows: HashMap::new(),
             colliders,
             impulse_joints: ImpulseJointSet::new(),
@@ -1705,32 +1688,7 @@ impl Physics {
         }
     }
 
-    /// Твёрда ли машина (корпус и колёса): выключенные коллайдеры не сталкиваются и не ловят лучи. Сеть: призрак, возникший
-    /// внутри своей машины, проходим, пока они не разъедутся.
-    /// Масса колеса — его коллайдера (`.mass`), а rapier считает массу тела только по включённым коллайдерам: колесо без
-    /// коллайдера — невесомое звено многозвенной связи (№270), и машина уходила в NaN (№281, №283: призрак гостя на старте
-    /// внутри машины хоста). Проходимое колесо держит ту же массу добавочной.
-    /// Тело (у машины — с колёсами) касается только неподвижного мира (№286): лежит на земле и постройках, а машины
-    /// и всё подвижное проходят сквозь него. Касания разбирает `filter_contact_pair` — коллайдерам тела нужен хук.
-    pub fn set_passable(&mut self, body: RigidBodyHandle) {
-        let wheels: Vec<RigidBodyHandle> = self.car_wheels.get(&body).map_or(Vec::new(), |w| w.iter().flatten().map(|w| w.body).collect());
-        for b in std::iter::once(body).chain(wheels) {
-            if !self.passable.insert(b) {
-                continue;
-            }
-            let Some(rb) = self.bodies.get(b) else { continue };
-            for &c in rb.colliders() {
-                if let Some(col) = self.colliders.get_mut(c) {
-                    col.set_active_hooks(col.active_hooks() | ActiveHooks::FILTER_CONTACT_PAIRS);
-                }
-            }
-        }
-    }
-
-    pub fn is_passable(&self, body: RigidBodyHandle) -> bool {
-        self.passable.contains(&body)
-    }
-
+    /// Скрытые машины сохраняют массу колёс при отключении столкновений.
     pub fn set_car_solid(&mut self, car: &Car, solid: bool) {
         let wheels = self.wheel_bodies(car.body);
         for b in std::iter::once(car.body).chain(wheels.iter().copied()) {
@@ -1748,30 +1706,6 @@ impl Physics {
                 }
             }
         }
-    }
-
-    /// Закрепить машину на месте (корпус и колёса — кинематические, без скоростей) или отпустить. Сеть: игрок в городе
-    /// стоит у ворот, пока мир идёт, — его не сдвинуть (`MULTYPLAYER-TODO.md`, «Синхронизация мира»).
-    pub fn pin_car(&mut self, car: &Car, pinned: bool) {
-        let kind = if pinned { RigidBodyType::KinematicPositionBased } else { RigidBodyType::Dynamic };
-        // Звеном многозвенной связи может быть только подвижное тело (№270): закреплённая машина — без связи колёс,
-        // как замороженная дистанционной физикой (`set_body_updating`), иначе rapier падает на шаге (#113, сбор у выезда).
-        if pinned {
-            self.detach_wheels(car.body);
-        }
-        for b in std::iter::once(car.body).chain(self.wheel_bodies(car.body)) {
-            if let Some(b) = self.bodies.get_mut(b) {
-                if b.body_type() != kind {
-                    b.set_linvel(Vector3::zeros(), true);
-                    b.set_angvel(Vector3::zeros(), true);
-                    b.set_body_type(kind, true);
-                }
-            }
-        }
-        if !pinned {
-            self.attach_wheels(car.body);
-        }
-        self.static_version += 1;
     }
 
     /// Вернуть спрятанную машину в мир (`PhysicObj::SetVisible` → `EnablePhysics`).
@@ -2056,25 +1990,6 @@ impl Physics {
             true
         });
         hits
-    }
-
-    /// Занято ли место под машину (сеть, безопасная расстановка — `drive/netplace.rs`): коробка `half` с поворотом `rot`
-    /// задевает постройки, обстановку, ломаемые объекты, невидимые стены или другие машины. Рельеф и дороги не в счёт
-    /// (на них машина и стоит), как и тела машин `except` с их колёсами и прицепами.
-    pub fn car_box_blocked(&self, center: Vec3, half: Vec3, rot: Quat, except: &[RigidBodyHandle]) -> bool {
-        let at = iso(center, rot);
-        let shape = Cuboid::new(Vector3::new(half.x, half.y, half.z));
-        let skip = |h: ColliderHandle, c: &Collider| {
-            self.terrain == Some(h) || self.roads.contains(&h) || c.parent().is_some_and(|b| except.contains(&self.spaces.get(&b).copied().unwrap_or(b)) || except.contains(&b))
-        };
-        let wanted = |h: ColliderHandle, c: &Collider| !skip(h, c);
-        let mut blocked = false;
-        self.q_intersections_with_shape(&at, &shape, QueryFilter::default().predicate(&wanted), |collider| {
-            // Убранный ломаемый объект (сбит и исчез) места не занимает.
-            blocked = self.breakable_colliders.get(&collider).is_none_or(|&i| !self.breakables[i].removed);
-            !blocked
-        });
-        blocked
     }
 
     /// Порог ломаемого объекта (`CriticalHitEnergy`), если он ещё стоит в мире.
@@ -2575,62 +2490,6 @@ impl Physics {
         Vec3::new(v.x, v.y, v.z)
     }
 
-    /// Угловая скорость корпуса, рад/с.
-    pub fn car_angvel(&self, car: &Car) -> Vec3 {
-        let v = self.bodies[car.body].angvel();
-        Vec3::new(v.x, v.y, v.z)
-    }
-
-    /// Колёса машины другого игрока (`Car::remote`): руль владельца, мотора и тормоза нет — колёса катятся по земле
-    /// сами, как у оригинала свободное колесо на шарнире.
-    fn coast(&mut self, car: &mut Car, steer: f32, rotation: UnitQuaternion<f32>) {
-        car.steer = steer;
-        car.on_ground = 0;
-        let wheels: Vec<_> = self.car_wheels.get(&car.body).map_or(Vec::new(), |ws| ws.iter().enumerate().filter_map(|(i, w)| w.as_ref().map(|w| (i, w.collider, w.joint, w.mount, w.toe))).collect());
-        for (i, collider, joint, mount, toe) in wheels {
-            let steering = car.wheels[i].1;
-            let steer_angle = steer * steering + toe;
-            if let Some(grip) = self.wheel_grip.get_mut(&collider) {
-                grip.side = 1.25;
-            }
-            if let Some(j) = self.wheel_joint(joint) {
-                j.set_local_frame1(iso(mount.w_axis.truncate(), Quat::from_rotation_y(steer_angle)));
-                j.set_motor_velocity(JointAxis::AngX, 0.0, 0.0);
-                j.set_motor_max_force(JointAxis::AngX, 0.0);
-            }
-            self.wheel_axles.insert(collider, rotation * (UnitQuaternion::from_axis_angle(&Vector3::y_axis(), steer_angle) * Vector3::x()));
-            if self.narrow.contact_pairs_with(collider).any(|p| p.has_any_active_contact) {
-                car.on_ground += 1;
-            }
-        }
-    }
-
-    /// Повести машину другого игрока к позе владельца: скорость — его скорость плюс поправка к месту и повороту
-    /// (за `1 / gain` с), чтобы тело оставалось телом — в него врезаются, оно толкается и подпрыгивает на подвеске, а за
-    /// шаг-другой сходится с владельцем. `teleport` — сразу на место (первая поза, скачок).
-    pub fn drive_remote(&mut self, car: &Car, pos: Vec3, rot: Quat, vel: Vec3, ang: Vec3, teleport: bool) {
-        if teleport {
-            self.place_car(car.body, pos, Some(rot));
-        }
-        const GAIN: f32 = 10.0;
-        const MAX_FIX: f32 = 15.0;
-        let body = &self.bodies[car.body];
-        let t = body.translation();
-        let q = body.rotation();
-        let now = Quat::from_xyzw(q.i, q.j, q.k, q.w);
-        let fix = ((pos - Vec3::new(t.x, t.y, t.z)) * GAIN).clamp_length_max(MAX_FIX);
-        let mut turn = rot * now.inverse();
-        if turn.w < 0.0 {
-            turn = -turn;
-        }
-        let (axis, angle) = turn.to_axis_angle();
-        let spin = if angle.is_finite() && axis.is_finite() { axis * angle * GAIN } else { Vec3::ZERO };
-        let (v, w) = (vel + fix, ang + spin);
-        let b = &mut self.bodies[car.body];
-        b.set_linvel(Vector3::new(v.x, v.y, v.z), true);
-        b.set_angvel(Vector3::new(w.x, w.y, w.z), true);
-    }
-
     /// Составной объект без физики (`ComplexPhysicObj::DisablePhysics`: босс) — тело, которое ставит на место его
     /// логика; пули, взрывы и машины его задевают, а сам он не падает и ни во что не упирается.
     ///
@@ -2837,17 +2696,15 @@ impl Physics {
             pilot: None,
             cruise: spec.max_speed / 3.6,
             forced_torque: None,
-            remote: None,
             turbo: (0.0, 1.0),
             on_oil: false,
             stopped: false,
         }
     }
 
-    /// Один шаг длиной `STEP`: управляемые машины (`controlled`: машина игрока, а в сетевой игре — каждого игрока на
-    /// этой стороне) слушаются своего ввода, остальные (`parked`) стоят на тормозе. Управляемые идут первыми во всех
-    /// списках шага: они же «игроки» для невидимых стен `player_passmap.bin`.
-    pub fn step(&mut self, controlled: &mut [(&mut Car, Input)], parked: &mut [&mut Car]) {
+    /// Один шаг длиной `STEP`. Машина под управлением игрока идёт первой во всех
+    /// списках шага, для неё действуют невидимые стены `player_passmap.bin`.
+    pub fn step(&mut self, mut controlled: Option<(&mut Car, Input)>, parked: &mut [&mut Car]) {
         self.remember_poses();
         for car in controlled.iter().map(|(car, _)| &**car).chain(parked.iter().map(|car| &**car)) {
             if !self.own_active(car.body) { self.unbury(car.body, car.dead); }
@@ -2873,7 +2730,7 @@ impl Physics {
                 (c.body, (*b.linvel(), *b.angvel(), *b.center_of_mass()))
             })
             .collect();
-        for (car, input) in controlled.iter_mut() {
+        if let Some((car, input)) = controlled.as_mut() {
             self.control(car, *input, true);
         }
         for other in parked.iter_mut() {
@@ -2881,9 +2738,9 @@ impl Physics {
         }
         let t1 = std::time::Instant::now();
         let t2 = std::time::Instant::now();
-        self.advance(&rams, controlled.len());
+        self.advance(&rams, controlled.is_some());
         let t3 = std::time::Instant::now();
-        self.collect_impacts(controlled, parked, &before);
+        self.collect_impacts(controlled.as_slice(), parked, &before);
         self.prof[0] += (t1 - t0).as_secs_f64();
         self.prof[1] += (t3 - t2).as_secs_f64();
         self.prof[2] += t3.elapsed().as_secs_f64();
@@ -2992,12 +2849,6 @@ impl Physics {
         self.set_space(trailer.body, self.spaces.get(&tractor.body).copied().unwrap_or(tractor.body));
     }
 
-    /// Призрак прицепа в сети (№345, №347): «на сцепке» у призрака тягача без шарнира — оба тела ведут позы владельца;
-    /// пространство тягача — друг о друга не бьются, как прицеп у оригинала. Снимается `detach_trailer`.
-    pub fn ghost_tow(&mut self, tractor: &Car, trailer: &mut Car) {
-        trailer.towed_by = Some(tractor.body);
-        self.set_space(trailer.body, self.spaces.get(&tractor.body).copied().unwrap_or(tractor.body));
-    }
 
     /// Корпус и колёса машины — в пространство `space`.
     fn set_space(&mut self, chassis: RigidBodyHandle, space: RigidBodyHandle) {
@@ -3110,10 +2961,6 @@ impl Physics {
             (*body.rotation(), velocity, body.mass())
         };
         if (!self.bodies[car.body].is_dynamic() && !own) || !self.bodies[car.body].is_enabled() {
-            return;
-        }
-        if let Some(steer) = car.remote {
-            self.coast(car, steer, rotation);
             return;
         }
         let forward = rotation * Vector3::z();
@@ -3471,23 +3318,15 @@ impl Physics {
         }
     }
 
-    /// Шаг мира и разбор того, что сбили машины (игроки и ИИ). Первые `players` из `rams` — машины игроков.
-    fn advance(&mut self, rams: &[Ram], players: usize) {
+    /// Шаг мира и разбор того, что сбили машины.
+    fn advance(&mut self, rams: &[Ram], has_player: bool) {
         static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let debug_stages = *DEBUG.get_or_init(|| std::env::var_os("EXM_DEBUG_RAPIER").is_some());
         if debug_stages && !self.pipeline.counters.enabled() {
             self.pipeline.counters.enable();
         }
-        // Коллайдеры машин игроков (корпус и колёса): их одних держат невидимые стены. Машина одна — берётся готовый список.
-        let merged: Vec<ColliderHandle>;
-        let player: &[ColliderHandle] = match &rams[..players.min(rams.len())] {
-            [] => &[],
-            [one] => &one.colliders,
-            many => {
-                merged = many.iter().flat_map(|r| r.colliders.iter().copied()).collect();
-                &merged
-            }
-        };
+        // Невидимые стены удерживают только корпус и колёса машины игрока.
+        let player: &[ColliderHandle] = if has_player { &rams[0].colliders } else { &[] };
         self.sync_wheel_joints();
         if self.gravity() != ORIGINAL_GRAVITY {
             for (&body, wheels) in &self.car_wheels {
@@ -3514,7 +3353,7 @@ impl Physics {
             &mut self.multibody_joints,
             &mut self.ccd,
             Some(&mut self.query),
-            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, passable: &self.passable, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
+            &Hooks { belongs: &self.belongs, spaces: &self.spaces, flyers: &self.flyers, wheel_axles: &self.wheel_axles, wheel_grip: &self.wheel_grip, terrain: self.terrain, soil: &self.soil, soil_side: self.soil_side, soil_cell: self.soil_cell, pass_body: self.pass_body, player, pivots: &self.breakable_pivots },
             &(),
         );
         for ram in rams {
@@ -3928,13 +3767,13 @@ mod tests {
                 world.set_gravity(mode);
                 let mut car = world.add_car(&spec, Vec3::new(100.0, 10.0, 100.0), Quat::IDENTITY);
                 let body = world.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(120.0, 10.0, 100.0)).additional_mass(1.0));
-                world.step(&mut [], &mut [&mut car]);
+                world.step(None, &mut [&mut car]);
                 let car_accel = -world.car_velocity(&car).y / STEP;
                 let body_accel = -world.bodies[body].linvel().y / STEP;
                 assert!((car_accel - mode.acceleration()).abs() < 0.05, "{prototype} {mode:?}: {car_accel}");
                 assert!((body_accel - mode.acceleration()).abs() < 0.05, "{mode:?}: {body_accel}");
                 for _ in 0..360 {
-                    world.step(&mut [], &mut [&mut car]);
+                    world.step(None, &mut [&mut car]);
                 }
                 assert_eq!(world.car_gravity(&car), ORIGINAL_GRAVITY);
                 let rest = (world.car_transform(&car).w_axis.y, world.wheel_rise(&car, &world.wheel_transforms(&car)));
@@ -3989,7 +3828,7 @@ mod tests {
         let mut car = p.add_car(&crate::vehicle::build(&game, "Sml301").unwrap(), Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
         p.refresh_queries(true);
         for _ in 0..120 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         let water = |p: &mut Physics, metres: f32| {
             let level = (metres / crate::level::WATER_STEP).round() as u16;
@@ -4071,7 +3910,7 @@ mod tests {
         let ground = level.terrain.height(x, z);
         let mut car = p.add_car(&spec, Vec3::new(x, ground + 1.0, z), Quat::IDENTITY);
         for _ in 0..180 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         assert!(p.wheel_touches(&car).iter().any(|t| !t.road), "машина стоит на колёсах");
         assert!(p.hull_touches(&car).is_empty(), "корпус стоящей машины земли не касается");
@@ -4080,7 +3919,7 @@ mod tests {
         p.place_car(car.body(), Vec3::new(x, ground + 0.3, z), Some(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)));
         let mut touches = Vec::new();
         for _ in 0..30 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
             touches = p.hull_touches(&car);
             if !touches.is_empty() {
                 break;
@@ -4348,7 +4187,7 @@ mod tests {
             for _ in 0..240 {
                 let vy = physics.bodies[mover].linvel().y;
                 physics.bodies[mover].set_linvel(Vector3::new(12.0, vy, 0.0), true);
-                physics.step(&mut [(&mut me, Input::default())], &mut [&mut other]);
+                physics.step(Some((&mut me, Input::default())), &mut [&mut other]);
             }
             physics.bodies[mover].translation().x
         };
@@ -4393,10 +4232,10 @@ mod tests {
         p.refresh_queries(true);
         // Машина побывала дальней (кинематика, №182) и вернулась в полную физику.
         p.set_body_updating(car.body, false);
-        p.step(&mut [], &mut [&mut car]);
+        p.step(None, &mut [&mut car]);
         p.set_body_updating(car.body, true);
         for _ in 0..30 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         let n = spec.wheels.len();
         for dropped in 0..n {
@@ -4404,12 +4243,12 @@ mod tests {
             p.drop_wheel(&mut car, dropped);
             let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().chain(p.islands.active_dynamic_bodies()).any(|&b| p.bodies.get(b).is_none());
             assert!(!stale(&p), "удалённое колесо {dropped} осталось в активных телах rapier");
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
             let v = p.bodies[car.body].linvel().z;
             assert!(v > 10.0, "корпус потерял скорость после отрыва колеса {dropped}: {v}");
         }
         for _ in 0..30 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
     }
 
@@ -4425,7 +4264,7 @@ mod tests {
         physics.set_wheel_mount(&mut car, 0, anchor, 0.13);
         physics.set_body_updating(car.body, false);
         physics.set_body_updating(car.body, true);
-        for _ in 0..12 { physics.step(&mut [], &mut [&mut car]); }
+        for _ in 0..12 { physics.step(None, &mut [&mut car]); }
         let wheel = &physics.car_wheels[&car.body][0].as_ref().unwrap();
         let relative = physics.car_transform(&car).inverse().transform_point3(physics.body_transform(wheel.body).w_axis.truncate());
         assert!((relative.x - anchor.x).abs() < 0.02 && (relative.z - anchor.z).abs() < 0.02, "{relative:?}");
@@ -4453,7 +4292,7 @@ mod tests {
         p.refresh_queries(true);
         let run = |p: &mut Physics, cars: &mut [&mut Car], n: usize| {
             for _ in 0..n {
-                p.step(&mut [], cars);
+                p.step(None, cars);
             }
         };
         run(&mut p, &mut [&mut a, &mut b, &mut t], 120);
@@ -4462,11 +4301,9 @@ mod tests {
         run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
         p.enable_car(&a);
         p.place_car(a.body, Vec3::new(140.0, 2.0, 100.0), Some(Quat::from_rotation_y(1.0)));
-        p.pin_car(&b, true);
         p.set_body_updating(a.body, false);
         run(&mut p, &mut [&mut a, &mut b, &mut t], 20);
         p.set_body_updating(a.body, true);
-        p.pin_car(&b, false);
         p.set_body_updating(a.body, false);
         run(&mut p, &mut [&mut a, &mut b, &mut t], 10);
         p.set_body_updating(a.body, true);
@@ -4497,47 +4334,15 @@ mod tests {
         let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
         p.kill_car(&mut car, 4.0);
         for _ in 0..600 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         assert!(p.bodies[car.body].is_sleeping(), "остов не успокоился");
         assert!(p.wheel_bodies(car.body).iter().all(|&b| p.bodies[b].is_sleeping()));
         p.push_car(car.body, Vec3::new(0.0, p.car_mass(&car), 0.0));
-        p.step(&mut [], &mut [&mut car]);
+        p.step(None, &mut [&mut car]);
         assert!(!p.bodies[car.body].is_sleeping(), "толчок не разбудил остов");
     }
 
-    /// #113: хост в сети закрепляет свою машину (`pin_car`) у выезда, пока ждёт гостей, и у ворот города. С колёсами —
-    /// звеньями связи (№270) кинематическое колесо роняло шаг rapier («not at the root of a multibody must be dynamic»).
-    /// Закреплённая стоит, отпущенная едет на колёсах.
-    #[test]
-    fn pinned_car_steps_and_rejoins_wheels() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
-        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
-        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
-        let mut p = Physics::new(&terrain);
-        let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
-        p.refresh_queries(true);
-        for _ in 0..240 {
-            p.step(&mut [], &mut [&mut car]);
-        }
-        let at = p.bodies[car.body].translation().y;
-        p.pin_car(&car, true);
-        for _ in 0..30 {
-            p.step(&mut [], &mut [&mut car]);
-        }
-        assert!((p.bodies[car.body].translation().y - at).abs() < 1e-4, "закреплённая сдвинулась");
-        p.pin_car(&car, false);
-        for _ in 0..60 {
-            p.step(&mut [], &mut [&mut car]);
-        }
-        assert!(p.car_wheels[&car.body].iter().flatten().all(|w| w.joint.is_some()), "колёса не вернулись в связь");
-        let y = p.bodies[car.body].translation().y;
-        assert!((y - at).abs() < 0.05, "отпущенная провалилась или подлетела: {at} -> {y}");
-    }
-
-    /// №281/№283: призрак сети, возникший внутри другой машины, проходим (`set_car_solid(false)`) — коллайдеры выключены,
-    /// а масса колеса — его коллайдера. Без добавочной массы колёса-звенья связи становились невесомыми, и машина уходила в
-    /// NaN на первых шагах (у хоста — призрак гостя на старте: глох звук, гость пропадал для зон и ИИ).
     #[test]
     fn passable_car_keeps_finite_multibody() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
@@ -4548,80 +4353,21 @@ mod tests {
         let mut car = p.add_car(&spec, at, Quat::IDENTITY);
         p.refresh_queries(true);
         for _ in 0..120 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         let chassis = car.body;
         let finite = |p: &Physics| std::iter::once(chassis).chain(p.wheel_bodies(chassis)).all(|b| p.bodies[b].translation().iter().all(|v| v.is_finite()));
         p.set_car_solid(&car, false);
         for _ in 0..120 {
-            p.drive_remote(&car, at, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO, false);
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
             assert!(finite(&p), "проходимая машина ушла в NaN");
         }
         p.set_car_solid(&car, true);
         for _ in 0..120 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         assert!(finite(&p), "твёрдая снова машина ушла в NaN");
         assert!(p.bodies[car.body].translation().y > 0.3, "снова твёрдая провалилась сквозь землю");
-    }
-
-    /// №286: проходимое тело (остов, ящик в сети) лежит на земле, а машина проезжает сквозь него и не толкает его.
-    #[test]
-    fn passable_rests_on_ground_and_lets_cars_through() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
-        let spec = crate::vehicle::build(&game, "Ural01").unwrap();
-        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
-        let run = |passable: bool| {
-            let mut p = Physics::new(&terrain);
-            // Как остов поперёк пути: выше днища машины (корпус поднят над землёй на ход колёс).
-            let chest = p.spawn_debris(Mat4::from_translation(Vec3::new(100.0, 1.6, 108.0)), Vec3::ZERO, Vec3::new(2.0, 1.5, 0.6), Vec3::ZERO, Vec3::ZERO, 150.0);
-            let mut car = p.add_car(&spec, Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
-            if passable {
-                p.set_passable(chest);
-            }
-            p.refresh_queries(true);
-            // Машина катится на ящик на север.
-            for i in 0..240 {
-                if i >= 60 {
-                    let v = *p.bodies[car.body].linvel();
-                    p.bodies[car.body].set_linvel(Vector3::new(0.0, v.y, 10.0), true);
-                }
-                p.step(&mut [], &mut [&mut car]);
-            }
-            let c = *p.bodies[chest].translation();
-            (Vec3::new(c.x, c.y, c.z), p.bodies[car.body].translation().z)
-        };
-        let (solid_chest, solid_z) = run(false);
-        assert!(solid_chest.distance(Vec3::new(100.0, 1.5, 108.0)) > 1.0, "твёрдый ящик машина должна сдвинуть: {solid_chest}, машина z {solid_z}");
-        let (chest, car_z) = run(true);
-        assert!(chest.distance(Vec3::new(100.0, 1.5, 108.0)) < 0.2, "проходимый ящик сдвинут: {chest}");
-        assert!(chest.y > 1.3, "проходимый ящик провалился под землю: {chest}");
-        assert!(car_z > 110.0, "машина не проехала сквозь ящик: z {car_z}");
-    }
-
-    #[test]
-    fn ccd_respects_passable_contacts() {
-        let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
-        for substeps in [1, 2] {
-            let run = |passable| {
-                let mut p = Physics::new(&terrain);
-                p.params.max_ccd_substeps = substeps;
-                let wall = p.bodies.insert(RigidBodyBuilder::kinematic_position_based().translation(Vector3::new(102.0, 10.0, 100.0)));
-                p.colliders.insert_with_parent(ColliderBuilder::cuboid(0.1, 1.0, 1.0), wall, &mut p.bodies);
-                let body = p.bodies.insert(RigidBodyBuilder::dynamic().translation(Vector3::new(100.0, 10.0, 100.0))
-                    .linvel(Vector3::new(240.0, 0.0, 0.0)).ccd_enabled(true));
-                p.colliders.insert_with_parent(ColliderBuilder::ball(0.2), body, &mut p.bodies);
-                if passable {
-                    p.set_passable(body);
-                }
-                p.refresh_queries(true);
-                p.advance(&[], 0);
-                p.bodies[body].translation().x
-            };
-            assert!(run(false) < 102.0);
-            assert!(run(true) > 103.0);
-        }
     }
 
     /// #133: прямой проезд через стыки и поворот в Т-образной секции труб на Игнотте.
@@ -4659,7 +4405,7 @@ mod tests {
             let input = Input { throttle, steer, ..Default::default() };
             let mut deepest = 0.0f32;
             for _ in 0..420 {
-                physics.step(&mut [(&mut car, input)], &mut []);
+                physics.step(Some((&mut car, input)), &mut []);
                 for wheel in physics.car_wheels[&car.body].iter().flatten() {
                     let world = *physics.bodies[wheel.body].translation();
                     let world = Vec3::new(world.x, world.y, world.z);
@@ -4712,7 +4458,7 @@ mod tests {
             let input = Input { throttle: 0.5, ..Default::default() };
             let mut deepest = 0.0f32;
             for i in 0..420 {
-                p.step(&mut [(&mut car, input)], &mut []);
+                p.step(Some((&mut car, input)), &mut []);
                 if i < 120 {
                     continue;
                 }
@@ -4748,14 +4494,14 @@ mod tests {
             p.set_body_updating(c.body, false);
         }
         for _ in 0..3 {
-            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+            p.step(None, &mut cars.iter_mut().collect::<Vec<_>>());
         }
         for i in 0..cars.len() {
             p.set_body_updating(cars[i].body, true);
-            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+            p.step(None, &mut cars.iter_mut().collect::<Vec<_>>());
         }
         for _ in 0..10 {
-            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+            p.step(None, &mut cars.iter_mut().collect::<Vec<_>>());
         }
         let stale = |p: &Physics| p.islands.active_kinematic_bodies().iter().any(|&b| p.bodies.get(b).map_or(true, |b| !b.is_kinematic()));
         assert!(!stale(&p), "в списке кинематических — не кинематические тела");
@@ -4765,7 +4511,7 @@ mod tests {
             }
         }
         for _ in 0..5 {
-            p.step(&mut [], &mut cars.iter_mut().collect::<Vec<_>>());
+            p.step(None, &mut cars.iter_mut().collect::<Vec<_>>());
         }
     }
 
@@ -4888,7 +4634,7 @@ mod tests {
         physics.bodies[ai.body].set_linvel(Vector3::new(20.0, 0.0, 0.0), true);
         let mut broken = Vec::new();
         for _ in 0..60 {
-            physics.step(&mut [(&mut player, Input::default())], &mut [&mut ai]);
+            physics.step(Some((&mut player, Input::default())), &mut [&mut ai]);
             broken.extend(physics.take_broken());
         }
         println!("объект {placement} «{}» в {}, порог {:.0}, сорвано {broken:?}", p.prototype, p.pos, p.breakable.unwrap().critical_energy);
@@ -4968,7 +4714,7 @@ mod tests {
             let mut late_spin: f32 = 0.0;
             let mut highest: f32 = f32::MIN;
             for s in 0..480 {
-                physics.step(&mut [(&mut player, Input::default())], &mut []);
+                physics.step(Some((&mut player, Input::default())), &mut []);
                 let rb = &physics.bodies[body];
                 let t = rb.translation();
                 highest = highest.max(t.y - physics.ground.surface(t.x, t.z));

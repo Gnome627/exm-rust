@@ -297,19 +297,6 @@ struct TabButton {
 
 /// Предмет в руке (`DragSlot`): откуда (склад или гнездо машины `from`), сам предмет и иконка;
 /// едет ли уже за курсором.
-/// Сеть (`netshop`): покупка гостя, ждущая замка от хоста.
-#[derive(Clone)]
-enum PendingBuy {
-    /// Кабина, кузов или машина мастерской — открыть сделку.
-    Garage(i32),
-    /// Предмет прилавка орудий — в машину (на клетку или на первое свободное место).
-    Counter(i32, i32, Option<(i32, i32)>),
-    /// Предмет прилавка орудий — прямо в гнездо машины (№217): предмет, машина, гнездо.
-    Slot(i32, i32, String),
-    /// Штука товара магазина.
-    Ware(String),
-}
-
 #[derive(Clone)]
 struct Held {
     from: i32,
@@ -414,8 +401,6 @@ pub struct Inventory {
     counter_owner: Option<i32>,
     /// Предметы, уже отданные энциклопедии (`report_met`).
     met_seen: std::collections::HashSet<i32>,
-    /// Сеть: предметы «земли» из ящиков, от которых машина отъехала с открытым окном, — в красной рамке, не берутся.
-    far: std::collections::HashSet<i32>,
     badge_tex: [Option<PathBuf>; 2],
     /// Мастерская города (для цен частей машины в окне сведений).
     workshop_building: Option<i32>,
@@ -438,10 +423,6 @@ pub struct Inventory {
     /// Окно машины игрока справа (`IW_WND_CHARACTERISTICS_RIGHT`, `OnCharacteristics`).
     chars: Option<super::vehicle::VehicleView>,
     trade: Option<crate::garage::Trade>,
-    /// Сеть (`netshop`): предмет сделки — его держит этот игрок, пока сделка открыта; гость ждёт замка от хоста
-    /// (покупка, ключ, когда просил).
-    trade_key: Option<crate::netshop::Key>,
-    pending_buy: Option<(PendingBuy, crate::netshop::Key, std::time::Instant)>,
     /// Машина мастерской в сделке (`IW_WND_WORKSHOP_INVENTORY`): окно, кабина, кузов и его сетка.
     ws_inv: Option<usize>,
     ws_cabin: Option<usize>,
@@ -618,7 +599,7 @@ impl Inventory {
             let tex = |k: &str| w.attr(k).and_then(|p| super::game_path(game, p)).or_else(|| if k == "btnImage" { w.image.clone() } else { None });
             buttons.insert(b, ["btnImage", "btnImageDown", "btnImageIn", "btnImageDisabled"].map(tex));
         }
-        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, twinkles: Vec::new(), mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), far: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, trade_key: None, pending_buy: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
+        let inv = Inventory { open: false, panel, panels: Default::default(), suspended_show: None, basket: basket_grid, ground: ground_grid, pick_all, exit, money, vehicle: None, held: None, twinkles: Vec::new(), mouse: (0.0, 0.0), pressed: None, cell_tex, buttons, message: None, inv_wnd: inventory, ground_wnd: ground, town_dlg, town_name, clan, tabs, town: None, cur_tab: Some("Inventory"), last_tab: None, leave_town: None, ambient: None, ambient_changes: Vec::new(), shop, shop_building: None, row_pressed: None, mode_pressed: false, counter, counter_owner: None, met_seen: Default::default(), badge_tex, workshop_building: None, hover: None, video, video_shown: None, info: Vec::new(), cursor_h: super::iteminfo::cursor_height(game), cabin_wnd: cabin, basket_wnd: basket, slots, bags_shown: false, garage, chars, trade: None, ws_inv, ws_cabin, ws_basket_wnd, ws_basket, question: None, answered: None, bars, talk, replies, conversation: None, talking: false, field_talk: false, bar_building: None, other_bar: None, only_building: false, decor_bar, questlog, journal, local_map, global_map, map_local: true };
         // Панели встают по местам только через `ShowPanels`: из заготовки все уходят.
         for w in inv.panel_windows() {
             ui.detach(w);
@@ -1486,7 +1467,6 @@ impl Inventory {
 
     /// Снимки складов под окна.
     pub fn refresh(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
-        self.net_trade(ui, drive, game);
         // Скины, поставленные окнами мастерской (`Vehicle::SetSkin`).
         if let Some(script) = drive.script.as_ref() {
             let mut sh = script.shared.borrow_mut();
@@ -1497,8 +1477,6 @@ impl Inventory {
                     }
                 }
             }
-            // Примерка скина — только своему экрану: сеть шлёт купленный (№215).
-            sh.skin_preview = self.garage.as_ref().and_then(|g| g.skin_preview());
         }
         if !self.open {
             return;
@@ -1560,10 +1538,6 @@ impl Inventory {
             return;
         }
         let Some(script) = drive.script.as_ref() else { return };
-        // Сеть (№286): выложенное на «землю» — сразу в ящик, а не при закрытии окна (под окном мир идёт).
-        if let (true, Some(v)) = (drive.net.is_some() && self.town.is_none() && self.cur_tab == Some("Inventory"), self.vehicle) {
-            script.shared.borrow_mut().world.ground_bind_dropped(v);
-        }
         let sh = script.shared.borrow();
         if self.in_shop() {
             if let Some(s) = self.shop.as_mut() {
@@ -1595,17 +1569,6 @@ impl Inventory {
             let b = g.set(ui, sh.world.repos.get(&GROUND), &protos);
             ui.place(g.wnd, b);
         }
-        // Сеть: под окном мир идёт, и машина может уехать от ящика — его предметы на «земле» остаются, но взять их
-        // нельзя, пока ящик снова не в шаре подбора (issue #21, решение пользователя 27.10.2026). В одиночной игре
-        // окно держит мир, и все ящики «земли» в досягаемости.
-        self.far.clear();
-        if drive.net.is_some() && self.town.is_none() && self.cur_tab == Some("Inventory") {
-            let near = drive.chests_in_reach(game);
-            if let Some(r) = sh.world.repos.get(&GROUND) {
-                let far = r.items.iter().filter(|it| sh.world.ground_origin.get(&it.obj).is_some_and(|c| !near.contains(c)));
-                self.far.extend(far.map(|it| it.obj));
-            }
-        }
         let shown = self.counter_shown();
         if let (Some(g), Some(c), true) = (self.counter.as_mut(), self.counter_owner, shown) {
             let b = g.set(ui, sh.world.repos.get(&c), &protos);
@@ -1613,7 +1576,7 @@ impl Inventory {
             // `UpdateSlotsStylesCompatibleWithVehicle` и `UpdateSlotsStylesTooRich`: части машины
             // и гаджеты, которые машине не встанут; всё, что дороже денег игрока.
             let (vehicle, parts) = drive.player_parts();
-            let money = sh.world.money_of(sh.world.host());
+            let money = sh.world.money_of(sh.world.player_id());
             g.badges.clear();
             for (it, _) in &g.items {
                 let part = sh.world.get(it.obj).is_some_and(|e| e.class == "Gadget" || e.class == "CompoundGun" || crate::affix::GUN_CLASSES.contains(&e.class.as_str()) || matches!(e.class.as_str(), "Cabin" | "Basket" | "Chassis" | "Wheel" | "VehiclePart"));
@@ -1624,7 +1587,7 @@ impl Inventory {
         }
         if let Some(b) = self.pick_all {
             // `UpdatePickupButtonState`: есть что взять и есть куда.
-            let enabled = sh.world.repos.get(&GROUND).is_some_and(|r| r.items.iter().any(|it| !self.far.contains(&it.obj))) && self.vehicle.is_some_and(|v| sh.world.repos.contains_key(&v));
+            let enabled = sh.world.repos.get(&GROUND).is_some_and(|r| !r.items.is_empty()) && self.vehicle.is_some_and(|v| sh.world.repos.contains_key(&v));
             if enabled {
                 ui.wnds[b].style &= !super::WS_DISABLE;
             } else {
@@ -1677,7 +1640,7 @@ impl Inventory {
             }
             if now && !v.on_screen {
                 if let Some(b) = v.bar {
-                    v.setup(ui, script, &self.replies, b, drive.net_guest());
+                    v.setup(ui, script, &self.replies, b);
                     // `NpcList`: каждый человек бара — `UM_BELONG_MET`, у оригинала с номером человека вместо группировки.
                     let npcs: Vec<i32> = v.npcs();
                     script.shared.borrow_mut().world.met_clans.extend(npcs);
@@ -1777,11 +1740,6 @@ impl Inventory {
             kids.into_iter().find(|&n| script.shared.borrow().world.npcs.contains_key(&n) && self.replies.first_npc_reply(n, script).is_some())
         });
         let Some(npc) = npc else { return };
-        // Сеть: разговор из триггера при открытом снаряжении в пути — окно закрывается, как кнопкой (ящики «земли»
-        // разбираются), и разговор открывает панель заново (issue #21, решение пользователя 27.10.2026).
-        if self.open && self.town.is_none() && drive.net.is_some() {
-            self.escape(ui, drive);
-        }
         if !self.open {
             self.vehicle = drive.player_entity();
             self.attach_panel(ui);
@@ -1801,12 +1759,6 @@ impl Inventory {
 
     fn begin_talk(&mut self, ui: &mut Ui, drive: &Drive, npc: i32) {
         let Some(script) = drive.script.as_ref() else { return };
-        // Сеть: гость говорит только с барменами (`MULTYPLAYER-TODO.md`, «NPC и квесты»), с остальными — хост; разговор в
-        // поле и `TalkWithNpcDlg:Show` из реплики сюда же — не начинаются.
-        if drive.net_guest() && !script.shared.borrow().world.npcs.get(&npc).is_some_and(|n| n.barman) {
-            println!("сеть: с {} говорит только хост", script.shared.borrow().world.get(npc).map_or("?", |e| e.name.as_str()));
-            return;
-        }
         if let Some(t) = self.talk.as_mut() {
             t.clear(ui);
         }
@@ -2139,7 +2091,7 @@ impl Inventory {
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
         let (vehicle_proto, parts) = drive.player_parts();
-        let money = sh.world.money_of(sh.world.host());
+        let money = sh.world.money_of(sh.world.player_id());
         let ctx = super::iteminfo::Context { town: self.town.map(|_| (self.shop_building, self.workshop_building)), vehicle: self.vehicle, vehicle_proto: &vehicle_proto, parts: &parts, money };
         self.info = super::iteminfo::rows(ui, game, &sh.world, &ctx, obj);
     }
@@ -2236,8 +2188,7 @@ impl Inventory {
                     let g = self.grid_mut(owner).unwrap();
                     let cell = g.to_cell(gx, gy);
                     let found = g.item_at(cell).map(|item| (item, g.items.iter().find(|(it, _)| it.obj == item.obj).and_then(|(_, i)| i.clone())));
-                    // Предмет ящика, от которого машина уехала (сеть), не берётся.
-                    if let Some((item, icon)) = found.filter(|(it, _)| !(owner == GROUND && self.far.contains(&it.obj))) {
+                    if let Some((item, icon)) = found {
                         self.held = Some(Held { from: owner, slot: None, item, icon, started: false, press: (x, y) });
                     }
                 }
@@ -2403,11 +2354,6 @@ impl Inventory {
         if h.started {
             ui.play_control("SOUND_DROP_ITEM", Some(false));
         }
-        // Сеть: пока предмет «земли» был в руке, машина уехала от его ящика — он возвращается на место.
-        if h.from == GROUND && self.far.contains(&h.item.obj) {
-            self.refresh(ui, drive, game);
-            return;
-        }
         // На гнездо машины (`ItemWnd::AddItem` после `GiveUpItem` источника).
         if let Some(i) = self.slots.at(ui, self.mouse.0, self.mouse.1) {
             let (vehicle, slot) = (self.slots.list[i].vehicle, self.slots.list[i].slot.clone());
@@ -2426,7 +2372,7 @@ impl Inventory {
         if let (Some(slot), true, Some(c), Some(b), Some(script)) = (h.slot.clone(), to_counter, self.counter_owner, self.shop_building, drive.script.as_ref()) {
             self.select_shop_tab(ui, drive, game, super::shop::Tab::Guns);
             let mut sh = script.shared.borrow_mut();
-            let who = sh.world.host();
+            let who = sh.world.player_id();
             if crate::garage::sell_from_slot(game, &mut sh.world, who, b, c, h.from, &slot) {
                 drop(sh);
                 self.twinkle(TwinkleOf::Item(h.item.obj));
@@ -2443,7 +2389,7 @@ impl Inventory {
                 let mut sh = script.shared.borrow_mut();
                 if Some(to) == counter {
                     if let Some(b) = self.shop_building {
-                        let who = sh.world.host();
+                        let who = sh.world.player_id();
                         if crate::garage::sell_from_slot(game, &mut sh.world, who, b, to, h.from, &slot) {
                             drop(sh);
                             self.twinkle(TwinkleOf::Item(h.item.obj));
@@ -2499,42 +2445,18 @@ impl Inventory {
         use super::garage::Action;
         let (Some(script), Some(b), Some(v)) = (drive.script.as_ref(), self.workshop_building, self.vehicle) else { return };
         println!("мастерская: {a:?}");
-        let who = script.shared.borrow().world.host();
+        let who = script.shared.borrow().world.player_id();
         match a {
             Action::RefuelAll => crate::garage::max_refuel(&mut script.shared.borrow_mut().world, who, v),
             Action::RepairAll => crate::garage::max_repair(game, &mut script.shared.borrow_mut().world, who, b, v),
             Action::RechargeAll => crate::garage::max_recharge(game, &mut script.shared.borrow_mut().world, who, v),
             Action::Service(s, obj, units) => crate::garage::buy_service(game, &mut script.shared.borrow_mut().world, who, b, v, s, obj, units),
             Action::Buy(obj) => {
-                // Сеть: сделку за кабину, кузов или машину ведёт один игрок (`netshop`, решение пользователя 26.10.2026).
-                let key = {
-                    let mut sh = script.shared.borrow_mut();
-                    let sh = &mut *sh;
-                    match crate::netshop::key_of(&sh.world, obj).filter(|_| sh.net_shop.on) {
-                        Some(key) if sh.net_shop.mine() != Some(&key) => match sh.net_shop.lock(Some(key.clone())) {
-                            Err(nick) => {
-                                self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
-                                return;
-                            }
-                            Ok(()) if !sh.net_shop.host => {
-                                self.pending_buy = Some((PendingBuy::Garage(obj), key, std::time::Instant::now()));
-                                return;
-                            }
-                            Ok(()) => Some(key),
-                        },
-                        key => key,
-                    }
-                };
                 let mut t = crate::garage::start_trade(game, &mut script.shared.borrow_mut().world, b, obj, v);
                 if let Some(t) = t.as_mut() {
                     t.shop = self.shop_building;
                 }
                 if t.is_some() {
-                    let mut sh = script.shared.borrow_mut();
-                    sh.net_shop.trading = Some(b);
-                    sh.net_shop.trade_obj = key.clone().map(|k| (k, obj));
-                    drop(sh);
-                    self.trade_key = key;
                     if let Some(g) = self.garage.as_mut() {
                         g.close_list(ui);
                     }
@@ -2552,13 +2474,13 @@ impl Inventory {
             // `SkinsWnd::BuySkin`: тот же скин — сообщение, не хватает денег — сообщение, иначе −10 и скин остаётся.
             Action::BuySkin(skin, saved) => {
                 let mut sh = script.shared.borrow_mut();
-                let money = sh.world.money_of(sh.world.host());
+                let money = sh.world.money_of(sh.world.player_id());
                 if skin == saved {
                     self.message = Some(ui.string("SkinAlreadySet"));
                 } else if money < super::garage::SKIN_PRICE {
                     self.message = Some(ui.string("NotEnoughGold"));
                 } else {
-                    let who = sh.world.host();
+                    let who = sh.world.player_id();
                     sh.world.spend(who, super::garage::SKIN_PRICE);
                     drop(sh);
                     if let Some(g) = self.garage.as_mut() {
@@ -2571,7 +2493,7 @@ impl Inventory {
                 // `CheckGold`, потом `CheckLeftItems`: остались предметы на продаваемой части — вопрос.
                 let Some(t) = self.trade.as_ref() else { return };
                 let sh = script.shared.borrow();
-                let money = sh.world.money_of(sh.world.host());
+                let money = sh.world.money_of(sh.world.player_id());
                 match crate::garage::trade_cost(game, &sh.world, t) {
                     Some(c) if c as i64 > money => self.message = Some(ui.string("NotEnoughGold")),
                     Some(_) if crate::garage::trade_left_items(game, &sh.world, t) => {
@@ -2593,69 +2515,6 @@ impl Inventory {
         self.refresh(ui, drive, game);
     }
 
-    /// Сеть (`netshop`): замок предмета сделки. Гостю хост дал замок — сделка открывается, отказал — сообщение; сделка
-    /// кончилась (купил, отменил, ушёл из города) — замок отпускается. Занятые другими кабины, кузова и машины прилавка —
-    /// окну мастерской.
-    fn net_trade(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
-        let Some(script) = drive.script.as_ref() else { return };
-        if !script.shared.borrow().net_shop.on {
-            return;
-        }
-        if let Some(g) = self.garage.as_mut() {
-            g.net = true;
-        }
-        if let Some((buy, key, asked)) = self.pending_buy.clone() {
-            let (granted, denied, sold) = {
-                let st = &script.shared.borrow().net_shop;
-                (st.mine() == Some(&key), st.denied.clone(), st.sold)
-            };
-            if granted {
-                self.pending_buy = None;
-                match buy {
-                    PendingBuy::Garage(obj) => self.garage_action(ui, drive, game, super::garage::Action::Buy(obj)),
-                    PendingBuy::Counter(obj, vehicle, origin) => self.buy_from_counter(ui, drive, game, obj, vehicle, origin),
-                    PendingBuy::Slot(obj, vehicle, slot) => self.buy_into_slot(ui, drive, game, obj, vehicle, &slot),
-                    PendingBuy::Ware(proto) => self.buy(ui, drive, game, &proto),
-                }
-                // Покупка не состоялась (ушёл из магазина, место заняли) — замок не нужен.
-                if crate::netshop::quick(&key) && script.shared.borrow().net_shop.mine() == Some(&key) {
-                    let _ = script.shared.borrow_mut().net_shop.lock(None);
-                }
-            } else if sold {
-                self.pending_buy = None;
-                script.shared.borrow_mut().net_shop.sold = false;
-                self.message = Some(crate::strings::tr(if key.counter == crate::netshop::WARES { "net.sold_out" } else { "net.bought" }).into());
-            } else if let Some(nick) = denied {
-                self.pending_buy = None;
-                script.shared.borrow_mut().net_shop.denied = None;
-                self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
-            } else if asked.elapsed().as_secs_f32() > 3.0 {
-                self.pending_buy = None;
-                let _ = script.shared.borrow_mut().net_shop.lock(None);
-                self.message = Some(crate::strings::tr("net.no_reply").into());
-            }
-        }
-        if self.trade.is_none() && self.trade_key.is_some() {
-            self.trade_key = None;
-            let mut sh = script.shared.borrow_mut();
-            sh.net_shop.trading = None;
-            sh.net_shop.trade_obj = None;
-            let _ = sh.net_shop.lock(None);
-        }
-        if let (Some(g), Some(b)) = (self.garage.as_mut(), self.workshop_building) {
-            let sh = script.shared.borrow();
-            g.busy.clear();
-            for c in [crate::world::Counter::CabinsAndBaskets, crate::world::Counter::Vehicles] {
-                let Some(cid) = sh.world.counters.get(&(b, c)) else { continue };
-                for it in sh.world.repos.get(cid).map(|r| r.items.as_slice()).unwrap_or_default() {
-                    if let Some(nick) = crate::netshop::key_of(&sh.world, it.obj).and_then(|k| sh.net_shop.held_by(&k).map(str::to_string)) {
-                        g.busy.insert(it.obj, nick);
-                    }
-                }
-            }
-        }
-    }
-
     /// Ответ на вопрос окна: «Да» (1) — покупка.
     pub fn answer(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, yes: bool) {
         if yes && self.trade.is_some() {
@@ -2667,7 +2526,7 @@ impl Inventory {
     /// Купить по сделке (`Buy`) и вернуться в мастерскую (`FinishTrade`).
     fn trade_buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game) {
         let (Some(script), Some(t)) = (drive.script.as_ref(), self.trade.take()) else { return };
-        let who = script.shared.borrow().world.host();
+        let who = script.shared.borrow().world.player_id();
         let done = {
             let sh = &mut *script.shared.borrow_mut();
             crate::garage::trade_buy(game, &mut sh.world, &mut sh.rand, who, &t)
@@ -2743,33 +2602,11 @@ impl Inventory {
         }
     }
 
-    /// Купить предмет прилавка орудий прямо в гнездо (`garage::buy_into_slot`); в сети — по замку хоста, как покупка в
-    /// кузов (`net_quick`, №217: без него гость покупал мимо «кто первый, тот и купил»).
+    /// Купить предмет прилавка орудий прямо в гнездо (`garage::buy_into_slot`).
     fn buy_into_slot(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, slot: &str) {
         let (Some(script), Some(b), Some(c)) = (drive.script.as_ref(), self.shop_building, self.counter_owner) else { return };
-        let who = script.shared.borrow().world.host();
-        let key = crate::netshop::key_of(&script.shared.borrow().world, obj);
-        if let Some(key) = key.as_ref() {
-            let check = {
-                let sh = script.shared.borrow();
-                let w = &sh.world;
-                let price = crate::shop::object_sell_price(game, w, b, obj);
-                if !crate::garage::fits_slot(game, w, vehicle, slot, obj) || price < 0 {
-                    Err("")
-                } else if price as i64 > w.money_of(who) {
-                    Err("NotEnoughGold")
-                } else {
-                    Ok(())
-                }
-            };
-            if !self.net_quick(ui, drive, game, check, PendingBuy::Slot(obj, vehicle, slot.to_string()), key) {
-                return;
-            }
-        }
+        let who = script.shared.borrow().world.player_id();
         let done = crate::garage::buy_into_slot(game, &mut script.shared.borrow_mut().world, who, b, c, obj, vehicle, slot);
-        if let Some(key) = key.as_ref() {
-            self.net_quick_done(drive, key, done.is_ok());
-        }
         if let Err(why) = done {
             if !why.is_empty() {
                 self.message = Some(ui.string(why));
@@ -2782,18 +2619,8 @@ impl Inventory {
     /// сообщения.
     fn buy_from_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) {
         let (Some(script), Some(b), Some(c)) = (drive.script.as_ref(), self.shop_building, self.counter_owner) else { return };
-        let who = script.shared.borrow().world.host();
-        let key = crate::netshop::key_of(&script.shared.borrow().world, obj);
-        if let Some(key) = key.as_ref() {
-            let check = crate::shop::can_buy_from_counter(game, &script.shared.borrow().world, who, b, c, obj, vehicle, origin).map(|_| ());
-            if !self.net_quick(ui, drive, game, check, PendingBuy::Counter(obj, vehicle, origin), key) {
-                return;
-            }
-        }
+        let who = script.shared.borrow().world.player_id();
         let done = crate::shop::buy_from_counter(game, &mut script.shared.borrow_mut().world, who, b, c, obj, vehicle, origin);
-        if let Some(key) = key.as_ref() {
-            self.net_quick_done(drive, key, done.is_ok());
-        }
         if done.is_ok() && origin.is_none() {
             self.twinkle(TwinkleOf::Item(obj));
         }
@@ -2806,61 +2633,10 @@ impl Inventory {
         self.update_bunches(ui, drive, game);
     }
 
-    /// Сеть (`netshop`): покупка с прилавка орудий или штуки товара — «кто первый, тот и купил». `true` — покупать
-    /// сейчас: одиночная игра, хост (кроме предмета, который держит гость) или хост уже дал гостю замок; иначе гость
-    /// просит замок и покупка ждёт ответа (`net_trade`). Отказ проверок `check` — сразу сообщением, без просьбы.
-    fn net_quick(&mut self, ui: &Ui, drive: &Drive, game: &Game, check: Result<(), crate::shop::Refusal>, buy: PendingBuy, key: &crate::netshop::Key) -> bool {
-        let Some(script) = drive.script.as_ref() else { return true };
-        let mut sh = script.shared.borrow_mut();
-        let sh = &mut *sh;
-        let st = &mut sh.net_shop;
-        if !st.on || st.mine() == Some(key) {
-            return true;
-        }
-        // Товар держат по штуке: хост покупает, если штук больше, чем держат гости; гостю отвечает хост.
-        let held = if key.counter == crate::netshop::WARES {
-            let stock = if st.host { sh.world.shops.get(&key.building).map_or(0, |s| s.amount(game, &key.proto)) } else { u32::MAX };
-            st.held_by(key).filter(|_| stock <= st.reserved(key))
-        } else {
-            st.held_by(key)
-        };
-        if let Some(nick) = held {
-            self.message = Some(crate::strings::trf("net.busy", &[("nick", &nick)]));
-            return false;
-        }
-        if st.host {
-            return true;
-        }
-        if let Err(why) = check {
-            if !why.is_empty() {
-                self.message = Some(ui.string(why));
-            }
-            return false;
-        }
-        if self.pending_buy.is_none() && st.lock(Some(key.clone())).is_ok() {
-            self.pending_buy = Some((buy, key.clone(), std::time::Instant::now()));
-        }
-        false
-    }
-
-    /// Сеть: покупка по замку гостя сделана — замок снимет хост, приняв сделку; не вышло — отпустить его.
-    fn net_quick_done(&mut self, drive: &Drive, key: &crate::netshop::Key, done: bool) {
-        let Some(script) = drive.script.as_ref() else { return };
-        let mut sh = script.shared.borrow_mut();
-        let st = &mut sh.net_shop;
-        if st.on && !st.host && st.mine() == Some(key) {
-            if done {
-                st.forget_quick();
-            } else {
-                let _ = st.lock(None);
-            }
-        }
-    }
-
     /// Продать орудие или гаджет из кузова на прилавок; места на прилавке нет — «NotEnoughSpace».
     fn sell_to_counter(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, obj: i32) {
         let (Some(script), Some(b), Some(c), Some(v)) = (drive.script.as_ref(), self.shop_building, self.counter_owner, self.vehicle) else { return };
-        let who = script.shared.borrow().world.host();
+        let who = script.shared.borrow().world.player_id();
         let done = crate::shop::sell_to_counter(game, &mut script.shared.borrow_mut().world, who, b, c, v, obj);
         if done {
             self.twinkle(TwinkleOf::Item(obj));
@@ -2927,9 +2703,6 @@ impl Inventory {
         let Some((owner, gx, gy)) = self.grid_at(ui, x, y) else { return };
         let g = self.grid_mut(owner).unwrap();
         let Some(item) = g.item_at(g.to_cell(gx, gy)) else { return };
-        if owner == GROUND && self.far.contains(&item.obj) {
-            return;
-        }
         // В магазине (`ShopWnd::OnDDItemQuickDrop`): предмет прилавка — в кузов; из кузова товар —
         // в окно товаров, орудие и гаджет — на прилавок, и магазин переключается на ту вкладку.
         if self.in_shop() {
@@ -2970,14 +2743,8 @@ impl Inventory {
     /// Купить штуку товара строки (`WareList::SellWare`): отказ — окно сообщения.
     fn buy(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, proto: &str) {
         let (Some(script), Some(b), Some(v)) = (drive.script.as_ref(), self.shop_building, self.vehicle) else { return };
-        let who = script.shared.borrow().world.host();
-        let key = crate::netshop::ware_key(b, proto);
-        let check = crate::shop::can_sell_to_player(game, &script.shared.borrow().world, who, b, proto, v);
-        if !self.net_quick(ui, drive, game, check, PendingBuy::Ware(proto.to_string()), &key) {
-            return;
-        }
+        let who = script.shared.borrow().world.player_id();
         let done = crate::shop::sell_to_player(game, &mut script.shared.borrow_mut().world, who, b, proto, v);
-        self.net_quick_done(drive, &key, done.is_ok());
         if let Ok(obj) = done {
             self.twinkle(TwinkleOf::Item(obj));
         }
@@ -2998,7 +2765,7 @@ impl Inventory {
         {
             let mut sh = script.shared.borrow_mut();
             let sh = &mut *sh;
-            let who = sh.world.host();
+            let who = sh.world.player_id();
             let proto = sh.world.get(obj).map(|e| e.prototype.clone());
             if crate::shop::buy_from_player(game, &mut sh.world, &mut sh.rand, who, b, v, obj) {
                 if let Some(proto) = proto {
@@ -3020,7 +2787,7 @@ impl Inventory {
         if self.pick_all.is_some_and(|b| ui.wnds[b].style & super::WS_DISABLE != 0) {
             return;
         }
-        let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v, &self.far);
+        let (all, added) = script.shared.borrow_mut().world.ground_pick_all(v);
         if all != added {
             self.message = Some(ui.string("NotEnoughSpace"));
         }
@@ -3208,12 +2975,6 @@ impl Inventory {
             ui.imaged(original, clipped, &r, white, icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
             // Значки в правом нижнем углу (`GeomSlot::OnPaint`): «не подходит» — с краю, «не по
             // карману» — левее.
-            // Сеть: ящик предмета позади — красная рамка (взять нельзя).
-            if owner == GROUND && self.far.contains(&it.obj) {
-                for e in [Rect::new(r.x, r.y, r.w, 2.0), Rect::new(r.x, r.y + r.h - 2.0, r.w, 2.0), Rect::new(r.x, r.y, 2.0, r.h), Rect::new(r.x + r.w - 2.0, r.y, 2.0, r.h)] {
-                    ui.imaged(original, clipped, &e, FAR_FRAME, None, [0.0, 0.0, 1.0, 1.0], out);
-                }
-            }
             let (unfit, rich) = g.badges.get(&it.obj).copied().unwrap_or_default();
             for (n, on) in [(0, unfit), (1, rich)] {
                 if on {
@@ -3247,9 +3008,6 @@ impl Inventory {
         ui.imaged(&full, &full, &Rect::new(self.mouse.0 - w * 0.5, self.mouse.1 - hh * 0.5, w, hh), 0xFFFF_FFFF, h.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
     }
 }
-
-/// Рамка предмета ящика вне досягаемости (сеть).
-const FAR_FRAME: u32 = 0xFFE0_2020;
 
 /// Встанет ли предмет из руки на клетки `origin` склада `owner` (`CanAddThingToPlace`).
 fn fits(g: &Grid, h: &Held, owner: i32, origin: (i32, i32)) -> bool {

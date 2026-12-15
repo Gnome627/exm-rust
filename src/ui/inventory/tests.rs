@@ -57,7 +57,7 @@ fn shop_restores_items_from_cabin_trade() {
         crate::garage::transfer_all(&game, w, &t, true);
         assert_eq!(w.part_in(t.hacked, &slot), Some(gun));
         assert!(crate::gadgets::of(w, t.hacked).values().any(|&g| g == gadget));
-        let money = w.money_of(w.host());
+        let money = w.money_of(w.player_id());
         inv.trade = Some(t);
         (cabin, old, slot, gun, gs, gadget, origin, money)
     };
@@ -73,7 +73,7 @@ fn shop_restores_items_from_cabin_trade() {
         assert_eq!(w.part_in(v, "CABIN"), old_cabin);
         assert_eq!(w.part_in(v, &gun_slot), Some(gun));
         assert_eq!(crate::gadgets::in_slot(w, v, gadget_slot), Some(gadget));
-        assert_eq!(w.money_of(w.host()), money);
+        assert_eq!(w.money_of(w.player_id()), money);
         let counter = w.counter(ws, crate::world::Counter::CabinsAndBaskets).unwrap();
         assert_eq!(w.repos[&counter].items.iter().find(|it| it.obj == cabin).map(|it| it.origin), Some(origin));
     }
@@ -116,7 +116,7 @@ fn trades_keep_gadget_reload_consistent() {
             } else {
                 crate::garage::compatible_parts(&game, w, ws, v, kind.slot())[0]
             };
-            w.add_money(w.host(), 10_000_000);
+            w.add_money(w.player_id(), 10_000_000);
             let t = crate::garage::start_trade(&game, w, ws, obj, v).unwrap();
             let what = format!("{kind:?}/{variant}");
             crate::garage::transfer_all(&game, w, &t, true);
@@ -126,7 +126,7 @@ fn trades_keep_gadget_reload_consistent() {
                 check(w, &guns, &format!("{what} обратно"));
             }
             if variant & 2 == 2 {
-                let who = w.host();
+                let who = w.player_id();
                 assert!(crate::garage::trade_buy(&game, w, &mut crate::combat::Rand::new(1), who, &t).is_ok(), "{what}");
                 check(w, &guns, &format!("{what} покупка"));
                 // Купленное — снять орудия в кузов.
@@ -164,7 +164,7 @@ fn workshop_reopens_without_previous_trade() {
                     let parts = w.parts_of(v);
                     let gadgets = crate::gadgets::of(w, v);
                     let cargo = w.repos[&v].items.iter().map(|it| (it.obj, it.origin)).collect::<Vec<_>>();
-                    let money = w.money_of(w.host());
+                    let money = w.money_of(w.player_id());
                     let t = crate::garage::start_trade(&game, w, ws, obj, v).unwrap();
                     crate::garage::transfer_all(&game, w, &t, true);
                     inv.trade = Some(t);
@@ -196,7 +196,7 @@ fn workshop_reopens_without_previous_trade() {
                 assert_eq!(w.parts_of(v), parts);
                 assert_eq!(crate::gadgets::of(w, v), gadgets);
                 assert_eq!(w.repos[&v].items.iter().map(|it| (it.obj, it.origin)).collect::<Vec<_>>(), cargo);
-                assert_eq!(w.money_of(w.host()), money);
+                assert_eq!(w.money_of(w.player_id()), money);
             }
         }
     }
@@ -211,7 +211,7 @@ fn tex_ural_trade_fuzz() {
     let shop = inv.shop_building.expect("магазин");
     let mut sh = script.shared.borrow_mut();
     let w = &mut sh.world;
-    w.add_money(w.host(), 1_000_000_000);
+    w.add_money(w.player_id(), 1_000_000_000);
     for (s, _) in w.parts_of(v) {
         w.set_part(v, &s, None);
     }
@@ -320,7 +320,7 @@ fn tex_ural_trade_fuzz() {
             },
             7 => match trade.take() {
                 Some(t) => {
-                    let who = w.host();
+                    let who = w.player_id();
                     let ok = crate::garage::trade_buy(&game, w, &mut crate::combat::Rand::new(1), who, &t);
                     if ok.is_err() {
                         trade = Some(t);
@@ -334,7 +334,7 @@ fn tex_ural_trade_fuzz() {
                 let Some(gc) = w.counter(shop, crate::world::Counter::GunsAndGadgets) else { continue };
                 let obj = if r / 43 % 2 == 0 { gun } else { gadget };
                 let Some((v2, s)) = (if obj == gun { w.get(obj).and_then(|e| Some((e.parent?, e.slot.clone()?))) } else { w.gadgets.iter().find_map(|(&v2, m)| m.iter().find(|(_, &o)| o == obj).map(|(&s, _)| (v2, crate::gadgets::slot_name(s)))) }) else { continue };
-                let who = w.host();
+                let who = w.player_id();
                 let ok = crate::garage::sell_from_slot(&game, w, who, shop, gc, v2, &s);
                 format!("продать {obj} из {v2}/{s}: {ok}")
             }
@@ -352,7 +352,7 @@ fn tex_ural_trade_fuzz() {
                 } else {
                     ["CABIN_BIG_GUN_1", "BASKET_BIG_GUN_0"][(r / 53) % 2].to_string()
                 };
-                let who = w.host();
+                let who = w.player_id();
                 let ok = crate::garage::buy_into_slot(&game, w, who, shop, gc, obj, car, &s);
                 format!("купить {obj} в {car}/{s}: {ok:?}")
             }

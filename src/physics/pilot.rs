@@ -79,7 +79,6 @@ impl Physics {
             let Some(body) = collider.parent() else { return true };
             if body == car.body || car.towed_by == Some(body)
                 || self.tows.get(&car.body) == Some(&body) || !self.car_wheels.contains_key(&body)
-                || self.passable.contains(&body)
                 || !self.pilot_solid(handle, collider) || vehicles.iter().any(|v| v.body == body)
             {
                 return true;
@@ -166,12 +165,10 @@ impl Physics {
         let pose = iso(from + center + up * (bottom + half_height), rot);
         let shape = Cuboid::new(Vector3::new(hull.half.x + 0.25, half_height, hull.half.z + 0.20));
         let velocity = Vector3::new(travel.x, travel.y, travel.z);
-        let my_passable = self.passable.contains(&car.body);
         let solid = |h: ColliderHandle, c: &Collider| {
             self.terrain != Some(h) && self.pilot_solid(h, c) && c.parent().is_none_or(|b| {
                 let space = self.spaces.get(&b).copied().unwrap_or(b);
                 space != car.body && b != car.body && Some(b) != self.pass_body && !self.car_wheels.contains_key(&space)
-                    && (self.bodies[b].is_fixed() || !(my_passable || self.passable.contains(&b)))
             })
         };
         let filter = QueryFilter::default().predicate(&solid);
@@ -239,7 +236,7 @@ mod tests {
                 let frame = crate::pilot::RecoveryFrame { map: None, budget: &budget };
                 let target = crate::pilot::Target { point: goal, path_aim: None, bias: Vec3::ZERO, stop: true, cruise: 9.0 };
                 car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), target, tick, 1, Some(frame)));
-                world.step(&mut [], &mut [&mut car]);
+                world.step(None, &mut [&mut car]);
                 at = world.car_transform(&car).w_axis.truncate();
                 furthest_back = furthest_back.min(at.z);
                 if (at - goal).with_y(0.0).length() < 2.5 { break; }
@@ -294,9 +291,6 @@ mod tests {
         world.colliders.insert_with_parent(ColliderBuilder::cuboid(0.8, 0.8, 0.8), other, &mut world.bodies);
         world.refresh_queries(true);
         assert!(world.pilot_clearance(&car, from, to, hull, false, false) < 0.5);
-        world.set_passable(other);
-        world.refresh_queries(false);
-        assert_eq!(world.pilot_clearance(&car, from, to, hull, false, false), 1.0);
     }
 
     #[test]
@@ -346,10 +340,6 @@ mod tests {
             assert_eq!(traffic[0].body, other.body);
             assert!(traffic[0].center.z > origin.z + 8.0);
         }
-        world.set_passable(other.body);
-        world.refresh_queries(true);
-        world.pilot_vehicles(&car, origin, 20.0, &mut traffic);
-        assert!(traffic.is_empty(), "проходимый сетевой остов не должен задерживать движение");
     }
 
     #[test]
@@ -372,7 +362,7 @@ mod tests {
                 point: Vec3::new(200.0, 0.0, 380.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise,
             };
             car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), goal, tick, 1, None));
-            world.step(&mut [], &mut [&mut car, &mut blocker]);
+            world.step(None, &mut [&mut car, &mut blocker]);
             assert!(world.impacts.iter().all(|hit| !matches!(hit.obstacle, Obstacle::Car(_))), "удар на шаге {tick}");
         }
         let at = world.car_transform(&car).w_axis.truncate();

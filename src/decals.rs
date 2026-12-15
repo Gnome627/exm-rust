@@ -346,28 +346,6 @@ impl List {
     }
 }
 
-/// Сколько последних декалей части уходит в сеть с износом (`net::WearPart::decals`).
-pub const NET_RECENT: usize = 8;
-
-/// Журнал декалей части для сети: сколько поставлено всего и последние [`NET_RECENT`] (номер, вид, где, меш). У призрака
-/// `seq` — сколько уже принято от владельца.
-#[derive(Clone, Debug, Default)]
-pub struct Log {
-    pub seq: u32,
-    pub recent: VecDeque<(u32, u16, Source, usize)>,
-}
-
-impl Log {
-    pub fn push(&mut self, id: u16, s: Source, mesh: usize) {
-        self.seq = self.seq.wrapping_add(1);
-        if self.recent.len() >= NET_RECENT {
-            self.recent.pop_front();
-        }
-        self.recent.push_back((self.seq, id, s, mesh));
-    }
-}
-
-/// Декали части для сейва и переезда (`SaveDecalsRuntime`): вид и его декали — середина, нормаль, касательная, меш.
 pub type Saved = Vec<(String, Vec<(Source, usize)>)>;
 
 /// Списки части — в запись сейва.

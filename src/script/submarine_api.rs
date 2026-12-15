@@ -97,7 +97,7 @@ pub(super) fn update(sh: &mut Shared, dt: f32, events: &[(String, i32)]) {
         let aboard = sub.state == 3 && events.iter().any(|(e, sender)| e == "GE_TARGET_REACHED" && *sender == vehicle);
         if (skip || aboard) && !sub.map.is_empty() && !sub.location.is_empty() {
             sh.world.speeds.entry(vehicle).or_default().limit = None;
-            sh.passage = Some(Passage { map: sub.map.clone(), location: sub.location.clone(), angle: sub.angle, immediate: skip, fading: 0.0, initiator: None });
+            sh.passage = Some(Passage { map: sub.map.clone(), location: sub.location.clone(), angle: sub.angle, immediate: skip, fading: 0.0 });
         }
         if dt <= 0.0 { continue }
         if sub.state == 1 {

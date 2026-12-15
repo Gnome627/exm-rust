@@ -17,8 +17,6 @@ pub const FROM_MENU: u8 = 1;
 
 pub struct Audio {
     pub sound: Sound,
-    /// Узлы гудков призраков (`ghost_horns`), что звучат сейчас.
-    ghost_horn_keys: Vec<u64>,
     pub music: Music,
     /// Звуки схемы интерфейса (`GfxServer::LoadSoundsFromXml`: `SoundInfo` — имя, файл, петля).
     controls: HashMap<String, (PathBuf, bool)>,
@@ -98,7 +96,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -446,20 +444,6 @@ impl Audio {
     /// Гудок: узел с петлёй, пока держится; отпущен — убран сразу (`RemoveNode`).
     pub fn horn(&mut self, horn: Option<(String, Vec3)>) {
         self.horn_keyed(HORN_KEY, horn);
-    }
-
-    /// Гудки призраков машин других игроков (issue #34): у каждого места свой узел; умолкшие и пропавшие — стихают.
-    pub fn ghost_horns(&mut self, list: Vec<(usize, String, Vec3)>) {
-        let keys: Vec<u64> = list.iter().map(|(slot, _, _)| HORN_KEY - 1 - *slot as u64).collect();
-        for k in std::mem::take(&mut self.ghost_horn_keys) {
-            if !keys.contains(&k) {
-                self.horn_keyed(k, None);
-            }
-        }
-        for ((_, effect, at), k) in list.into_iter().zip(keys) {
-            self.horn_keyed(k, Some((effect, at)));
-            self.ghost_horn_keys.push(k);
-        }
     }
 
     fn horn_keyed(&mut self, key: u64, horn: Option<(String, Vec3)>) {

@@ -612,8 +612,7 @@ pub fn buy_from_counter(game: &Game, world: &mut World, who: i32, building: i32,
     Ok(())
 }
 
-/// Проверки `buy_from_counter` без покупки: цена, если купить можно (сеть: гость спрашивает хоста только о том, что
-/// купил бы).
+/// Проверки `buy_from_counter` без покупки: цена, если купить можно.
 pub fn can_buy_from_counter(game: &Game, world: &World, who: i32, building: i32, counter: i32, obj: i32, vehicle: i32, origin: Option<(i32, i32)>) -> Result<i32, Refusal> {
     let Some(item) = world.repos.get(&counter).and_then(|r| r.items.iter().find(|it| it.obj == obj)).copied() else { return Err("") };
     let fits = world.repos.get(&vehicle).is_some_and(|r| match origin {
@@ -738,31 +737,6 @@ pub fn sell_to_player(game: &Game, world: &mut World, who: i32, shop: i32, proto
     let level = world.level_name.clone();
     world.stats.add_int(crate::stats::WARES, &level, 1);
     Ok(obj)
-}
-
-/// Проверки `sell_to_player` без покупки (сеть: гость спрашивает хоста только о том, что купил бы); место в кузове —
-/// по размеру прототипа.
-pub fn can_sell_to_player(game: &Game, world: &World, who: i32, shop: i32, proto: &str, vehicle: i32) -> Result<(), Refusal> {
-    let price = town_sells_for(game, world, shop, proto);
-    if price == NOT_SELLED {
-        return Err("WareNotSelledByTown");
-    }
-    if price < 0 {
-        return Err("");
-    }
-    if world.shops.get(&shop).map_or(0, |s| s.amount(game, proto)) == 0 {
-        return Err("NoWare");
-    }
-    if world.get(who).is_none() {
-        return Err("");
-    }
-    if price as i64 > world.money_of(who) {
-        return Err("NotEnoughGold");
-    }
-    if !world.repos.get(&vehicle).is_some_and(|r| r.can_place(world.items.size_of(proto), 1)) {
-        return Err("NotEnoughSpace");
-    }
-    Ok(())
 }
 
 /// Можно ли продать предмет в окно товаров (`WareWnd::IsItemCompatibleByResourceType`): только
@@ -926,39 +900,4 @@ mod tests {
         assert!(with_affixes > 0, "ни одного аффикса");
     }
 
-    /// Покупка и продажа вторым игроком (объект `Player` с деньгами) трогают его кошелёк, а не хоста.
-    #[test]
-    fn second_player_pays() {
-        let root = Game::locate(None).expect("папка игры");
-        let game = Game::open(root).expect("игра");
-        let dir = game.root.join("data/maps/r1m1");
-        let mut world = World::load(&game, &dir, "r1m1", 4096.0);
-        let towns = crate::towns::load(&game, &dir, &mut world, &mut Rand::new(1));
-        let shop = towns.iter().find(|t| t.name == "TheTown").and_then(|t| t.shop).expect("магазин Южного");
-        let host = world.player.unwrap();
-        world.get_mut(host).unwrap().money = 1000;
-        let guest = world.add_test_player(1000);
-        let vehicle = world.player_vehicle_of(guest).unwrap();
-        let price = town_sells_for(&game, &world, shop, "firewood") as i64;
-        assert!(price > 0);
-        // Дрова из магазина: деньги списываются у гостя.
-        let ground = world.items.ground_size;
-        world.repos.entry(vehicle).or_insert_with(|| crate::repository::Repository::plain(ground));
-        sell_to_player(&game, &mut world, guest, shop, "firewood", vehicle).expect("купить дрова");
-        assert_eq!(world.get(guest).unwrap().money, 1000 - price);
-        assert_eq!(world.get(host).unwrap().money, 1000);
-        // Без денег гостя отказ, хост при этом богат.
-        world.get_mut(guest).unwrap().money = 0;
-        assert_eq!(sell_to_player(&game, &mut world, guest, shop, "firewood", vehicle), Err("NotEnoughGold"));
-        assert_eq!(world.get(host).unwrap().money, 1000);
-        // Продажа предмета кузова — деньги гостю.
-        world.get_mut(guest).unwrap().money = 0;
-        let potato = world.create("potato");
-        assert!(world.repo_add_object(vehicle, potato));
-        let mut rand = Rand::new(1);
-        let earn = object_buy_price(&game, &world, shop, potato) as i64;
-        assert!(buy_from_player(&game, &mut world, &mut rand, guest, shop, vehicle, potato));
-        assert_eq!(world.get(guest).unwrap().money, earn);
-        assert_eq!(world.get(host).unwrap().money, 1000);
-    }
 }
