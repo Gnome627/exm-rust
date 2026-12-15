@@ -47,6 +47,15 @@ const AMBER: PreviewLight = PreviewLight {
     backdrop: [174, 195, 223],
 };
 
+const BALANCED: PreviewLight = PreviewLight {
+    key_dir: [-0.72, 0.77, -0.87],
+    ambient: [0.265, 0.315, 0.405],
+    diffuse: [0.94, 0.76, 0.58],
+    specular: [0.565, 0.49, 0.43],
+    rim: [0.325, 0.235, 0.265],
+    backdrop: [158, 179, 206],
+};
+
 impl PreviewLight {
     /// Тонируем только текстуру за моделью, сохраняя исходную прозрачность.
     pub fn backdrop(&self, color: u32) -> u32 {
@@ -63,9 +72,10 @@ impl PreviewLight {
 pub(crate) fn current() -> &'static PreviewLight {
     static LIGHT: OnceLock<&PreviewLight> = OnceLock::new();
     LIGHT.get_or_init(|| match std::env::var("EXM_VIEWPORT_LIGHT").as_deref() {
+        Ok("before") => &ORIGINAL,
         Ok("soft") => &SOFT,
         Ok("dramatic") => &DRAMATIC,
         Ok("amber") => &AMBER,
-        _ => &ORIGINAL,
+        _ => &BALANCED,
     })
 }
