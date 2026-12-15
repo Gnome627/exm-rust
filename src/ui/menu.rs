@@ -4048,6 +4048,8 @@ mod tests {
         let cb = m.page_child(0, "cbShadowQuality").unwrap();
         assert!(visible(&m, "cbShadowQuality"));
         assert_eq!(m.ui.wnds[m.page_child(0, "lblShadowQuality").unwrap()].caption, "Качество теней");
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Ultra);
+        m.on_combo(cb, 0);
         assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Medium);
         m.on_combo(cb, 1);
         assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::High);
