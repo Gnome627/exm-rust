@@ -1384,7 +1384,8 @@ impl Ui {
             // Картинка окна в клиенте (`m_texture`), рамка, поверх — модель.
             if !m.full {
                 if let Some(img) = w.image.clone() {
-                    self.imaged(original, clipped, &w.client(), m.color, Some(img), [0.0, 0.0, 1.0, 1.0], out);
+                    let color = crate::render::preview_light::current().backdrop(m.color);
+                    self.imaged(original, clipped, &w.client(), color, Some(img), [0.0, 0.0, 1.0, 1.0], out);
                 }
                 self.paint_frame(w, original, clipped, out);
             }

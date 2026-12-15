@@ -93,6 +93,7 @@ struct Globals {
     fog_layer_shape: vec4<f32>,
     fog_layer_eye: vec4<f32>,
     town_fog: array<TownFog, 16>,
+    preview_rim: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 

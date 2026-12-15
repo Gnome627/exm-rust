@@ -21,6 +21,7 @@ pub mod gputime;
 pub mod overdraw;
 mod grassorder;
 mod grade;
+pub(crate) mod preview_light;
 pub mod lights;
 pub mod loader;
 pub mod water;
@@ -222,6 +223,8 @@ struct Globals {
     /// Плотности слоёв на высоте камеры и плотности на метр с учётом текущей погоды.
     fog_layer_eye: [f32; 4],
     town_fog: [town_fog::Volume; town_fog::MAX_TOWNS],
+    /// Цвет контрового источника в окне модели.
+    preview_rim: [f32; 4],
 }
 
 impl Globals {
@@ -1782,6 +1785,7 @@ impl Renderer {
         let globals = Globals {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             clip_origin: [0.0, 0.0, 0.0, 1.0],
+            preview_rim: [0.0; 4],
             camera: [0.0; 4],
             forward: [0.0; 4],
             sun: light.sun_dir.extend(0.0).into(),
@@ -2956,12 +2960,12 @@ impl Renderer {
             g.clip_origin = projection.w_axis.into();
             g.camera = [0.0, 0.0, 0.0, 1.0];
             g.forward = [0.0, 0.0, 1.0, 0.0];
-            // Тёплый свет сбоку и сверху со стороны камеры. Прохладный рассеянный свет
-            // сохраняет детали в тени, а приглушённый блик меньше выбеливает стёкла и металл.
-            g.sun = Vec3::new(0.75, 0.55, -1.0).normalize().extend(0.0).into();
-            g.ambient = [0.43, 0.46, 0.52, 1.0];
-            g.diffuse = [0.78, 0.67, 0.54, 1.0];
-            g.specular = [0.71, 0.64, 0.55, 1.0];
+            let light = preview_light::current();
+            g.sun = Vec3::from_array(light.key_dir).normalize().extend(0.0).into();
+            g.ambient = Vec3::from_array(light.ambient).extend(1.0).into();
+            g.diffuse = Vec3::from_array(light.diffuse).extend(1.0).into();
+            g.specular = Vec3::from_array(light.specular).extend(1.0).into();
+            g.preview_rim = Vec3::from_array(light.rim).extend(0.0).into();
             g.trace[3] = self.graphics.high_materials as u8 as f32;
             g.params[2] = 1.0e6;
             g.params[3] = 2.0e6;
