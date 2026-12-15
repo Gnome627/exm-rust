@@ -3995,6 +3995,7 @@ impl Renderer {
 
     /// Анимации на кадр (`SgAnimatedModelNode::Think`): статика мира и подвижные идут на `dt` мс.
     pub fn animate(&mut self, dt: u32) {
+        let airflow = self.graphics.improved_wind.then_some(self.airflow);
         // Одним потоком: параллельно (частицы рядом с позами, позы по моделям) выходило не быстрее — работа мелкая и
         // упирается в память, а запись в очередь wgpu идёт под замком (замер 24.10.2026).
         let Renderer { particles, models, dynamic, queue, seen, anim_prof, .. } = self;
@@ -4013,7 +4014,7 @@ impl Renderer {
         };
         // Частицы живут временем игры (`SgParticlesNode::Think`).
         let t = std::time::Instant::now();
-        particles.update(dt);
+        particles.update(dt, airflow);
         let particles_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
         let mut deformed: Vec<(usize, Vec<(usize, Vec<gam::Vertex>)>)> = models.iter_mut().enumerate().filter(|(_, m)| m.anim.is_some()).map(|(i, m)| (i, pose(i, m))).collect();
