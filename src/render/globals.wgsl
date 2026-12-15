@@ -797,7 +797,7 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
         // Усиливаем рассеяние в компактном объёме, сохраняя мягкий спад к его границе.
         light += (1.0 - exp(-1.65 * density * weighted_length)) * fog_transmittance(y, sample_at);
     }
-    return vec3<f32>(1.12, 0.65, 0.25) * (g.blend.y * light / (1.0 + 2.0 * light));
+    return vec3<f32>(1.12, 0.65, 0.25) * (0.88 * g.blend.y * light / (1.0 + 2.0 * light));
 }
 
 // Рассеянный свет поселения на моделях. Максимум у стен, ниже центра ореола в воздухе.
