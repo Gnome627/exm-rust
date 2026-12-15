@@ -173,7 +173,7 @@ fn vs(in: VsIn) -> VsOut {
             let ray = p - g.camera.xyz;
             let depth = dot(ray, g.forward.xyz);
             let volume = fog_volume_at(ray, depth);
-            let fog = fog_sample_at(p.y, ray, depth, volume);
+            let fog = fog_sample_at(p, ray, depth, volume, true);
             var glow = vec3<f32>(0.0);
             if (volume.a >= 0.0) {
                 glow = air_glow(p);
@@ -181,7 +181,7 @@ fn vs(in: VsIn) -> VsOut {
             haze = 1.0 - fog.a;
             out.plant_tint = (fog.rgb + glow) / max(haze, 1.0e-4);
         } else {
-            haze = fog_analytic_amount(p);
+            haze = fog_analytic_amount(p, true);
         }
         let uv = vec2<f32>(p.x / g.params.x, 1.0 - p.z / g.params.x);
         var lit = textureSampleLevel(lightmap, lightmap_sampler, uv, 0.0).rgb;

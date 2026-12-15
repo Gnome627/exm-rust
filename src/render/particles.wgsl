@@ -121,7 +121,7 @@ fn particle_alpha_color(i: Out) -> vec4<f32> {
         c = vec4<f32>(mix(c.rgb, i.fog.rgb, i.fog.a), c.a);
     }
     if (i.kind == 4 || i.kind == 7) {
-        c = vec4<f32>(apply_fog(c.rgb, i.world), c.a);
+        c = vec4<f32>(apply_fog(c.rgb, i.world, false), c.a);
     }
     return c;
 }
