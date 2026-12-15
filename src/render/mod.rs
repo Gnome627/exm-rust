@@ -4908,7 +4908,7 @@ impl Renderer {
         let (light_count, light_views, headlight_far, headlight_count) = self.lights.prepare(&self.queue, &sources, camera.pos, &view_planes, strength, improved, ultra, air);
         self.globals.forward[3] = headlight_far;
         self.globals.fog_grid[2] = (light_count - headlight_count) as f32;
-        let sky_air = air && light_count > headlight_count && self.sky.is_some();
+        let sky_air = air && !ultra && light_count > headlight_count && self.sky.is_some();
         self.globals.fog_grid[3] = u8::from(sky_air) as f32;
         self.globals.lights = [light_count as f32, if improved { 2.0 } else { 1.0 }, lights::FADE_END, u8::from(ultra) as f32];
         self.town_fog.fill(&mut self.globals, &view_planes);
@@ -4993,7 +4993,7 @@ impl Renderer {
             self.froxel.draw(&self.device, &self.queue, &mut encoder, &self.globals_bind, vp, camera.pos, camera.forward(), draw_far, self.fog_seconds);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "туман"); }
             if light_count > 0 {
-                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count);
+                self.froxel.draw_air_lights(&self.device, &mut encoder, &self.globals_bind, light_count > headlight_count, ultra);
                 if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "свет в тумане"); }
             }
             if sky_air {
