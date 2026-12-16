@@ -2523,9 +2523,9 @@ down --mouse 14.3 1878 38 up --mouse 14.6 1878 38 down --mouse 14.7 1878 38 up -
 `GameMenuWnd`, `OptionsWnd` и вкладкам, `BindKeysWnd`, `SaveWnd`/`LoadWnd`, `OnChangeMode` и `TruxxUiManager`:
 - запуск без карты — главное меню (`mainMenuLevelName`): окна `mainmenuwnd.xml` поверх карты `mainmenu`, которая живёт
   своими скриптами, как в оригинале: стартовый триггер заводит машину (`CreateVehicleEx` + `g_Player:AddChild`), она едет
-  по внешним путям, зоны запускают пролёты камеры (`Fly`, `FlyLinked`). Машины игрока в сцене этой карты нет — бой
-  начинается с машины, которую нашёл пробный прогон первого шага её скриптов (`script_player`), и берёт себе машину
-  скрипта, когда та появляется (`Drive::spawn_scripted`). Переменные триггеров (`GetVar`) теперь — `AIParam` (`AsInt`,
+  по внешним путям, зоны запускают пролёты камеры (`Fly`, `FlyLinked`). Пока скрипт не назначил игроку машину,
+  бой держит только камеру. `Drive::rebuild_player` собирает машину из прототипа и частей рабочего реестра.
+  Переменные триггеров (`GetVar`) — `AIParam` (`AsInt`,
   `AsFloat`, `AsString`, `AsVector`, `AsNumList`), как `ext_AIParamGet`; без этого падали пролёты главного меню;
 - «Новая игра» — окно сложности (`RequestDifficultyWnd`: уровни `DifficultyLevels` по строкам `EasyLevel`…, выбран
   текущий); уровень применяется при любом закрытии окна, а «Выбрать» (или `Enter`) — `/map firstLevel`: заставка, `r1m1`
