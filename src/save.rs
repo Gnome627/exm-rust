@@ -534,6 +534,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     if w.ruined.contains(&id) {
         n.set("IsRuined", 1);
+    } else if e.class == "Town" {
+        // `Town::SaveToXML` пишет флаг только разрушенным городам. Восстановленный
+        // город мог получить IsRuined из исходного узла прежнего сейва.
+        n.attrs.retain(|(k, _)| k != "IsRuined");
     }
     if let Some(npc) = w.npcs.get(&id) {
         n.set("SpokenCount", npc.spoken);

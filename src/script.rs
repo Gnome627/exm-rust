@@ -3191,6 +3191,7 @@ impl Script {
                 }
                 if let Some(li) = g.child("LevelInfoManager") {
                     sh.levels.load_save(li);
+                    sh.levels.restore_repaired_towns(&mut sh.world);
                 }
                 sh.levels.load_saved_list(Some(g));
                 sh.journal.load_save(g);
@@ -3296,6 +3297,9 @@ impl Script {
             let groups = std::mem::take(&mut sh.world.weapon_groups);
             let names = std::mem::take(&mut sh.world.dynamic.names);
             sh.world = world;
+            if again {
+                sh.levels.restore_repaired_towns(&mut sh.world);
+            }
             sh.submarines.clear();
             sh.graph.change_map(&sh.cine_root, map_dir);
             sh.world.stats = stats;
