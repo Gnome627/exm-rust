@@ -1928,6 +1928,11 @@ impl World {
             if !self.repo_add_object(owner, obj) {
                 return false;
             }
+            // `GeomRepository::AddItems` создаёт объект с частями через `CreateNewObject`. Прилавок
+            // сразу берёт из реестра комплектацию для показа и расчёта цены машины.
+            if self.get(obj).is_some_and(|e| matches!(e.kind, Kind::Vehicle(_))) {
+                self.ensure_default_parts(obj);
+            }
         }
         true
     }
@@ -2489,6 +2494,21 @@ pub fn kind_of_class(class: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::Modifier;
+
+    #[test]
+    fn vehicle_added_to_workshop_has_parts_and_price_immediately() {
+        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let dir = game.root.join("data/maps/r1m1");
+        let mut world = super::World::load(&game, &dir, "r1m1", 4096.0);
+        let workshop = world.create("workshop");
+        let counter = world.new_counter(workshop, super::Counter::Vehicles);
+        assert!(world.repo_add_items(counter, "UralForSale", 1));
+
+        let vehicle = world.repos[&counter].items[0].obj;
+        assert!(world.part_in(vehicle, "CABIN").is_some());
+        assert!(world.part_in(vehicle, "BASKET").is_some());
+        assert!(crate::shop::own_price(&game, &world, workshop, vehicle) > 0);
+    }
 
     #[test]
     fn saved_gun_runtime_survives_source_stripping() {
