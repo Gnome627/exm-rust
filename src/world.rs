@@ -423,6 +423,8 @@ pub struct World {
     pub node_action_seq: HashMap<i32, u64>,
     pub property_defaults: HashMap<(String, u8), String>,
     pub model_changes: std::collections::BTreeSet<i32>,
+    /// Пустышки и другие отдельные модели, которым Lua сменил скин (`PhysicObj::SetSkin`).
+    pub model_skin_changes: std::collections::BTreeSet<i32>,
     pub(crate) submarine_prototypes: HashMap<String, crate::script::submarine_api::Props>,
     /// Машины, которых роль отвлекает и на внешнем пути (`SetCanBeDistractedFromMoving`): там они и стреляют.
     pub distractable: std::collections::HashSet<i32>,

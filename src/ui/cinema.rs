@@ -138,10 +138,17 @@ impl Cinema {
         let wnd = &ui.wnds[w];
         let c = wnd.client();
         let client = Rect::new(original.x + c.x, original.y + c.y, c.w, c.h);
+        // `Wnd::DrawWndText`: формат задаёт опорную точку строки внутри области текста.
+        let x = client.x + match wnd.format {
+            text::TF_CENTER => client.w * 0.5,
+            text::TF_RIGHT => client.w,
+            _ => 0.0,
+        };
         let y = client.y + client.h - speed * time;
+        let clip = clipped.intersect(&client);
         let caption = format!("@{:08x}{caption}", ui.resolve(wnd.text_color));
-        for l in text::wrap(font, &caption, client.x, y, c.w) {
-            text::draw_line(font, &l, wnd.format, clipped, out);
+        for l in text::wrap(font, &caption, x, y, client.w) {
+            text::draw_line(font, &l, wnd.format, &clip, out);
         }
     }
 
