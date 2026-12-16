@@ -1947,6 +1947,11 @@ impl Inventory {
         if let Some(s) = self.shop.as_mut() {
             s.scroll_motion(ui, y);
         }
+        if self.cur_tab == Some("Map") && self.map_local {
+            if let Some(m) = self.local_map.as_mut() {
+                m.scroll_motion(ui, y);
+            }
+        }
         for g in [self.ground.as_mut(), self.counter.as_mut()].into_iter().flatten() {
             g.scroll_motion(ui, y);
         }

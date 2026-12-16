@@ -18,6 +18,8 @@
 
 use super::combo::{Combo, ComboHit};
 use super::journal::TextBox;
+use super::menu::ScrollPane;
+use super::scroll::ScrollBar;
 use super::{text, Rect, Sprite, Ui, Wnd, WS_DISABLE, WS_NOFRAME};
 use crate::drive::Drive;
 use crate::game::Game;
@@ -44,10 +46,9 @@ const NAV_SIZE: f32 = 16.0;
 const NAME_PANE: &str = "PaneSmallTitle";
 const NAME_SPACE: (f32, f32) = (2.0, 0.0);
 const NAME_COLOR: u32 = 0xFF40_4040;
-/// Строка цен (`MapSellItem::AuxInfo`; высота и значок — `mapSellItemH`, `mapSellItemIcoSz` раскладки) и сколько строк из живых цен.
+/// Строка цен (`MapSellItem::AuxInfo`; высота и значок — `mapSellItemH`, `mapSellItemIcoSz` раскладки).
 const SELL_TEXT: u32 = 0xFF40_4040;
 const SELL_LINE_PANE: &str = "PaneLineMinimap";
-const SELL_MAX: usize = 10;
 /// Список запомненных городов (`SaveSellList`, `SaveSellButton`): промежутки, панели, цвет.
 const SAVE_BTN_SPACE: f32 = 3.0;
 const SAVE_TEXT: u32 = 0xFF40_4040;
@@ -176,7 +177,6 @@ struct SellItem {
     icon: Option<PathBuf>,
     sell: i32,
     buy: i32,
-    last: bool,
 }
 
 /// Кнопка запомненного города (`SaveSellButton`).
@@ -210,8 +210,8 @@ pub struct LocalMapView {
     trade_ctrls: Vec<usize>,
     txt_diz: Option<TextBox>,
     sell_list: Option<usize>,
-    /// Ширина вертикальной полосы прокрутки списка цен (`ListBoxWnd` создаёт её всегда, `scrollPaneName`).
-    sell_scroll_w: f32,
+    sell_scroll_pane: Option<ScrollPane>,
+    sell_scroll: ScrollBar,
     btn_trade: Option<usize>,
     btn_clans: Option<usize>,
     emboss_trade: Option<usize>,
@@ -347,10 +347,10 @@ impl LocalMapView {
             ui.wnds[b].style |= WS_NOFRAME;
             captions.insert(b, std::mem::take(&mut ui.wnds[b].caption));
         }
-        let sell_scroll_w = find(ui, "wndSellList")
-            .and_then(|p| ui.wnds[p].attrs.get("scrollPaneName").cloned())
-            .and_then(|n| super::menu::ScrollPane::load(game, n.trim()))
-            .map_or(0.0, |s| s.width());
+        let sell_scroll_pane = find(ui, "wndSellList").and_then(|p| {
+            let name = ui.wnds[p].attr("scrollPaneName").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Scroll1");
+            ScrollPane::load(game, name)
+        });
         let sell_list = find(ui, "wndSellList").map(|p| {
             let l = ui.from_pattern(p, "MapSellList");
             ui.reparent(l, info);
@@ -394,7 +394,8 @@ impl LocalMapView {
             trade_ctrls,
             txt_diz,
             sell_list,
-            sell_scroll_w,
+            sell_scroll_pane,
+            sell_scroll: ScrollBar::default(),
             btn_trade,
             btn_clans,
             emboss_trade,
@@ -704,26 +705,51 @@ impl LocalMapView {
         self.update_mode_buttons(ui);
     }
 
-    /// `MapSellList::SetUpForObject`: в городе, где игрок сейчас, — живые цены (первые 10 товаров),
-    /// иначе — запомненные при выезде, иначе пусто.
+    /// `MapSellList::SetUpForObject`: в городе, где игрок сейчас, — живые цены всех товаров
+    /// (решение пользователя, #178), в остальных — цены, запомненные при выезде.
     fn setup_trade(&mut self, ui: &Ui, drive: &Drive, game: &Game, town: Option<(i32, Option<i32>)>) {
         self.sell_items.clear();
+        self.sell_scroll.set_content(0.0, 0.0);
         let Some(o) = self.object.clone().filter(|o| self.mode == Mode::Trade && valid_for_prices(o)) else { return };
         let Some(script) = drive.script.as_ref() else { return };
         let sh = script.shared.borrow();
         let live = town.filter(|&(id, _)| o.level == self.current && o.id == Some(id));
         let prices: Vec<(String, i32, i32)> = if let Some((_, shop)) = live {
-            shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default().into_values().take(SELL_MAX).collect()
+            shop.map(|s| crate::shop::ware_prices(game, &sh.world, s)).unwrap_or_default().into_values().collect()
         } else {
             // Цены из сейва знают только номер прототипа (`SavePrices`): имя (и иконка) — по нему.
             let order = game.prototype_order();
             o.prices.iter().map(|(&pid, (name, sell, buy))| (if name.is_empty() { order.get(pid).cloned().unwrap_or_default() } else { name.clone() }, *sell, *buy)).collect()
         };
-        let n = prices.len();
-        // У живых цен «последняя» — последняя во всём списке товаров: из первых 10 её нет.
-        let all = live.map(|(_, shop)| shop.map_or(0, |s| crate::shop::ware_prices(game, &sh.world, s).len())).unwrap_or(n);
-        for (i, (proto, sell, buy)) in prices.into_iter().enumerate() {
-            self.sell_items.push(SellItem { icon: ui.icon(&proto), proto, sell, buy, last: i + 1 == all });
+        for (proto, sell, buy) in prices {
+            self.sell_items.push(SellItem { icon: ui.icon(&proto), proto, sell, buy });
+        }
+        if let Some(id) = self.sell_list {
+            let view = ui.wnds[id].client().h;
+            let content = self.sell_items.len() as f32 * crate::ui::layout::get().map_sell_item_h;
+            self.sell_scroll.set_content(view, content);
+        }
+    }
+
+    /// В раскладке 4:3 правый край списка выходит за панель сведений (`wndInfo`).
+    fn sell_scroll_rect(&self, ui: &Ui, pane: &ScrollPane, wnd: &Wnd, original: &Rect) -> Rect {
+        let c = wnd.client();
+        let width = pane.width();
+        let info = ui.screen_rect(self.info);
+        let right = (original.x + original.w).min(info.x + info.w) - c.x;
+        Rect::new(right - width, original.y + c.y, width, c.h)
+    }
+
+    fn visible_sell_list(&self, ui: &Ui) -> Option<usize> {
+        self.sell_list.filter(|&id| ui.wnds[id].visible() && is_attached(ui, id))
+    }
+
+    pub fn scroll_motion(&mut self, ui: &Ui, y: f32) {
+        if self.sell_scroll.dragging() {
+            if let (Some(id), Some(pane)) = (self.visible_sell_list(ui), self.sell_scroll_pane.as_ref()) {
+                let bar = self.sell_scroll_rect(ui, pane, &ui.wnds[id], &ui.screen_rect(id));
+                self.sell_scroll.motion(pane, &bar, y);
+            }
         }
     }
 
@@ -909,6 +935,16 @@ impl LocalMapView {
     /// `true` — нажатие пришлось на окно карты.
     pub fn press(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, town: Option<(i32, Option<i32>)>, x: f32, y: f32) -> bool {
         let h = self.hit(ui, x, y);
+        if h.is_none() && self.sell_scroll.enabled() {
+            if let (Some(id), Some(pane)) = (self.visible_sell_list(ui), self.sell_scroll_pane.as_ref()) {
+                let bar = self.sell_scroll_rect(ui, pane, &ui.wnds[id], &ui.screen_rect(id));
+                if self.sell_scroll.press(pane, &bar, x, y) {
+                    self.pressed = None;
+                    self.combo.set_open(ui, false);
+                    return true;
+                }
+            }
+        }
         self.pressed = h;
         match h {
             Some(Hit::ComboItem(i)) => {
@@ -940,6 +976,7 @@ impl LocalMapView {
 
     /// Отпускание: кнопки (`OnWndNotify` с `message` 1).
     pub fn release(&mut self, ui: &mut Ui, drive: &Drive, game: &Game, town: Option<(i32, Option<i32>)>, x: f32, y: f32) -> MapAction {
+        self.sell_scroll.release();
         let pressed = self.pressed.take();
         let h = self.hit(ui, x, y);
         if pressed.is_none() || pressed != h {
@@ -1038,9 +1075,12 @@ impl LocalMapView {
         true
     }
 
-    /// Колесо над описанием объекта.
+    /// Колесо над ценами или описанием объекта.
     pub fn wheel(&mut self, ui: &Ui, x: f32, y: f32, steps: f32) {
-        if let Some(t) = self.txt_diz.as_mut().filter(|t| inside(&ui.screen_rect(t.wnd), x, y)) {
+        if self.visible_sell_list(ui).is_some_and(|id| inside(&ui.screen_rect(id), x, y)) {
+            let step = crate::ui::layout::get().map_sell_item_h;
+            self.sell_scroll.set_pos(self.sell_scroll.pos() - steps * step);
+        } else if let Some(t) = self.txt_diz.as_mut().filter(|t| is_attached(ui, t.wnd) && inside(&ui.screen_rect(t.wnd), x, y)) {
             t.wheel(ui, steps);
         }
     }
@@ -1076,7 +1116,7 @@ impl LocalMapView {
             t.caption = caption.clone();
             ui.draw_wnd_text(&t, original, clipped, out);
         } else if Some(id) == self.sell_list {
-            self.paint_sell(ui, id, original, clipped, out);
+            self.paint_sell(ui, id, original, clipped, mouse, out);
         } else if Some(id) == self.save_wnd {
             self.paint_save(ui, id, original, clipped, mouse, out);
         } else if let Some(t) = self.txt_diz.as_ref().filter(|t| t.wnd == id) {
@@ -1178,29 +1218,44 @@ impl LocalMapView {
 
     /// `MapSellList`: строки цен сверху вниз — значок товара, цена продажи, цена покупки (по трети
     /// ширины), черта между строками.
-    fn paint_sell(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, out: &mut Vec<Sprite>) {
+    fn paint_sell(&self, ui: &Ui, id: usize, original: &Rect, clipped: &Rect, mouse: (f32, f32), out: &mut Vec<Sprite>) {
         let w = &ui.wnds[id];
         // `ListBoxWnd::GetClientBounds`: без вертикальной полосы прокрутки справа (и левый край ещё раз — так у оригинала).
         let mut c = w.client();
-        c.w = (c.w - self.sell_scroll_w - w.client_edges[0]).max(0.0);
+        let scroll_width = self.sell_scroll_pane.as_ref().map_or(0.0, ScrollPane::width);
+        c.w = (c.w - scroll_width - w.client_edges[0]).max(0.0);
         let col = c.w * 0.333_333_34;
         let bar = ui.pane_bar_used(SELL_LINE_PANE, 0);
-        let clip = clipped.intersect(&Rect::new(original.x + c.x, original.y + c.y, c.w, c.h));
-        for (i, it) in self.sell_items.iter().enumerate() {
-            let top = c.y + i as f32 * crate::ui::layout::get().map_sell_item_h;
-            let ico = Rect::new(c.x + (col - crate::ui::layout::get().map_sell_ico) * 0.5, top + (crate::ui::layout::get().map_sell_item_h - crate::ui::layout::get().map_sell_ico) * 0.5, crate::ui::layout::get().map_sell_ico, crate::ui::layout::get().map_sell_ico);
+        let scroll = self.sell_scroll_pane.as_ref().filter(|_| self.sell_scroll.enabled())
+            .map(|pane| (pane, self.sell_scroll_rect(ui, pane, w, original)));
+        let left = original.x + c.x;
+        let visible_w = scroll.map_or(c.w, |(_, rect)| c.w.min((rect.x - left).max(0.0)));
+        let clip = clipped.intersect(&Rect::new(left, original.y + c.y, visible_w, c.h));
+        let row_h = crate::ui::layout::get().map_sell_item_h;
+        let ico_size = crate::ui::layout::get().map_sell_ico;
+        let offset = self.sell_scroll.pos();
+        let first = (offset / row_h) as usize;
+        for (i, it) in self.sell_items.iter().enumerate().skip(first) {
+            let top = c.y + i as f32 * row_h - offset;
+            if top >= c.y + c.h {
+                break;
+            }
+            let ico = Rect::new(c.x + (col - ico_size) * 0.5, top + (row_h - ico_size) * 0.5, ico_size, ico_size);
             ui.imaged(original, &clip, &ico, 0xFFFF_FFFF, it.icon.clone(), [0.0, 0.0, 1.0, 1.0], out);
             for (x, v) in [(col, it.sell), (col * 2.0, it.buy)] {
                 let s = if v < 0 { "-".to_string() } else { v.to_string() };
-                let r = Rect::new(c.x + x, top, if x == col { col } else { c.w - x }, crate::ui::layout::get().map_sell_item_h);
+                let r = Rect::new(c.x + x, top, if x == col { col } else { c.w - x }, row_h);
                 let t = temp_wnd(w, &s, r, 3904, [0.0; 4], "defaultWnd", SELL_TEXT);
                 let at = Rect::new(original.x + r.x, original.y + r.y, r.w, r.h);
                 ui.draw_wnd_text(&t, &at, &clip.intersect(&at), out);
             }
-            if !it.last {
-                let line = Rect::new(c.x, top + crate::ui::layout::get().map_sell_item_h - bar, c.w, bar);
+            if i + 1 < self.sell_items.len() {
+                let line = Rect::new(c.x, top + row_h - bar, visible_w, bar);
                 ui.paint_pane(SELL_LINE_PANE, 7, &line, ui.resolve(0), original, &clip, out);
             }
+        }
+        if let Some((pane, rect)) = scroll {
+            self.sell_scroll.paint(ui, pane, &rect, clipped, mouse, out);
         }
     }
 
