@@ -45,6 +45,11 @@
 	<string id="gfx.quality.shadows.0" value="Medium" />
 	<string id="gfx.quality.shadows.1" value="High" />
 	<string id="gfx.quality.shadows.2" value="Ultra" />
+	<string id="gfx.quality.grass" value="Grass quality" />
+	<string id="gfx.quality.grass.0" value="Low" />
+	<string id="gfx.quality.grass.1" value="Medium" />
+	<string id="gfx.quality.grass.2" value="High" />
+	<string id="gfx.quality.grass.3" value="Ultra" />
 	<string id="gfx.quality.fog" value="Fog quality" />
 	<string id="gfx.quality.fog.0" value="Low" />
 	<string id="gfx.quality.fog.1" value="High" />

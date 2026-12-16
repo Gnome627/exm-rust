@@ -142,10 +142,18 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
 @vertex
 fn vs(in: VsIn) -> VsOut {
     var out: VsOut;
-    // Путь без сортировки травы отправляет на GPU целые клетки.
-    if (!FOLIAGE_ONLY && material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
-        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        return out;
+    let is_grass = !FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5);
+    var leaf_fade = 0.0;
+    if (is_grass) {
+        let d = distance(in.m3.xyz, g.camera.xyz);
+        // Путь без сортировки травы отправляет на GPU целые клетки.
+        if (d > g.grass_quality.x) {
+            out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+            return out;
+        }
+        if (g.grass_quality.z > 0.0 && in.color.a < 0.5) {
+            leaf_fade = smoothstep(g.grass_quality.y, g.grass_quality.z, d);
+        }
     }
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var pos = in.pos;
@@ -153,7 +161,7 @@ fn vs(in: VsIn) -> VsOut {
         pos = tree_bend(pos);
     }
     var world = m * vec4<f32>(pos, 1.0);
-    if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5)) {
+    if (is_grass) {
         let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
@@ -175,6 +183,9 @@ fn vs(in: VsIn) -> VsOut {
             max(scale, vec3<f32>(1e-5));
     }
     out.color = in.color;
+    if (is_grass) {
+        out.color.a = leaf_fade;
+    }
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.plant_tint = vec3<f32>(0.0);
     if (FOLIAGE_ONLY) {
@@ -229,7 +240,7 @@ fn grass_tex(in: VsOut) -> vec4<f32> {
 
 // Порог альфа-теста: к границе дальности кустики редеют, а не обрываются стеной.
 fn grass_threshold(in: VsOut) -> f32 {
-    let d = distance(in.world, g.camera.xyz) / material.extra.x;
+    let d = distance(in.world, g.camera.xyz) / g.grass_quality.x;
     return mix(0.39, 1.01, smoothstep(0.7, 1.0, d));
 }
 
@@ -287,18 +298,19 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
 fn grass_color(in: VsOut, front: bool) -> vec4<f32> {
     let tex = grass_tex(in);
     let threshold = grass_threshold(in);
-    let cover = grass_cover(tex.a, threshold);
+    let alpha = tex.a * (1.0 - in.color.a);
+    let cover = grass_cover(alpha, threshold);
     let uv = vec2<f32>(in.world.x / g.params.x, 1.0 - in.world.z / g.params.x);
     let dx = dpdxCoarse(uv);
     let dy = dpdyCoarse(uv);
-    if (grass_cut(tex.a, threshold, cover)) {
+    if (grass_cut(alpha, threshold, cover)) {
         discard;
     }
     var ground = textureSampleGrad(lightmap, lightmap_sampler, uv, dx, dy).rgb;
     if (g.blend.x < 1.0) {
         ground = mix(textureSampleGrad(lightmap_prev, lightmap_sampler, uv, dx, dy).rgb, ground, g.blend.x);
     }
-    return grass_lit(in, front, tex, ground * 2.0, grass_alpha(tex.a, cover));
+    return grass_lit(in, front, tex, ground * 2.0, grass_alpha(alpha, cover));
 }
 
 fn fresnel_grazing(cos_angle: f32) -> f32 {

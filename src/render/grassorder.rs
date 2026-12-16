@@ -5,7 +5,8 @@
 //! по видам: ближняя трава пишет глубину первой, и ранний тест глубины отбрасывает закрытые слои до шейдера. Картинка
 //! одинакова независимо от порядка. Буфер `ModelGpu::instances` травы не меняется — его читают тени источников света.
 
-use super::{bundle, ModelGpu};
+use super::{bundle, MeshGpu, ModelGpu};
+use crate::graphics::GrassQuality;
 use glam::{Vec3, Vec4};
 use std::ops::Range;
 
@@ -20,17 +21,32 @@ struct Kind {
 
 pub struct GrassOrder {
     kinds: Vec<Kind>,
+    dense: Vec<Vec<MeshGpu>>,
+    dense_levels: bool,
     /// Камера (место, пирамида) и видимые клетки прошлой раскладки: не сдвинулись — буфер прежний.
-    last: Option<([f32; 3], [Vec4; 4], Vec<Vec<Range<u32>>>)>,
+    last: Option<([f32; 3], f32, [Vec4; 4], Vec<Vec<Range<u32>>>)>,
     scratch: Vec<(f32, u32)>,
     data: Vec<[f32; 16]>,
     pub enabled: bool,
 }
 
 impl GrassOrder {
-    pub fn new() -> GrassOrder {
+    pub fn new(dense_levels: bool) -> GrassOrder {
         let enabled = std::env::var("EXM_GRASS_ORDER").as_deref() != Ok("0");
-        GrassOrder { kinds: Vec::new(), last: None, scratch: Vec::new(), data: Vec::new(), enabled }
+        GrassOrder { kinds: Vec::new(), dense: Vec::new(), dense_levels, last: None, scratch: Vec::new(), data: Vec::new(), enabled }
+    }
+
+    pub fn density_range(&self, quality: GrassQuality) -> [f32; 2] {
+        let end = match (quality, self.dense_levels) {
+            (GrassQuality::High, true) => BANDS[2],
+            (GrassQuality::Ultra, true) => BANDS[3],
+            _ => 0.0,
+        };
+        [0.8 * end, end]
+    }
+
+    pub fn add_dense(&mut self, meshes: Vec<MeshGpu>) {
+        self.dense.push(meshes);
     }
 
     /// Раскладка кадра: `visible` — видимые клетки каждого вида травы, `planes` — боковые плоскости пирамиды камеры,
@@ -41,8 +57,8 @@ impl GrassOrder {
             self.last = None;
         }
         // Пирамида — тоже: поворот, увеличение и угол обзора на месте меняют её.
-        if let Some((pos, last_planes, vis)) = &self.last {
-            if *pos == eye.to_array() && last_planes == planes && vis.as_slice() == visible {
+        if let Some((pos, last_far, last_planes, vis)) = &self.last {
+            if *pos == eye.to_array() && *last_far == far && last_planes == planes && vis.as_slice() == visible {
                 return;
             }
         }
@@ -88,14 +104,16 @@ impl GrassOrder {
             }
             queue.write_buffer(kind.buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.data));
         }
-        self.last = Some((eye.to_array(), *planes, visible.to_vec()));
+        self.last = Some((eye.to_array(), far, *planes, visible.to_vec()));
     }
 
     /// Команды травы: полосы от ближней, в полосе — виды, у вида — его меши.
-    pub fn commands<'a>(&'a self, pipelines: [&'a wgpu::RenderPipeline; 2], grass: &'a [ModelGpu]) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
+    pub fn commands<'a>(&'a self, pipelines: [&'a wgpu::RenderPipeline; 2], grass: &'a [ModelGpu], dense_end: f32) -> impl Iterator<Item = bundle::Cmd<'a>> + Clone + 'a {
         (0..BANDS.len()).flat_map(move |b| {
-            grass.iter().zip(&self.kinds).filter(move |(_, k)| !k.bands[b].is_empty() && k.buffer.is_some()).flat_map(move |(model, kind)| {
-                model.meshes.iter().map(move |mesh| {
+            grass.iter().zip(&self.kinds).enumerate().filter(move |(_, (_, k))| !k.bands[b].is_empty() && k.buffer.is_some()).flat_map(move |(i, (model, kind))| {
+                // Переход заканчивается на границе полосы: дальше дополнительные листы не отправляются на GPU.
+                let meshes = if BANDS[b] <= dense_end { &self.dense[i] } else { &model.meshes };
+                meshes.iter().map(move |mesh| {
                     let material = &model.materials[mesh.material];
                     bundle::Cmd {
                         pipeline: pipelines[material.two_sided as usize],

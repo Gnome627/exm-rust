@@ -10,7 +10,7 @@ use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 const CELL: f32 = 0.5;
-/// Сторона кольцевой текстуры в клетках (512 м): больше удвоенной дальности травы (`GRASS_DISTANCE` 260 м) почти не
+/// Сторона кольцевой текстуры в клетках (512 м): больше удвоенной дальности травы (260 м) почти не
 /// нужно — две живые клетки в одном текселе бывают только в 512 м друг от друга, а видна из них одна.
 const SIDE: u32 = 1024;
 /// Как `CELL`, `SIDE`, `HOLD` и `RECOVER` — в `grasspress.wgsl`: затухание считается и здесь, и в шейдере.
@@ -127,6 +127,16 @@ pub(super) fn mark_leaves(model: &mut crate::formats::gam::Model) {
 pub(super) fn thin_leaves(model: &mut crate::formats::gam::Model, density: u32) {
     for mesh in &mut model.meshes {
         mesh.indices = leaf_indices(mesh, density);
+    }
+}
+
+/// Альфа цвета вершины отмечает листья, которые видны и в разрежённом кусте.
+pub(super) fn mark_density(mesh: &mut crate::formats::gam::Mesh, sparse: &[u16]) {
+    for vertex in &mut mesh.vertices {
+        vertex.color[3] = 0;
+    }
+    for &index in sparse {
+        mesh.vertices[usize::from(index)].color[3] = 255;
     }
 }
 
