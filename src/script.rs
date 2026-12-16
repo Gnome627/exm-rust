@@ -1207,8 +1207,11 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                         Some(parts) => crate::skins::set(&w.skin_cache, parts, skin),
                         None => skin,
                     };
-                    if let Some(e) = w.get_mut(id) {
+                    if let Some(e) = w.get_mut(id).filter(|e| e.skin != skin) {
                         e.skin = skin;
+                        if !matches!(e.kind, Kind::Vehicle(_)) {
+                            w.model_skin_changes.insert(id);
+                        }
                     }
                     // Случайный скин нового объекта у оригинала ставится при создании (`CreateObject` → `SetRandomSkin`), до
                     // этого `SetSkin`; у нас просьба ждёт `sync` и затёрла бы скин скрипта (Лиса r1m1 в катсценах не голубая).

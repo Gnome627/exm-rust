@@ -8854,6 +8854,11 @@ impl Drive {
         self.sync_dummy_anims(game, renderer);
         if let Some(script) = &self.script {
             let mut sh = script.shared.borrow_mut();
+            for id in std::mem::take(&mut sh.world.model_skin_changes) {
+                if let (Some(&handle), Some(e)) = (self.placed_models.get(&id), sh.world.get(id)) {
+                    renderer.set_dynamic_skin(game, handle, e.skin.max(0) as usize);
+                }
+            }
             for (&id, &handle) in &self.placed_models { sh.world.node_actions.insert(id, renderer.dynamic_real_action(handle)); }
         }
         for h in self.unplaced.drain(..) {
