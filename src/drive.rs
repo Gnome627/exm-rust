@@ -4454,14 +4454,18 @@ impl Drive {
     }
 
     /// Педали игрока на этот шаг: путь (въезд, выезд, путь скрипта), в городе — стоит, в катсцене —
-    /// что держала машина, иначе — клавиши.
+    /// или под управлением скрипта — что держала машина, иначе — клавиши.
     fn player_input(&mut self, level: &Level, keys: physics::Input) -> physics::Input {
         let cinematic = self.cinematic_mode();
+        let player = self.entity_of(Who::Player);
+        let custom = player.is_some_and(|id| self.custom.contains(&id));
         if !cinematic {
             self.player.script_horn = false;
+        }
+        if !cinematic && !custom {
             self.held = keys;
         }
-        if self.ext_paths.contains_key(&self.entities.first().copied().flatten().unwrap_or(-1)) {
+        if player.is_some_and(|id| self.ext_paths.contains_key(&id)) {
             if let Some(i) = self.ext_path_input(level, Who::Player, None) {
                 return i;
             }
@@ -4469,7 +4473,7 @@ impl Drive {
         if self.in_town.is_some() {
             return physics::Input { auto_brake: true, ..Default::default() };
         }
-        if cinematic { self.held } else { keys }
+        self.held
     }
 
     /// `IM_CAR_LIGHTS`: фары машины игрока переключаются (`ActivateHeadLights`).
@@ -6912,7 +6916,6 @@ impl Drive {
                         continue;
                     }
                     let n = self.entities.iter().position(|e| *e == Some(id));
-                    let god = self.script.as_ref().is_some_and(|s| s.shared.borrow().world.god.contains(&id)) || (n == Some(0) && self.god);
                     let unit = match n {
                         Some(0) => Some(&mut self.player),
                         Some(n) => self.others.get_mut(n - 1),
@@ -6921,7 +6924,8 @@ impl Drive {
                     let mut killed = false;
                     if let Some(u) = unit.filter(|u| !u.dead) {
                         match prop.as_str() {
-                            "hp" if !god => {
+                            // `Vehicle::ApplyModifier` пишет прямо в Health. GodMode действует в `InflictDamage`.
+                            "hp" => {
                                 u.health = crate::cpp::clamp(m.apply(u.health, u.max_health), 0.0, u.max_health);
                                 killed = u.health <= 0.0;
                             }
@@ -8130,6 +8134,15 @@ impl Drive {
                 let Some(e) = sh.world.get(id).filter(|e| e.alive) else { continue };
                 (e.prototype.clone(), e.pos, e.rot, e.belong, e.kind)
             };
+            if game.prototype_attr(&proto, "Class") == Some("BlastWave") {
+                // Lua сначала создаёт волну, затем ставит её на место. `BlastWave::Update`
+                // запускает эффект и обрабатывает столкновения один раз.
+                if let Some(blast) = game.blast(&proto) {
+                    self.waves.push(Wave { at: pos, blast, attacker: None, gun: None });
+                }
+                shared.borrow_mut().world.remove(id);
+                continue;
+            }
             if pos == Vec3::ZERO && game.prototype_attr(&proto, "Class") != Some("Submarine") {
                 waiting.push(id);
                 continue;
@@ -8996,11 +9009,16 @@ impl Drive {
                 }
                 continue;
             }
-            if chest.handle.is_none() {
+            let new = chest.handle.is_none();
+            if new {
                 chest.handle = self.chest_model.as_ref().and_then(|m| renderer.add_dynamic(game, m));
             }
             if let Some(handle) = chest.handle {
                 renderer.set_dynamic(handle, self.physics.body_transform(chest.body));
+                if new {
+                    // `PhysicBody` начинает с STAND1. Действие может задавать свет в корне модели ящика.
+                    renderer.set_dynamic_action(game, handle, crate::anim::STAND1, false);
+                }
             }
         }
         self.chests.retain(|c| !c.gone);

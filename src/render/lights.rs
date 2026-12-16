@@ -55,7 +55,7 @@ const TILES_Y: usize = LAYERS.div_ceil(TILES_X);
 pub const FADE_END: f32 = 320.0;
 /// Ближняя плоскость карт теней. Своя машина фару не закрывает не по расстоянию, а по принадлежности (`Source::group`):
 /// прежние 2,5 м у фары гасили тень всего, что ближе (папоротник перед бампером терял тень, когда к нему подъезжали).
-const POINT_NEAR: f32 = 0.3;
+pub(super) const POINT_NEAR: f32 = 0.3;
 const SPOT_NEAR: f32 = 0.1;
 /// Сторона слоя массива текстур прожекторов.
 const PROJECTOR_TEXTURE: u32 = 128;
