@@ -492,10 +492,11 @@ impl Audio {
         }
     }
 
-    /// `Vehicle::PlaySoundOnRechargeWeapon`: `S_RECHARGE_WEAPON` двумерно, если прежний уже отзвучал.
+    /// В отличие от Vehicle::PlaySoundOnRechargeWeapon, перезапускаем звук даже до конца
+    /// предыдущего (решение пользователя 17.12.2026, №494): у storm02 перезарядка короче звука.
     pub fn recharge(&mut self) {
-        if self.recharge.is_some_and(|c| self.sound.is_playing(c)) {
-            return;
+        if let Some(ch) = self.recharge.take() {
+            self.sound.stop(ch);
         }
         self.recharge = self.sound.play("S_RECHARGE_WEAPON", 0, None, false);
     }
@@ -638,6 +639,20 @@ mod tests {
         assert!(audio.children.is_empty());
         assert!(audio.nodes[&2].parent.is_none());
         assert_eq!(audio.nodes[&2].at, Vec3::Z + Vec3::Y);
+    }
+
+    #[test]
+    fn recharge_restarts_unfinished_sound() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut a = Audio::new(&game, &Settings::load(&game));
+        a.sound = Sound::with_test_mixer(&game);
+        a.recharge();
+        let first = a.recharge.unwrap();
+        assert!(a.sound.is_playing(first));
+        a.recharge();
+        assert!(!a.sound.is_playing(first));
+        assert!(a.sound.is_playing(a.recharge.unwrap()));
+        assert_eq!(a.sound.voice_count(), 1);
     }
 
     /// Окна, едущие разом, не складывают свои звуки движения: десять просьб одной петли — один голос; он звучит, пока
