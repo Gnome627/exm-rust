@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.5.10";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.5.11";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -417,10 +417,7 @@ fn main() -> Result<()> {
             args.drive = Some(0.5);
         }
     }
-    let mut level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
-    if args.drive.is_some() || args.shot.is_none() {
-        prepare_level(&game, &mut level);
-    }
+    let level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
     println!("уровень прочитан за {:.2} с", started.elapsed().as_secs_f32());
 
     if args.scripts {
@@ -3240,7 +3237,6 @@ fn stage_init() {
 fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)) -> Result<(Level, Drive)> {
     let started = Instant::now();
     let mut level = Level::load(game, name).with_context(|| format!("карта {name}"))?;
-    prepare_level(game, &mut level);
     let mut next_renderer = renderer.for_level(game, &level, fog)?;
     stage_world();
     let mut drive = Drive::new(game, &level, &mut next_renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("не удалось собрать машину игрока на карте {name}"))?;
@@ -3507,31 +3503,6 @@ fn print_difficulty(game: &Game) {
     let d = &game.difficulty;
     let c = d.coeffs();
     println!("сложность: {} ({}), урон врагов по игроку ×{}, задержка прицела врагов {} с", c.name, d.current(), c.enemy_weapon_coeff, c.enemy_shooting_delay);
-}
-
-/// В сцене карты есть игрок, но нет его машины (`mainmenu`): машину заводит стартовый триггер карты
-/// (`CreateVehicleEx` + `g_Player:AddChild`). Пробный прогон первого шага скриптов узнаёт, какую и где, —
-/// с неё бой и начинается, а когда настоящие скрипты заведут её снова, бой возьмёт её себе
-/// (`Drive::spawn_scripted`). Случайности скриптов повторяются от запуска к запуску, поэтому машина та же.
-fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
-    let map_dir = game.root.join("data/maps").join(&level.name);
-    let world = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
-    world.player?;
-    let mut script = script::Script::new(&game.root, world, &map_dir).ok()?;
-    let mut inside = std::collections::HashSet::new();
-    script.cinematic(physics::STEP);
-    script.update(physics::STEP, &[], &mut inside);
-    let sh = script.shared.borrow();
-    let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
-    println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), actions: Default::default(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None })
-}
-
-/// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
-fn prepare_level(game: &Game, level: &mut Level) {
-    if level.player.is_none() {
-        level.player = script_player(game, level);
-    }
 }
 
 /// Итог скриптов после прогона: что сработало, ошибки, чего не хватило.

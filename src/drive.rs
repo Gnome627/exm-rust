@@ -8247,23 +8247,8 @@ impl Drive {
                 self.placed += 1;
                 continue;
             }
-            // Машина, которую скрипт отдал игроку (`g_Player:AddChild`, `AddPlayerNewVehicle`), — не
-            // чужая: её ведёт машина боя игрока (`rebuild_player`). Карта без машины игрока в сцене
-            // (`mainmenu`) начинается с машины, найденной пробным прогоном её скриптов (`script_player` в
-            // `main.rs`), — та встаёт на место этой.
+            // Машину, которую скрипт отдал игроку (`g_Player:AddChild`), собирает `rebuild_player`.
             if shared.borrow().world.player_vehicle() == Some(id) {
-                if self.entities.first() == Some(&None) {
-                    let at = Vec3::new(pos.x, pos.y.max(level.terrain.height(pos.x, pos.z) + 1.2), pos.z);
-                    self.physics.place_car(self.player.car.body(), at, Some(rot));
-                    self.entities[0] = Some(id);
-                    if let Some(e) = shared.borrow_mut().world.get_mut(id) {
-                        e.kind = Kind::Vehicle(Some(0));
-                    }
-                    if !proto.eq_ignore_ascii_case(&self.player.prototype) {
-                        eprintln!("машина игрока от скрипта {proto}, а бой начат с {}", self.player.prototype);
-                    }
-                    self.register_player_parts();
-                }
                 continue;
             }
             let mut refit = self.refits.remove(&id).unwrap_or_default();
@@ -12040,7 +12025,7 @@ impl Drive {
     /// Тело встаёт на прежнее место.
     fn rebuild_player(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
         let (Some(script), Some(&old)) = (self.script.as_ref(), self.entities.first()) else { return };
-        // Машина, заранее найденная `script_player` для главного меню, связывается в `spawn_scripted`.
+        // Карта без машины игрока (главное меню) начинает с камеры. Машину собираем, когда её назначит скрипт.
         let observer = self.player.prototype.is_empty();
         if old.is_none() && !observer { return; }
         let shared = script.shared.clone();
