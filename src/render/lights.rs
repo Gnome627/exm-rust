@@ -570,7 +570,7 @@ impl LightPass {
     /// Кустики травы в карту теней источника: по клеткам сетки не дальше [`GRASS_SHADOW_REACH`] от него, в пирамиде
     /// `planes` и не дальше дальности травы от камеры `eye` (дальше она не рисуется — и тени не даёт). Номер модели в
     /// ответе — `base + вид травы` (`draw_shadows` берёт её из травы).
-    fn gather_grass(&self, grass: &[ModelGpu], base: usize, pos: Vec3, radius: f32, planes: &[Vec4; 4], eye: Vec3, matrices: &mut Vec<[f32; 16]>) -> Vec<(usize, u32, u32)> {
+    fn gather_grass(&self, grass: &[ModelGpu], base: usize, pos: Vec3, radius: f32, planes: &[Vec4; 4], eye: Vec3, grass_far: f32, matrices: &mut Vec<[f32; 16]>) -> Vec<(usize, u32, u32)> {
         let reach = radius.min(GRASS_SHADOW_REACH);
         let mut out = Vec::new();
         for (gi, g) in grass.iter().enumerate() {
@@ -585,7 +585,7 @@ impl LightPass {
                         let a = &g.cpu[i as usize];
                         let c = Vec3::new(a[12], a[13], a[14]);
                         let rr = g.radius * Vec3::new(a[0], a[1], a[2]).length();
-                        if c.distance(pos) > reach + rr || c.distance(eye) > super::GRASS_DISTANCE || !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -rr) {
+                        if c.distance(pos) > reach + rr || c.distance(eye) > grass_far || !planes.iter().all(|p| p.truncate().dot(c) + p.w >= -rr) {
                             continue;
                         }
                         if matrices.len() >= CASTERS {
@@ -832,12 +832,18 @@ impl LightPass {
         out
     }
 
+    pub(super) fn invalidate_cached_shadows(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.built = 0;
+        }
+    }
+
     /// Карты теней кадра. Фонарь: статика — в кэш граней, когда он получил место или рядом сдвинулась статика; грань с
     /// подвижными моделями (или с ними в прошлой карте) — копия кэша и поверх подвижные, остальные остаются. Фара —
     /// статика и подвижные в её конусе каждый кадр. Сначала проход кэша, потом проход кадра. Трава отбрасывает тень
     /// вместе со статикой — вырезом по альфе своей текстуры (`shadow.wgsl`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], groups: &HashMap<usize, u32>, views: &[View], eye: Vec3, terrain: (&wgpu::Buffer, &wgpu::Buffer, &[super::Chunk])) {
+    pub(super) fn draw_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, pipeline: &wgpu::RenderPipeline, models: &[ModelGpu], grass: &[ModelGpu], dynamic: &[ModelGpu], groups: &HashMap<usize, u32>, views: &[View], eye: Vec3, grass_far: f32, terrain: (&wgpu::Buffer, &wgpu::Buffer, &[super::Chunk])) {
         let moved = std::mem::take(&mut self.moved);
         let mut matrices: Vec<[f32; 16]> = Vec::new();
         let mut ops = Vec::new();
@@ -857,7 +863,7 @@ impl LightPass {
                 let planes = side_planes(vp);
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, v.lens.is_none(), &mut matrices);
                 if v.lens.is_none() {
-                    statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                    statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, grass_far, &mut matrices));
                 }
                 let ground = if v.lens.is_some() {
                     terrain.2.iter().filter(|c| c.center.distance(v.pos) <= c.radius + v.radius && touches(c, &planes))
@@ -883,7 +889,7 @@ impl LightPass {
                 }
                 let planes = side_planes(vp);
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, true, &mut matrices);
-                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, &mut matrices));
+                statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, grass_far, &mut matrices));
                 ops.push(Op { cache: true, layer, vp, copy: false, statics, dynamics: Vec::new(), terrain: Vec::new(), lens: None });
                 built |= 1 << f;
             }

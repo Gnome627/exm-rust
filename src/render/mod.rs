@@ -66,9 +66,7 @@ const TILE_TEXTURE_SIZE: u32 = 512;
 /// Туман оригинала при lsViewDistanceDivider = 1: 12 патчей по 128 юнитов.
 pub const FOG_START: f32 = 256.0;
 pub const FOG_END: f32 = 1433.6;
-/// Дальше трава не рисуется.
-const GRASS_DISTANCE: f32 = 260.0;
-/// Один разрежённый меш на куст на всех расстояниях до затухания.
+/// Доля листьев в разрежённом варианте куста.
 const GRASS_DENSITY: u32 = 50;
 /// Во сколько раз медленнее плывут облака с «Объёмными облаками» (решение пользователя 11.11.2026, №231): на скорости
 /// погоды (~90 м/с) объёмные облака заметно подрагивают — их карта пересчитывается по строкам за несколько кадров.
@@ -188,6 +186,7 @@ struct Globals {
     /// Качание растений (№171, `wind_term`): x, y — изгиб деревьев `m_treeBendTerm`, z — фаза качания травы (2·t),
     /// w — дальность травы `g_grassDrawDist`.
     wind: [f32; 4],
+    grass_quality: [f32; 4],
     /// Сглаженная скорость XZ, накопленный снос XZ. Нули при выключенном улучшенном ветре.
     airflow: [f32; 4],
     /// Динамические отражения (№208, `envcube.rs`): середина куба окружения и радиус поправки параллакса (0 — нет куба).
@@ -333,7 +332,7 @@ pub enum ContourNode {
 #[derive(Clone, Copy)]
 enum Shading {
     Lit,
-    Ground { distance: f32 },
+    Ground,
 }
 
 /// Общее у всех ключей кэша подвижных одной модели (`Renderer::dynamic_parts`).
@@ -1716,7 +1715,7 @@ impl MaterialFactory<'_> {
             // Без отсечения задних граней — только трава (`PushCull(M3DCULL_NONE)` у травы оригинала). Модели оригинал
             // рисует с `M3DCULL_CCW` и при альфа-тесте (`serveranimatedmodel.cpp`): краны и вышки сделаны парой
             // совпадающих плоскостей с противоположными нормалями, и без отсечения они дрались за глубину (№130).
-            let two_sided = matches!(shading, Shading::Ground { .. });
+            let two_sided = matches!(shading, Shading::Ground);
             // Деревья качаются (№171): все эффекты растений CR (`tree.fx`, `tree_nolights.fx`, `treelight.fx`…) гнут
             // вершины `TREE_BEND_TERM`. Флаг `flags.z` материала: 1 — дерево, 2 — трава.
             let sway = matches!(shading, Shading::Lit) && !skinned && shader.starts_with("tree");
@@ -1729,7 +1728,7 @@ impl MaterialFactory<'_> {
                     let unlit = shader.contains("nolights");
                     (cutout, [cutout as u8 as f32, unlit as u8 as f32, sway as u8 as f32, 0.0], [0.0, 0.0, lightmap_uv1 as u8 as f32, 0.0])
                 }
-                Shading::Ground { distance } => (true, [1.0, 0.0, 2.0, 1.0], [distance, 0.0, 0.0, 0.0]),
+                Shading::Ground => (true, [1.0, 0.0, 2.0, 1.0], [0.0; 4]),
             };
             if lit && !cutout && !sway && view != self.textures.white {
                 // Шероховатость по семейству. В штатных .gam степень блика часто равна нулю.
@@ -1782,10 +1781,11 @@ impl Renderer {
         let shadow_size = std::env::var("EXM_SUN_SHADOW_SIZE").ok().and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| matches!(n, 512 | 1024 | 1536 | 2048)).unwrap_or(SHADOW_SIZE);
         let grass_density = std::env::var("EXM_GRASS_DENSITY").ok().and_then(|s| s.parse::<u32>().ok())
-            .filter(|n| (25..=100).contains(n)).unwrap_or(GRASS_DENSITY);
-        let grass_order = grassorder::GrassOrder::new();
+            .filter(|n| (25..=100).contains(n));
+        let mut grass_order = grassorder::GrassOrder::new(grass_density.is_none());
         if std::env::var_os("EXM_BENCH").is_some() {
-            println!("солнечные тени {shadow_size}×{shadow_size}, плотность травы {grass_density}%");
+            println!("солнечные тени {shadow_size}×{shadow_size}, качество травы {:?}, базовая плотность {}%",
+                graphics.grass_quality, grass_density.unwrap_or(GRASS_DENSITY));
         }
         let light = level.light;
         let globals = Globals {
@@ -1818,6 +1818,7 @@ impl Renderer {
             // Тени берутся на самом куполе (`cloud_light`): его высота над камерой — до смены погоды (`set_clouds`).
             clouds: [0.0, 1.0 / (0.2 * sky_dome_width(level.terrain.n as f32 / 16.0)), level.sky_dome_height, 0.0],
             wind: wind_term(0.0, game.config_f32("g_grassDrawDist", 150.0)),
+            grass_quality: [graphics.grass_quality.distance(), 0.0, 0.0, 0.0],
             airflow: [0.0; 4],
             probe: [0.0; 4],
             trace: [0.0; 4],
@@ -2218,12 +2219,32 @@ impl Renderer {
                 for kind in kinds {
                     let loaded = gam::Model::load(&kind.model).map_err(|e| format!("{e:#}")).and_then(|mut model| {
                         let radius = model_radius(&model);
-                        if grass_density < 100 {
-                            grasspress::thin_leaves(&mut model, grass_density);
+                        if let Some(density) = grass_density.filter(|&n| n < 100) {
+                            grasspress::thin_leaves(&mut model, density);
                         }
                         grasspress::mark_leaves(&mut model);
-                        let (meshes, materials) = factory.model(&model, 0, Shading::Ground { distance: GRASS_DISTANCE }, &mut stats)
+                        let sparse: Vec<_> = if grass_density.is_none() {
+                            model.meshes.iter_mut().map(|mesh| {
+                                let indices = grasspress::leaf_indices(mesh, GRASS_DENSITY);
+                                grasspress::mark_density(mesh, &indices);
+                                indices
+                            }).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let (mut meshes, materials) = factory.model(&model, 0, Shading::Ground, &mut stats)
                             .ok_or_else(|| "нет скинов".to_string())?;
+                        if grass_density.is_none() {
+                            let dense = meshes.clone();
+                            for mesh in &mut meshes {
+                                let indices = &sparse[mesh.source];
+                                if indices.len() < mesh.index_count as usize {
+                                    mesh.indices = index_buffer(&device, indices);
+                                    mesh.index_count = indices.len() as u32;
+                                }
+                            }
+                            grass_order.add_dense(dense);
+                        }
                         Ok(((meshes, materials), radius))
                     });
                     match loaded {
@@ -4641,6 +4662,12 @@ impl Renderer {
     pub fn render_frame(&mut self, target: &wgpu::TextureView, camera: &Camera) -> wgpu::SubmissionIndex {
         let shown_camera = self.shake.camera(camera);
         let camera = &shown_camera;
+        let grass_far = self.graphics.grass_quality.distance();
+        let [dense_start, dense_end] = self.grass_order.density_range(self.graphics.grass_quality);
+        if self.globals.grass_quality[0] != grass_far {
+            self.lights.invalidate_cached_shadows();
+        }
+        self.globals.grass_quality = [grass_far, dense_start, dense_end, 0.0];
         let fog_end = self.globals.params[3];
         // На прежнем конце тумана возвышенности ещё видны. Дальняя геометрия тает перед новой границей отсечения.
         let draw_far = match self.graphics.fog {
@@ -5030,7 +5057,7 @@ impl Renderer {
         lap(6, &mut self.prof);
         if !light_views.is_empty() {
             let terrain = (&self.terrain_vertices, &self.terrain_indices, self.terrain_chunks.as_slice());
-            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos, terrain);
+            self.lights.draw_shadows(&mut encoder, &self.queue, &self.shadow_pipeline, &self.models, &self.grass, &self.dynamic, &self.dynamic_group, &light_views, camera.pos, grass_far, terrain);
             if let Some(t) = self.gpu_timer.as_mut() { t.mark(&mut encoder, "тени источников света"); }
         }
         lap(7, &mut self.prof);
@@ -5145,7 +5172,7 @@ impl Renderer {
                 .iter()
                 .chain(&self.dynamic)
                 .map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), far))))
-                .chain(self.grass.iter().map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), GRASS_DISTANCE)))))
+                .chain(self.grass.iter().map(|m| visible_ranges(m, &planes, Some((camera.pos, camera.forward(), grass_far)))))
                 .collect();
             self.seen = visible.iter().take(self.models.len() + self.dynamic.len()).map(|r| !r.is_empty()).collect();
             static INSTANCES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5163,10 +5190,10 @@ impl Renderer {
             ];
             // Команды групп и земли — из кэша (`bundle.rs`, №197): вызовы стоили процессору при каждом закрытии прохода.
             let target = (Some(SCENE_FORMAT), DEPTH_FORMAT, self.samples);
-            let ordered = self.grass_order.enabled;
+            let ordered = self.grass_order.enabled || dense_end > 0.0;
             if ordered {
                 let first = self.models.len() + self.dynamic.len();
-                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, GRASS_DISTANCE, &planes);
+                self.grass_order.update(&self.device, &self.queue, &self.grass, &visible[first..], camera.pos, grass_far, &planes);
             }
             for (gi, (group, first, label)) in groups.into_iter().enumerate() {
                 if gi == 2 && ao_power > 0.0 {
@@ -5203,7 +5230,7 @@ impl Renderer {
                 let opaque = self.opaque_model.as_ref().filter(|_| gi != 2);
                 let foliage = self.foliage_model.as_ref().filter(|_| gi == 0);
                 let bundle = if gi == 2 && ordered {
-                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass))
+                    self.scene_bundles[gi].prepare(&self.device, label, target, &self.globals_bind, self.grass_order.commands(pipelines, &self.grass, dense_end))
                 } else {
                     let commands = group_commands(pipelines, opaque, foliage, split_static.then_some(false), group, &visible[first..],
                         (gi != 2).then_some((&self.device, SCENE_FORMAT, self.samples)));

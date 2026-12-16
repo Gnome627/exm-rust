@@ -71,6 +71,23 @@ pub enum ShadowQuality {
     Ultra,
 }
 
+/// «Качество травы» (`exm_grass_quality`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GrassQuality {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl GrassQuality {
+    pub fn distance(self) -> f32 {
+        // №493: 150 м — стандартная дальность g_grassDrawDist в оригинале.
+        if self == Self::Low { 150.0 } else { 260.0 }
+    }
+}
+
 /// «Качество воды» (`exm_water`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Water {
@@ -170,6 +187,7 @@ pub struct Graphics {
     /// крупнее ближнего (`render::cascade_splits`); дальше — один каскад до конца теней. Меньшее — как до опции.
     pub shadow_distance: u32,
     pub shadow_quality: ShadowQuality,
+    pub grass_quality: GrassQuality,
     /// Тени от облаков (№170, у оригинала нет): номер в [`CLOUD_SHADOWS`] — выкл, слабые, сильные.
     pub cloud_shadows: u32,
     /// Объёмные облака (№226, решение пользователя 10.11.2026; у оригинала — облака на куполе): флажок под «Тенями от
@@ -229,7 +247,7 @@ impl Default for Graphics {
         // Туман «Ультра» и объёмные облака — решение пользователя 10.11.2026 (№226, 0.0.6.2).
         // Вода «Ультра» — №265, источники света «Ультра» — №373 (решения пользователя).
         // Отражения Cubemap с трассировкой на поддерживаемой видеокарте — решение пользователя 02.12.2026 (№408).
-        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, motion_blur: true, motion_blur_power: MOTION_BLUR_DEFAULT, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, shadow_quality: ShadowQuality::default(), cloud_shadows: 1, vol_clouds: true, improved_wind: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
+        Graphics { water: Water::Ultra, god_rays: true, god_rays_power: GOD_RAYS_DEFAULT, lighting: Lighting::Enhanced, lighting_power: AMBIENT_DEFAULT, reflections: Reflections::Cubemap, high_materials: true, ray_tracing: true, lights: Lights::Ultra, antialiasing: 4, sun: true, sun_override: true, bloom: 2, halo: true, chromatic_aberration: true, motion_blur: true, motion_blur_power: MOTION_BLUR_DEFAULT, brightness: 0.5, filtering: 4, vsync: true, fps_on: false, fps: 144, bg_on: true, bg_fps: 60, fog: Fog::Froxel, shadow_distance: SHADOW_DIST_DEFAULT, shadow_quality: ShadowQuality::default(), grass_quality: GrassQuality::default(), cloud_shadows: 1, vol_clouds: true, improved_wind: true, cloud_placement: CloudPlacement::Weather, ao: true, ao_power: AO_DEFAULT }
     }
 }
 
@@ -343,6 +361,14 @@ pub const CHOICES: &[Choice] = &[
         values: &["Среднее", "Высокое"],
         get: |g| g.high_materials as usize,
         set: |g, i| g.high_materials = i == 1,
+        allowed: always,
+    },
+    Choice {
+        key: "exm_grass_quality",
+        text: "gfx.quality.grass",
+        values: &["Низкое", "Среднее", "Высокое", "Ультра"],
+        get: |g| g.grass_quality as usize,
+        set: |g, i| g.grass_quality = [GrassQuality::Low, GrassQuality::Medium, GrassQuality::High, GrassQuality::Ultra][i],
         allowed: always,
     },
     Choice {
@@ -528,6 +554,13 @@ mod tests {
         assert_eq!(g.cloud_placement, CloudPlacement::Weather);
         assert_eq!(g.cloud_shadows, 1);
         assert!(g.improved_wind);
+        assert_eq!(g.grass_quality, GrassQuality::High);
+        g.apply_str("grass_quality=0");
+        assert_eq!(g.grass_quality, GrassQuality::Low);
+        assert_eq!(g.grass_quality.distance(), 150.0);
+        g.apply_str("grass_quality=3");
+        assert_eq!(g.grass_quality, GrassQuality::Ultra);
+        assert_eq!(g.grass_quality.distance(), 260.0);
         g.apply_str("water=1,lighting=1,sun=0,brightness=0.7,reflections=2,lights=1,antialiasing=0,materials=0,cloud_placement=1,cloud_shadows=2,improved_wind=0");
         assert!(!g.improved_wind);
         assert_eq!(g.cloud_placement, CloudPlacement::Random);

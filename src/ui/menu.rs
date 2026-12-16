@@ -127,7 +127,7 @@ struct Credits {
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
 /// Дополнительные списки — копии строки сглаживания (`add_fps_rows`).
-const GFX_SLOTS: [(&str, &str, &str); 12] = [
+const GFX_SLOTS: [(&str, &str, &str); 13] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
     ("cbShadowQuality", "lblShadowQuality", "emboss_cbShadowQuality"),
@@ -135,6 +135,7 @@ const GFX_SLOTS: [(&str, &str, &str); 12] = [
     ("cbVolClouds", "lblVolClouds", "emboss_cbVolClouds"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbMaterials", "lblMaterials", "emboss_cbMaterials"),
+    ("cbGrassQuality", "lblGrassQuality", "emboss_cbGrassQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
@@ -1331,7 +1332,7 @@ impl Menu {
             }
         }
         // Дополнительные списки: копии строки сглаживания, место ставит `update_page`.
-        for slot in ["ShadowQuality", "Fog", "CloudShadows", "VolClouds", "Materials"] {
+        for slot in ["ShadowQuality", "Fog", "CloudShadows", "VolClouds", "Materials", "GrassQuality"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -4047,6 +4048,17 @@ mod tests {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         }
         assert!(visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
+        let grass = m.page_child(0, "cbGrassQuality").unwrap();
+        assert!(visible(&m, "cbGrassQuality"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblGrassQuality").unwrap()].caption, "Качество травы");
+        let Kind::Combo(combo) = &m.widgets[&grass].kind else { panic!("качество травы должно быть списком") };
+        assert_eq!(combo.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(), ["Низкое", "Среднее", "Высокое", "Ультра"]);
+        use crate::graphics::GrassQuality;
+        assert_eq!(m.settings.graphics.grass_quality, GrassQuality::High);
+        for (i, quality) in [GrassQuality::Low, GrassQuality::Medium, GrassQuality::High, GrassQuality::Ultra].into_iter().enumerate() {
+            m.on_combo(grass, i);
+            assert_eq!(m.settings.graphics.grass_quality, quality);
+        }
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 1.0);
         }
