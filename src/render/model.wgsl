@@ -70,7 +70,7 @@ struct VsOut {
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) @interpolate(perspective, centroid) uv2: vec2<f32>,
     // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
-    @location(8) @interpolate(perspective, centroid) rain_pos: vec2<f32>,
+    @location(8) @interpolate(perspective, centroid) rain_pos: vec3<f32>,
     @location(9) @interpolate(perspective, centroid) rain_view: vec3<f32>,
 };
 
@@ -164,13 +164,13 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
-    out.rain_pos = world.xz;
+    out.rain_pos = world.xyz;
     out.rain_view = g.camera.xyz - world.xyz;
     if (!GRASS_ONLY && !FOLIAGE_ONLY && g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
         material.flags.x < 0.5 && material.flags.z < 0.5) {
         let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
         let view = out.rain_view;
-        out.rain_pos = pos.xz * scale.xz;
+        out.rain_pos = pos * scale;
         out.rain_view = vec3<f32>(dot(view, in.m0.xyz), dot(view, in.m1.xyz), dot(view, in.m2.xyz)) /
             max(scale, vec3<f32>(1e-5));
     }
@@ -448,6 +448,12 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     // Перепад глубины вдоль взгляда на точку кадра — допуск сверки с картой затенения (№307) на крутых гранях. До
     // отбрасывания пикселя: производные — в общем порядке.
     let depth_slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
+    var rain_plane = vec3<f32>(0.0, 1.0, 0.0);
+    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+        material.flags.x < 0.5 && material.flags.z < 0.5) {
+        // Плоскость треугольника в тех же осях, что и сетка капель. Нормали освещения сглажены.
+        rain_plane = cross(dpdx(in.rain_pos), dpdy(in.rain_pos));
+    }
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
@@ -650,7 +656,11 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
         var impact = 0.0;
         if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
-            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true, road);
+            if (road) {
+                impact = rain_impact(in.rain_pos.xz, in.rain_view, vn.y, true);
+            } else {
+                impact = model_rain_impact(in.rain_pos.xz, in.rain_view, vn.y, rain_plane);
+            }
         }
         if (road && g.puddles.x > 0.0) {
             color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);

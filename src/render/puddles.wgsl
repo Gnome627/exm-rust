@@ -239,9 +239,8 @@ fn puddle_ripples(xz: vec2<f32>, t: f32, v: vec3<f32>, px: f32) -> vec3<f32> {
     return vec3<f32>(slope * RIPPLE_TILT, crest);
 }
 
-// Вне луж (№392) виден короткий след удара капли. У грунта и полотна по одному слою,
-// у объектов два со сдвигом, в луже три слоя более крупных колец.
-fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool, road: bool) -> f32 {
+// Вне луж (№392) у грунта и полотна по одному слою коротких колец.
+fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, road: bool) -> f32 {
     let facing_up = smoothstep(0.55, 0.94, up);
     if (g.puddles.y <= 0.0 || facing_up <= 0.0) {
         return 0.0;
@@ -254,11 +253,8 @@ fn rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, solid: bool, road: bool)
     let v = view / max(dist, 1e-4);
     let p = xz / RIPPLE_CELL;
     let chance = select(0.80, 0.64, road) * g.puddles.y;
-    var ring = rain_impact_ring(p, v, px, chance, road);
-    if (solid && !road) {
-        ring += rain_impact_ring(p + vec2<f32>(0.39, 0.67), v, px, chance, false);
-    }
-    let strength = select(0.22, 0.40, solid);
+    let ring = rain_impact_ring(p, v, px, chance, road);
+    let strength = select(0.22, 0.40, road);
     return strength * facing_up * sqrt(g.puddles.y) * ring;
 }
 
@@ -284,9 +280,57 @@ fn rain_impact_ring(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32, road: bool
     let origin = select(cell, event, road);
     let center = 0.5 + 0.28 * (vec2<f32>(puddle_hash(origin + 11.2), puddle_hash(origin + 29.7)) - 0.5);
     let delta = fract(p) - center;
+    let edge = min(fract(p), 1.0 - fract(p));
+    let inside = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+    return rain_impact_crest(vec3<f32>(delta.x, 0.0, delta.y), v, px, size, age) * inside;
+}
+
+// На модели центр каждого удара может попасть куда угодно внутри клетки. Кольцо радиусом
+// до полуклетки видно и в соседней клетке, поэтому проверяем четыре клетки вокруг пикселя.
+fn model_rain_layer(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32, slope: vec2<f32>) -> f32 {
+    let first = floor(p - 0.5);
+    var ring = 0.0;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let cell = first + vec2<f32>(f32(i & 1u), f32(i >> 1u));
+        let phase = g.puddles.z * RIPPLE_RATE + puddle_hash(cell);
+        let event = cell + floor(phase) * vec2<f32>(3.7, 17.1);
+        if (puddle_hash(event + 41.3) >= chance) {
+            continue;
+        }
+        let center = cell + vec2<f32>(puddle_hash(event + 11.2), puddle_hash(event + 29.7));
+        let delta = p - center;
+        // Перепад высоты от центра кольца до пикселя по плоскости грани.
+        let radial = vec3<f32>(delta.x, dot(slope, delta), delta.y);
+        let radius = length(radial);
+        if (radius < 0.5) {
+            let size = mix(0.52, 1.20, puddle_hash(event + vec2<f32>(13.7, 53.1)));
+            ring += (1.0 - smoothstep(0.41, 0.50, radius)) *
+                rain_impact_crest(radial, v, px, size, fract(phase));
+        }
+    }
+    return ring;
+}
+
+fn model_rain_impact(xz: vec2<f32>, view: vec3<f32>, up: f32, plane: vec3<f32>) -> f32 {
+    let facing_up = smoothstep(0.55, 0.94, up);
+    let dist = length(view);
+    let px = dist * g.puddles.w / RIPPLE_CELL;
+    if (facing_up <= 0.0 || px >= 0.18 || abs(plane.y) <= 1e-5 * length(plane)) {
+        return 0.0;
+    }
+    let slope = -plane.xz / plane.y;
+    let v = view / max(dist, 1e-4);
+    let p = xz / RIPPLE_CELL;
+    let chance = 0.80 * g.puddles.y;
+    let ring = model_rain_layer(p, v, px, chance, slope) +
+        model_rain_layer(p + vec2<f32>(19.39, 47.67), v, px, chance, slope);
+    return 0.40 * facing_up * sqrt(g.puddles.y) * ring;
+}
+
+fn rain_impact_crest(delta: vec3<f32>, v: vec3<f32>, px: f32, size: f32, age: f32) -> f32 {
     let radius = length(delta);
     let dir = delta / max(radius, 1e-4);
-    let across = length(cross(v, vec3<f32>(dir.x, 0.0, dir.y)));
+    let across = length(cross(v, dir));
     let footprint = px / max(across, 0.05);
     let crest_width = 0.052 * mix(0.55, 1.0, size);
     let width = sqrt(crest_width * crest_width + footprint * footprint);
@@ -294,11 +338,8 @@ fn rain_impact_ring(p: vec2<f32>, v: vec3<f32>, px: f32, chance: f32, road: bool
     let ring = 1.0 - smoothstep(0.0, 1.5, abs(x));
     let fade = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.26, 1.0, age));
     let resolved = 1.0 - smoothstep(0.075, 0.18, footprint / min(size, 1.0));
-    // На дальних планах расширенный гребень может дойти до края клетки.
-    let edge = min(fract(p), 1.0 - fract(p));
-    let inside = smoothstep(0.0, 0.08, min(edge.x, edge.y));
-    let rim = 0.55 + 0.45 * x * dot(dir, v.xz);
-    return fade * resolved * ring * rim * inside;
+    let rim = 0.55 + 0.45 * x * dot(dir, v);
+    return fade * resolved * ring * rim;
 }
 
 // Отражение в воде лужи: куб окружения у машины игрока (отражения «Динамические» и выше), иначе небо погоды.
