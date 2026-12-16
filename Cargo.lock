@@ -651,6 +651,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "encoding_rs",
+ "find-msvc-tools",
  "glam",
  "image",
  "lewton",

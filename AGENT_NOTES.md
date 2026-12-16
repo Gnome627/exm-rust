@@ -92,6 +92,9 @@ cargo build --release
 `target/release/exm-rust.exe` ищет папку игры (ту, где лежит `data/maps`) от текущей папки и от
 своей вверх по дереву; иначе — `--game <путь>`.
 
+Иконка Windows встроена в EXE из `exm-rust.ico` через `exm-rust.rc` (№487).
+Для MSVC используется `rc.exe` из Windows SDK, для GNU — `windres` (путь можно задать через `WINDRES`).
+
 ```bash
 exm                                        # главное меню на карте mainmenu: новая игра, настройки, выход
 exm r1m1                                   # окно сразу на карте: машина игрока, C — камеры по кругу

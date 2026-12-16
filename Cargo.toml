@@ -9,6 +9,9 @@ description = "Новый движок для ресурсов Ex Machina / Hard
 name = "exm-rust"
 path = "src/main.rs"
 
+[build-dependencies]
+find-msvc-tools = "0.1"
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
