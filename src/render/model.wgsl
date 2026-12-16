@@ -438,8 +438,11 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     var n = vn;
     if (material.shade.w > 0.5) {
-        // Усиливаем тангенциальные компоненты: мелкий рельеф старых карт читается и вне блика.
-        n = perturb(vn, in.world, in.uv, bump.rgb, select(1.0, 1.75, high_material));
+        // В окнах машины и портреты видны крупным планом. Приглушаем мелкий рельеф,
+        // чтобы поверхность читалась по форме модели даже в направленном свете.
+        let scene_strength = select(1.0, 1.75, high_material);
+        let normal_strength = select(scene_strength, 0.55, g.weather.w > 0.5);
+        n = perturb(vn, in.world, in.uv, bump.rgb, normal_strength);
     }
     let to_view = normalize(g.camera.xyz - in.world);
     // Перепад глубины вдоль взгляда на точку кадра — допуск сверки с картой затенения (№307) на крутых гранях. До
