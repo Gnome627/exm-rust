@@ -3544,7 +3544,16 @@ impl Renderer {
                             continue;
                         }
                     }
-                    out.push(lights::Source { key: *key, at: self.lp_matrix(h, &lp.lp), desc, group, dim: 1.0 });
+                    let mut at = self.lp_matrix(h, &lp.lp);
+                    let [min, max] = self.dynamic[h].bounds;
+                    if matches!(desc, lights::Desc::Point(_)) && lp.lp.is_empty()
+                        && min.cmple(Vec3::ZERO).all() && max.cmpge(Vec3::ZERO).all()
+                    {
+                        // Точечный свет без LP задан в корне. Если корень закрыт геометрией,
+                        // выносим свет над ней, чтобы ящик не затенял собственную подсветку.
+                        at.w_axis += at.y_axis * (max.y + lights::POINT_NEAR);
+                    }
+                    out.push(lights::Source { key: *key, at, desc, group, dim: 1.0 });
                 }
             }
             if !headlights {
