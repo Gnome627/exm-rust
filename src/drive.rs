@@ -6548,7 +6548,7 @@ impl Drive {
             let Some(unit) = (if n == 0 { Some(&mut self.player) } else { self.others.get_mut(n - 1) }) else { continue };
             sh.world.skin_cache.remember(game, id, &unit.part_models());
             let Some(e) = sh.world.get_mut(id) else { continue };
-            if std::mem::take(&mut unit.skin_applied) {
+            if std::mem::take(&mut unit.skin_applied) && (unit.dead || unit.skin_seen == Some(e.skin)) {
                 e.skin = unit.skin;
                 unit.skin_seen = Some(unit.skin);
             } else if !unit.dead && unit.skin_seen != Some(e.skin) {
@@ -8867,6 +8867,14 @@ impl Drive {
         self.sync_dummy_anims(game, renderer);
         if let Some(script) = &self.script {
             let mut sh = script.shared.borrow_mut();
+            // №496: триггер мог вызвать SetSkin после sync_skins, в том числе на нулевом шаге
+            // вступления. Перед отрисовкой берём последнее назначение Lua уже созданной машине.
+            for (id, unit) in self.entities.iter().zip(std::iter::once(&mut self.player).chain(&mut self.others)) {
+                let Some(e) = id.and_then(|id| sh.world.get(id)) else { continue };
+                if !unit.dead {
+                    crate::skins::refresh_pending(&mut unit.skin_seen, &mut unit.skin_pending, e.skin);
+                }
+            }
             for id in std::mem::take(&mut sh.world.model_skin_changes) {
                 if let (Some(&handle), Some(e)) = (self.placed_models.get(&id), sh.world.get(id)) {
                     renderer.set_dynamic_skin(game, handle, e.skin.max(0) as usize);
