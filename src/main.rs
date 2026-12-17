@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.1.5.0";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.2.0.0";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -19,12 +19,6 @@ mod puddles;
 mod dust;
 mod sim;
 mod worker;
-mod net;
-mod netsave;
-mod netpersonal;
-mod worldsync;
-mod netchest;
-mod netshop;
 mod formats;
 mod game;
 mod graphics;
@@ -108,8 +102,6 @@ use std::sync::Arc;
 
 /// Больше стольких шагов физики за кадр не делать (см. `App::update`).
 const MAX_STEPS_PER_FRAME: f32 = 4.0;
-/// Сколько нажатий за сетевое сохранение откладывается (без автоповтора; сохранение держит мир не дольше 20 с).
-const HELD_INPUT_MAX: usize = 512;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -146,13 +138,6 @@ exm [карта] [параметры]
   --load папка          начать с сейва (формат оригинала: папка с maps/currentmap.xml)
   -console              консоль, как у игры: клавиша ~, строка Lua или /команда (/conCmdList — список)
   --con сек 'строка'    в прогоне: открыть консоль и набрать строку на этой секунде
-  --host <порт>         принять игроков по сети на UDP-порту (listen-server: играет и хост); нужен --password
-  --join <ip:порт>      присоединиться к хосту; нужен --password
-  --password <пароль>   пароль сессии (у хоста обязателен)
-  --nick <имя>          ник в сети (по умолчанию «Игрок»)
-  --net-id <XXXX>       свой сетевой идентификатор, 4 символа A-Z0-9 (иначе случайный)
-  --net-wait <сек>      в --shot: до начала прогона ждать подключения (хост — первого игрока, клиент — ответа хоста)
-  --avatar <м:с:о>      аватар в сетевой игре: модель, скин, облик (r1_man:0:12)
   --skip-intro          катсцены первой секунды карты (вступление r1m1) кончаются сразу; с --car машина
                         через секунду встаёт в точку снова (конец вступления ставит её на старт)
 
@@ -215,18 +200,10 @@ struct Args {
     con: Vec<(f32, String)>,
     /// Опции графики прогона поверх настроек (`--gfx 'lighting=1,sun=1,brightness=0.6'`, `graphics.rs`).
     gfx: Option<String>,
-    /// Сеть: порт хоста (`--host`) или адрес хоста (`--join`), пароль, ник, свой идентификатор, сколько ждать подключения.
-    host: Option<u16>,
-    join: Option<String>,
-    password: Option<String>,
-    nick: Option<String>,
-    net_id: Option<String>,
-    net_wait: f32,
-    avatar: String,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None, host: None, join: None, password: None, nick: None, net_id: None, net_wait: 0.0, avatar: String::new() };
+    let mut args = Args { map: String::new(), menu: true, size_set: false, game: None, cam: None, shot: None, size: (1600, 900), fog: (render::FOG_START, render::FOG_END), info: false, drive: None, car: None, throttle: 1.0, brake: None, look: None, fire: false, steer: 0.0, outfit: drive::Outfit::default(), scripts: false, fire_from: 1.0, turn: None, aim_at: None, press: Vec::new(), mouse: Vec::new(), lua: Vec::new(), lua_at: Vec::new(), skip_intro: false, save_to: Vec::new(), load: None, video: None, console: false, con: Vec::new(), gfx: None };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("после {name} нужно значение"));
@@ -303,13 +280,6 @@ fn parse_args() -> Result<Args> {
             }
             "--steer" => args.steer = value("--steer")?.parse().context("--steer ждёт число")?,
             "--gfx" => args.gfx = Some(value("--gfx")?),
-            "--host" => args.host = Some(value("--host")?.parse().context("--host ждёт номер порта")?),
-            "--join" => args.join = Some(value("--join")?),
-            "--password" => args.password = Some(value("--password")?),
-            "--nick" => args.nick = Some(value("--nick")?),
-            "--net-id" => args.net_id = Some(value("--net-id")?),
-            "--avatar" => args.avatar = value("--avatar")?,
-            "--net-wait" => args.net_wait = value("--net-wait")?.parse().context("--net-wait ждёт секунды")?,
             "--fog" => {
                 let start: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
                 let end: f32 = value("--fog")?.parse().context("--fog ждёт два числа")?;
@@ -335,295 +305,10 @@ fn parse_args() -> Result<Args> {
             }
         }
     }
-    if args.host.is_some() && args.join.is_some() {
-        bail!("--host и --join вместе нельзя: либо хост, либо клиент");
-    }
-    if (args.host.is_some() || args.join.is_some()) && args.password.as_deref().is_none_or(str::is_empty) {
-        bail!("для сети нужен пароль: --password <пароль> (у хоста он обязателен)");
-    }
     Ok(args)
 }
 
-/// Сессия по аргументам: хост (`--host`), клиент (`--join`) или ничего. Хост называет карту сессии.
-fn open_net(args: &Args) -> Result<Option<sim::Net>> {
-    let password = args.password.clone().unwrap_or_default();
-    let nick = args.nick.clone().unwrap_or_else(|| "Игрок".to_string());
-    let id = match &args.net_id {
-        Some(s) => net::NetId::parse(s).with_context(|| format!("--net-id {s}: нужны ровно 4 символа A-Z0-9"))?,
-        None => net::NetId::random(),
-    };
-    let session = if let Some(port) = args.host {
-        let mut s = net::Session::host(port, &password, &nick, id)?;
-        s.set_map(&args.map);
-        s.set_avatar(&args.avatar);
-        println!("сеть: хост на порту {}, игрок {} ({id}), карта {}", s.local_port(), s.nick(), args.map);
-        s
-    } else if let Some(addr) = &args.join {
-        let s = net::Session::join_as(addr, &password, &nick, id, &args.avatar)?;
-        println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
-        s
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(sim::Net::new(session)))
-}
-
-/// Кооператив из окна «Новая игра» (`Act::Coop`): хост открывает порт и начинает с первой карты; гость стучится к хосту
-/// и ждёт `Welcome` до 5 с (окно на это время стоит), играет на карте хоста. Ошибка — текст для окна меню. Прежнюю
-/// сессию вызывающий закрывает до этого (`close_net`): иначе порт хоста занят ею же.
-fn open_coop(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::Net, String), String> {
-    let id = net::NetId::parse(&c.id).ok_or_else(|| strings::trf("newgame.err_bad_id", &[("id", &c.id)]))?;
-    if c.host {
-        let map = first_level(game);
-        let mut s = net::Session::host(c.port, &c.password, &c.nick, id).map_err(|e| strings::trf("newgame.err_host", &[("e", &format!("{e:#}"))]))?;
-        s.set_map(&map);
-        s.set_avatar(&c.avatar);
-        println!("сеть: хост на порту {}, игрок {} ({id}), карта {map}", s.local_port(), s.nick());
-        return Ok((sim::Net::new(s), map));
-    }
-    unreachable!("гость подключается через sim::Join")
-}
-
-/// Кооператив хоста: новая игра с первой карты или, с «продолжить», самое свежее сетевое сохранение (`exm_net/host` или
-/// `exm_net/saves`, пароль — из `session.xml`). Что начать: карта или папка сейва.
-enum CoopStartAt {
-    Map(String),
-    Save(std::path::PathBuf),
-}
-
-fn open_host(game: &Game, c: &ui::menu::CoopStart) -> std::result::Result<(sim::Net, CoopStartAt), String> {
-    if !c.resume {
-        let (n, map) = open_coop(game, c)?;
-        return Ok((n, CoopStartAt::Map(map)));
-    }
-    let dir = netsave::latest(&game.root).ok_or("Сетевого сохранения нет.")?;
-    // Сохранение хоста до первого входа гостя пишется без `session.xml`: тогда пароль и id — из окна.
-    let session = netsave::Session::load(&game.root);
-    let mut c = c.clone();
-    c.resume = false;
-    if let Some(s) = session.as_ref() {
-        c.password = s.password.clone();
-        if net::NetId::parse(&s.host_id).is_some() {
-            c.id = s.host_id.clone();
-        }
-    }
-    let (mut n, _) = open_coop(game, &c)?;
-    n.campaign = netsave::read_campaign(&dir);
-    n.known = session.map(|s| s.players).unwrap_or_default();
-    if let Ok(saved) = save::read(&dir) {
-        n.session.set_map(&saved.map);
-    }
-    Ok((n, CoopStartAt::Save(dir)))
-}
-
-/// Гость: подключиться без ожидания — дальше `sim::Join::tick` каждый кадр.
-fn open_join(c: &ui::menu::CoopStart) -> std::result::Result<sim::Join, String> {
-    let id = net::NetId::parse(&c.id).ok_or_else(|| strings::trf("newgame.err_bad_id", &[("id", &c.id)]))?;
-    let addr = format!("{}:{}", c.addr, c.port);
-    let s = net::Session::join_as(&addr, &c.password, &c.nick, id, &c.avatar).map_err(|e| strings::trf("newgame.err_join", &[("e", &format!("{e:#}"))]))?;
-    println!("сеть: подключаюсь к {addr} как {} ({id})", s.nick());
-    Ok(sim::Join::new(sim::Net::new(s)))
-}
-
-/// Идентификатор хоста сессии (слот 0).
-fn host_id(net: &sim::Net) -> Option<String> {
-    net.session.players().find(|p| p.slot == 0).map(|p| p.id.as_str().to_string())
-}
-
-/// Снимок мира хоста — в `exm_net/joined`, машина и деньги — свои (`netsave::personalize`). Папка сейва для загрузки.
-fn guest_world(game: &Game, net: &mut sim::Net, blob: &[u8], fresh: bool, restore: bool, initial: bool) -> std::result::Result<std::path::PathBuf, String> {
-    let dir = netsave::joined_dir(&game.root);
-    netsave::unpack(blob, &dir).map_err(|e| format!("Мир хоста не распаковался: {e:#}."))?;
-    // Возрождение (`fresh`, решение пользователя 18.11.2026): прошлая машина из своего сейва (его пишут перед этим)
-    // без орудий, гаджетов и груза, 100 монет; место — у хоста.
-    let campaign = netsave::read_campaign(&dir);
-    let own = host_id(net).map(|h| netsave::guest_dir(&game.root, &h))
-        .filter(|own| netsave::own_in_campaign(own, campaign, initial || restore));
-    net.campaign = campaign;
-    let me = net.session.id().as_str().to_string();
-    let same_world = initial && own.as_deref().and_then(netsave::read_lineage) == Some(net.session.lineage());
-    let start_node = netsave::start_car_node(game, &game.first_level());
-    let start = start_node.as_ref().and_then(|car| car.attr("Prototype")).unwrap_or(netsave::GUEST_CAR);
-    let placed = netsave::personalize_mode(&dir, own.as_deref(), (!fresh).then_some(me.as_str()), restore && !same_world && !fresh, start, start_node.as_ref(), fresh).map_err(|e| format!("Мир хоста не подошёл: {e:#}."))?;
-    net.own_place = placed;
-    println!(
-        "сеть: мир хоста принят ({} байт), место — {}",
-        blob.len(),
-        if placed { "своё" } else { "у хоста" }
-    );
-    Ok(dir)
-}
-
-/// Сетевое сохранение: хост — мир в `exm_net/host` и `session.xml` (пароль, все игроки), гость — свой сейв в мире хоста
-/// (`exm_net/guest/<хост>`: личное для следующего входа). Снимка экрана нет. Папка записанного.
-fn net_save(game: &Game, drive: &Drive, renderer: &mut Renderer, camera: &Camera, net: &sim::Net) -> Result<std::path::PathBuf> {
-    let started = Instant::now();
-    let root = &game.root;
-    let dir = if net.session.is_host() {
-        netsave::host_dir(root)
-    } else {
-        netsave::guest_dir(root, &host_id(net).context("хост неизвестен")?)
-    };
-    let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
-    let anims = drive.part_anims(renderer);
-    // Погибший гость (№284): в сейв — уже то, с чем он возродится, иначе выход и вход за время ожидания сохраняли
-    // деньги и груз и ставили остов с 0 HP.
-    let dead = drive.net_strip_dead();
-    drive.save_game(game, &dir, strings::tr("menu.net_save"), cam, None, &anims)?;
-    if dead {
-        netsave::respawn_save(&dir)?;
-    }
-    netsave::write_campaign(&dir, net.campaign)?;
-    // Автосейв сессии не является согласованным сохранением всех игроков: их последние
-    // согласованные данные могли устареть. После перезапуска брать личный сейв гостя.
-    if net.session.is_host() {
-        let personal = dir.join(netsave::PLAYERS_FILE);
-        if personal.exists() { std::fs::remove_file(personal)?; }
-    }
-    netsave::write_lineage(&dir, net.session.lineage())?;
-    if net.session.is_host() {
-        let mut s = netsave::Session::load(root).unwrap_or_default();
-        s.password = net.session.password().to_string();
-        s.host_id = net.session.id().as_str().to_string();
-        for p in net.session.players() {
-            s.remember(p.id.as_str(), &p.nick, &p.avatar);
-        }
-        s.save(root)?;
-    }
-    println!("сеть: сохранено в {} за {} мс", dir.display(), started.elapsed().as_millis());
-    Ok(dir)
-}
-
-/// Как часто сохраняться в сетевой игре без поводов.
-const NET_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(300);
-/// Не чаще стольких — свой сейв по перемене личного (№287); у хоста — вдвое реже.
-const NET_PERSONAL_SAVE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Сетевые дела кадра (`MULTYPLAYER-TODO.md`, «Сохранения»): хост, когда игрок просит снимок мира, сохраняется и отдаёт
-/// этот сейв снимком (вход игрока), сохраняется, когда игрок ушёл, и раз в `NET_AUTOSAVE`; гость — раз в `NET_AUTOSAVE`.
-fn net_chores(game: &Game, level: &Level, drive: &mut Drive, renderer: &mut Renderer, camera: &Camera, net: &mut sim::Net, last: &mut Instant) {
-    if net.session.is_host() { drive.apply_net_damage(game, level); }
-    net_save_chores(game, drive, renderer, camera, net);
-    if net.save_pending.is_some() || net.save_hold.is_some() { return; }
-    let wanted = net.take_wanted();
-    let left = net.take_left();
-    // Гость погиб — сохраниться сразу (№284): иначе снятый процесс оставлял прежний живой сейв с деньгами и грузом.
-    let dead_now = !net.session.is_host() && drive.game_over && !std::mem::replace(&mut net.dead_saved, drive.game_over);
-    if !drive.game_over {
-        net.dead_saved = false;
-    }
-    // Личное сменилось (деньги, машина, части, груз — №287) — сохраниться, не дожидаясь `NET_AUTOSAVE`, но не чаще
-    // `NET_PERSONAL_SAVE` (сейв — десятки мс; у хоста это весь мир).
-    let digest = drive.net_personal_digest();
-    let personal = *net.personal_digest.get_or_insert(digest) != digest
-        && last.elapsed() >= if net.session.is_host() { NET_PERSONAL_SAVE * 2 } else { NET_PERSONAL_SAVE };
-    if wanted.is_empty() && !left && !dead_now && !personal && last.elapsed() < NET_AUTOSAVE {
-        return;
-    }
-    *last = Instant::now();
-    net.personal_digest = Some(digest);
-    match net_save(game, drive, renderer, camera, net) {
-        Ok(dir) if !wanted.is_empty() => match (|| -> Result<_> {
-            // Для снимка после загрузки нужны данные именно загруженного сейва; на диске
-            // автосейва они не остаются, чтобы не откатить гостя при новом запуске хоста.
-            if let Some(players) = drive.net_players.as_ref() { players.save(&dir)?; }
-            let packed = netsave::pack(&dir);
-            let personal = dir.join(netsave::PLAYERS_FILE);
-            if personal.exists() { std::fs::remove_file(personal)?; }
-            packed
-        })() {
-            Ok(blob) => {
-                for id in wanted {
-                    println!("сеть: снимок мира для {id} — {} байт", blob.len());
-                    net.session.offer_snapshot(id, blob.clone());
-                }
-            }
-            Err(e) => eprintln!("сеть: снимок не собран: {e:#}"),
-        },
-        Ok(_) => {}
-        Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
-    }
-}
-
-/// Согласовать личные данные до записи общего сохранения; сеть продолжает опрашиваться в паузе.
-fn net_save_chores(game: &Game, drive: &mut Drive, renderer: &mut Renderer, camera: &Camera, net: &mut sim::Net) {
-    for seq in std::mem::take(&mut net.save_releases) {
-        if net.save_hold == Some(seq) { net.save_hold = None; }
-    }
-    if !net.session.is_host() {
-        for seq in std::mem::take(&mut net.save_requests) {
-            net.save_hold = Some(seq);
-            net.save_sent = None;
-        }
-        if let Some(seq) = net.save_hold.filter(|seq| net.save_sent != Some(*seq) && !net.session.save_actions_pending()) {
-            let result = net_save(game, drive, renderer, camera, net).and_then(|dir| netsave::pack_personal(&dir));
-            match result {
-                Ok(data) if net.session.send_save(seq, &data) => { net.save_sent = Some(seq); }
-                Ok(_) => eprintln!("сеть: личное сохранение слишком велико"),
-                Err(e) => eprintln!("сеть: не сохранить личные данные: {e:#}"),
-            }
-        }
-        return;
-    }
-    if net.save_pending.is_none() && net.session.save_release_done() {
-        let request = drive.script.as_ref().and_then(|sc| {
-            let mut sh = sc.shared.borrow_mut();
-            if sh.net_save_paths.is_empty() { None } else { Some(sh.net_save_paths.remove(0)) }
-        });
-        if let Some(request) = request {
-            if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().net_save_busy = true; }
-            net.save_seq = net.save_seq.wrapping_add(1);
-            let seq = net.save_seq;
-            let me = net.session.id();
-            let waiting = net.session.players().filter(|p| p.id != me).map(|p| p.id).collect();
-            let now = Instant::now();
-            net.session.request_save(seq, request.for_load);
-            net.save_pending = Some(sim::SavePending { seq, request, waiting, players: drive.net_players.clone().unwrap_or_default(), last_request: now, started: now });
-        }
-    }
-    if let Some(pending) = net.save_pending.as_mut() {
-        for (id, seq, data) in std::mem::take(&mut net.save_data) {
-            if seq != pending.seq || !pending.waiting.contains(&id) { continue; }
-            match netsave::unpack_personal(&data).and_then(|(map, player)| pending.players.set(id.as_str(), &map, player)) {
-                Ok(()) => { pending.waiting.remove(&id); }
-                Err(e) => eprintln!("сеть: неверные данные игрока {id}: {e:#}"),
-            }
-        }
-        if pending.last_request.elapsed() >= std::time::Duration::from_secs(1) {
-            net.session.request_save(pending.seq, pending.request.for_load);
-            pending.last_request = Instant::now();
-        }
-    }
-    let ready = net.save_pending.as_ref().is_some_and(|p| p.waiting.is_empty());
-    let expired = net.save_pending.as_ref().is_some_and(|p| p.started.elapsed() > std::time::Duration::from_secs(20));
-    if ready || expired {
-        let pending = net.save_pending.take().unwrap();
-        if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().net_save_busy = false; }
-        if pending.request.for_load {
-            net.load_preparing = false;
-            net.load_ready = ready;
-            net.load_failed = !ready;
-        } else if ready {
-            let old = drive.net_players.replace(pending.players);
-            let r = &pending.request;
-            let anims = drive.part_anims(renderer);
-            if let Err(e) = drive.save_game(game, &r.dir, &r.name, r.camera, Some((&r.rgba, r.width, r.height)), &anims).and_then(|_| netsave::write_campaign(&r.dir, net.campaign)) {
-                drive.net_players = old;
-                eprintln!("сеть: сохранение не записано: {e:#}");
-                if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Сетевое сохранение не записано".into(), params: Vec::new() }); }
-            } else if let Some(sc) = drive.script.as_ref() {
-                sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasSaved".into(), params: vec![script::MsgParam::Str(r.name.clone())] });
-            }
-        } else {
-            eprintln!("сеть: сохранение отменено — не ответили {:?}", pending.waiting);
-            if let Some(sc) = drive.script.as_ref() { sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Сетевое сохранение отменено: игрок не ответил".into(), params: Vec::new() }); }
-        }
-        net.session.release_save(pending.seq);
-    }
-}
-
-/// Закрыть сетевую сессию (`Bye` — у других игрок уходит сразу, без тайм-аута): выход в главное меню, новая игра.
-/// Выход из окна без разборки (№203): всё нужное (настройки, сейвы, `Bye` сети) уже записано, а
+/// Выход из окна без разборки (№203): всё нужное (настройки, сейвы) уже записано, а
 /// разборка мира, устройства wgpu, потока звука cpal и выгрузка DLL драйверов при `ExitProcess`
 /// иногда не возвращались — окно висело после «Выйти». Окно прячется сразу, процесс снимается
 /// `TerminateProcess` (Windows сама вернёт режим экрана и освободит память и устройства).
@@ -638,13 +323,6 @@ fn quit_now(window: Option<&Window>) -> ! {
         TerminateProcess(GetCurrentProcess(), 0);
     }
     std::process::exit(0)
-}
-
-fn close_net(net: &mut Option<sim::Net>) {
-    if let Some(mut n) = net.take() {
-        n.session.bye();
-        println!("сеть: сессия закрыта");
-    }
 }
 
 /// Показать машины сцены без физики, там, где они записаны: для кадра без езды и для карт без
@@ -739,10 +417,7 @@ fn main() -> Result<()> {
             args.drive = Some(0.5);
         }
     }
-    let mut level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
-    if args.drive.is_some() || args.shot.is_none() {
-        prepare_level(&game, &mut level);
-    }
+    let level = Level::load(&game, &args.map).with_context(|| format!("карта {}", args.map))?;
     println!("уровень прочитан за {:.2} с", started.elapsed().as_secs_f32());
 
     if args.scripts {
@@ -752,9 +427,8 @@ fn main() -> Result<()> {
         print_info(&level, None);
         return Ok(());
     }
-    let net = open_net(&args)?;
     if let Some(path) = &args.shot {
-        return shot(&args, &game, level, path, settings, net);
+        return shot(&args, &game, level, path, settings);
     }
 
     let console = new_console(&game, args.console);
@@ -766,7 +440,7 @@ fn main() -> Result<()> {
         out.meta("режим", "окно");
     }
     let perf_log = perf::Log::new(&game.root);
-    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, perf_log, net, join: None, net_autosave: Instant::now(), inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 5], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, console, discard_input: false, held_input: Vec::new(), was_cinematic: false };
+    let mut app = App { pacing: frame_pacer::FramePacer::default(), frame_trace, perf_log, inventory_was_open: false, args, game, level, settings: Some(settings), menu: None, death_shown: false, buttons: [false; 3], frame_dt: 0.0, state: None, keys: HashSet::new(), cursor: (0.0, 0.0), ui_tick: Instant::now(), release: false, imp: input::Impulses::new(&bindings), mouse_delta: (0.0, 0.0), bindings, looking: false, captured: false, ui_mouse: false, fire: false, speed: 80.0, last: Instant::now(), meter: (0, 0.0, 0.0, Instant::now()), worst_frame: 0.0, parts: [0.0; 4], draw_diag: ([0.0; render::RENDER_PARTS], 0), surface_diag: [0.0; 3], diag: (Instant::now(), [0.0; drive::PROF_PARTS], [0.0; drive::SYNC_PARTS]), audio: None, focused: true, started: Instant::now(), post_watch: PostWatch::default(), video: None, console, discard_input: false, was_cinematic: false };
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -790,7 +464,7 @@ fn graphics_instance() -> wgpu::Instance {
 }
 
 /// Один кадр в файл, без окна: проверка картинки, не отбирая у человека экран.
-fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings, mut net: Option<sim::Net>) -> Result<()> {
+fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut settings: settings::Settings) -> Result<()> {
     let (width, height) = args.size;
     ui::text::set_screen_height(height);
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -824,9 +498,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 drive.skip_intro = args.skip_intro.then_some(args.car);
                 drive.start_scripts(game, &level);
                 drive.run_lua(&args.lua);
-                if let Some(net) = &mut net {
-                    net.wait(&level.name, args.net_wait);
-                }
                 // Консоль прогона (`--con`): открывается на секунде строки, вывод — в конце прогона.
                 let mut console = new_console(game, true);
                 let mut hud = ui::hud::Hud::new(game, &level.name);
@@ -839,21 +510,12 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     menu.start_game();
                 }
                 let mut death_shown = false;
-                let mut join: Option<sim::Join> = None;
-                // Проверка: гость прогона берёт мир хоста снимком, как из окна «Новая игра» (`EXM_NET_SNAPSHOT=1`).
-                if std::env::var("EXM_NET_SNAPSHOT").is_ok_and(|v| v == "1") && net.as_ref().is_some_and(|n| !n.session.is_host()) {
-                    join = net.take().map(sim::Join::new);
-                }
-                let mut net_autosave = Instant::now();
                 let mut post_watch = PostWatch::default();
                 let mut quit = false;
                 if let Some(dir) = &args.load {
                     (level, drive) = load_game(game, &mut renderer, dir, args.fog)?;
-                    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(dir); }
                     hud = ui::hud::Hud::new(game, &level.name);
                     menu.start_game();
-                } else if net.as_ref().is_some_and(|n| n.session.is_host()) {
-                    drive.net_players = Some(netsave::PlayerStates::default());
                 }
                 if render::loader::is_async() {
                     preload_interface(game, &mut renderer, Some(&menu), Some((&hud, &drive)));
@@ -871,9 +533,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 // EXM_LOG_STEPS — печатать чаще (по умолчанию раз в секунду).
                 let every = std::env::var("EXM_LOG_STEPS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(60).max(1);
                 for i in 0..=steps {
-                    if let Some(net) = &mut net {
-                        net.pace(i);
-                    }
                     if i % every == 0 {
                         let place = drive.physics.car_transform(&drive.player.car);
                         let p = place.w_axis;
@@ -941,10 +600,10 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         camera.look_at(ct);
                     }
                     // Как в окне: в катсцене (и на её затемнении входа) гашетка не действует.
-                    drive.input.firing = args.fire && now >= args.fire_from && !drive.in_cinematic();
+                    drive.input.firing = args.fire && now >= args.fire_from && !drive.cinematic_mode();
                     // `--fire` — как `IM_CAR_FIRE_ALL`: стреляют все группы.
                     drive.input.fire_groups = [drive.input.firing; crate::weapongroups::GROUPS];
-                    let mode = if !menu.in_game { 2 } else { usize::from(drive.in_cinematic()) };
+                    let mode = if !menu.in_game { 2 } else { usize::from(drive.cinematic_mode()) };
                     // `EXM_FRAMES`: сколько заняли нажатия, щелчки и окна шага (в окне это часть «игры» кадра).
                     let events_t = Instant::now();
                     for (_, name) in args.press.iter().filter(|(at, _)| (now - at).abs() < physics::STEP * 0.5) {
@@ -992,21 +651,16 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             for ev in imp.take_events() {
                                 let menu_open = menu.open() || !menu.in_game;
-                                let guest = net.as_ref().is_some_and(|n| !n.session.is_host());
                                 match handle_impulse(ev, &mut imp, game, &level, &mut drive, &mut hud, menu_open) {
-                                    ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if guest => println!("t={now:.1} с: сохраняет только хост"),
                                     ImpulseAsk::QuickSave => {
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
-                                        slot_save(game, &root, profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, None);
+                                        slot_save(game, &root, profile.as_deref(), &drive, &mut renderer, &camera, None);
                                     }
                                     ImpulseAsk::QuickLoad => {
-                                        if net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some()) || drive.script.as_ref().is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty()) { continue; }
                                         let (profile, root) = (menu.profile.clone(), game.root.clone());
-                                        if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p, net.is_some()), "quick_")) {
+                                        if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(game, &root, p), "quick_")) {
                                             (level, drive) = load_game(game, &mut renderer, &si.dir, args.fog)?;
-                                            if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&si.dir); }
                                             hud = ui::hud::Hud::new(game, &level.name);
-                                            announce_world(&mut net, &level.name, true);
                                         }
                                     }
                                     ImpulseAsk::GameMenu => {
@@ -1066,8 +720,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                             console.set_open(false);
                                             death_shown = false;
                                             post_watch = PostWatch::default();
-                                            begin_network_campaign(&mut net);
-                                            announce_world(&mut net, &level.name, true);
                                         }
                                         Err(e) => console.print(&format!("загрузка карты {name}: {e:#}\n")),
                                     }
@@ -1120,110 +772,21 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             Err(e) => println!("t={now:.1} с: сейв не записан: {e:#}"),
                         }
                     }
-                    // Гость подключается: ход — в окне меню, мир хоста — загрузкой его снимка.
-                    if let Some(j) = join.as_mut() {
-                        // Подключение идёт в настоящем времени: шаг прогона его ждёт, иначе ответ хоста не успевает.
-                        std::thread::sleep(std::time::Duration::from_secs_f32(physics::STEP));
-                        match j.tick() {
-                            sim::JoinStep::Wait(t) => {
-                                if menu.coop_status() != Some(t.as_str()) {
-                                    println!("t={now:.1} с: кооператив: {t}");
-                                }
-                                menu.coop_progress(game, &t);
-                            }
-                            sim::JoinStep::Failed(e) => {
-                                println!("t={now:.1} с: кооператив: {e}");
-                                join = None;
-                                menu.coop_failed(game, &e);
-                            }
-                            sim::JoinStep::Done(blob) => {
-                                let mut j = join.take().unwrap();
-                                match guest_world(game, &mut j.net, &blob, j.fresh, j.restore, j.initial) {
-                                    Ok(dir) => {
-                                        (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
-                                        hud = ui::hud::Hud::new(game, &level.name);
-                                        death_shown = false;
-                                        menu.start_game();
-                                        net = Some(j.net);
-                                        net_autosave = Instant::now() - NET_AUTOSAVE;
-                                    }
-                                    Err(e) => menu.coop_failed(game, &e),
-                                }
-                            }
-                        }
-                    }
-                    menu.net_guest = net.as_ref().is_some_and(|n| !n.session.is_host());
-                    menu.net_host = net.as_ref().is_some_and(|n| n.session.is_host());
-                    menu.set_net_players(game, net.as_mut().map(|n| n.roster()).unwrap_or_default());
-                    if net.as_mut().is_some_and(|n| n.take_reset()) {
-                        if let Some(n) = net.as_ref() {
-                            match net_save(game, &drive, &mut renderer, &camera, n).and_then(|dir| netsave::write_lineage(&dir, n.session.previous_lineage())) {
-                                Ok(()) => {}
-                                Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
-                            }
-                        }
-                        join = net.take().map(sim::Join::reload);
-                    }
                     // Просьбы меню: новая игра, выход, настройки.
                     menu.frame(game, physics::STEP);
                     for act in menu.take_acts() {
                         println!("t={now:.1} с: меню: {act:?}");
                         match act {
-                            ui::menu::Act::Coop(c) => {
-                                close_net(&mut net);
-                                let opened = if c.host { open_host(game, &c).map(Some) } else { open_join(&c).map(|j| {
-                                    join = Some(j);
-                                    None
-                                }) };
-                                match opened {
-                                    Ok(Some((n, at))) => {
-                                        net = Some(n);
-                                        (level, drive) = match at {
-                                            CoopStartAt::Map(map) => start_level(game, &mut renderer, &map, args.fog)?,
-                                            CoopStartAt::Save(dir) => load_game(game, &mut renderer, &dir, args.fog)?,
-                                        };
-                                        hud = ui::hud::Hud::new(game, &level.name);
-                                        death_shown = false;
-                                        menu.start_game();
-                                        print_difficulty(game);
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        println!("t={now:.1} с: кооператив: {e}");
-                                        menu.coop_failed(game, &e);
-                                    }
-                                }
-                            }
-                            ui::menu::Act::CoopCancel => join = None,
-                            ui::menu::Act::KickGuest(id) => {
-                                if let Some(n) = net.as_mut() {
-                                    n.kick_guest(id);
-                                }
-                            }
-                            ui::menu::Act::Respawn => {
-                                if let Some(n) = net.take().filter(|n| !n.session.is_host()) {
-                                    // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
-                                    if let Err(e) = net_save(game, &drive, &mut renderer, &camera, &n) {
-                                        println!("сеть: не сохранено перед возрождением: {e:#}");
-                                    }
-                                    join = Some(sim::Join::respawn(n));
-                                }
-                            }
                             ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin | ui::menu::Act::QuitToMainMenu => {
-                                if act != ui::menu::Act::StartFromBegin {
-                                    close_net(&mut net);
-                                }
                                 let to_main = act == ui::menu::Act::QuitToMainMenu;
                                 let name = if to_main { main_menu_level(game) } else { first_level(game) };
                                 (level, drive) = start_level(game, &mut renderer, &name, args.fog)?;
-                                if !to_main { begin_network_campaign(&mut net); }
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 if to_main {
                                     menu.open_main(game);
                                 } else {
                                     menu.start_game();
-                                    announce_world(&mut net, &level.name, true);
                                 }
                                 print_difficulty(game);
                             }
@@ -1234,17 +797,15 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                             }
                             ui::menu::Act::Save { folder, name } => {
                                 let root = game.root.clone();
-                                if let Err(e) = save_now(game, &root, menu.profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, &folder, &name) {
+                                if let Err(e) = save_now(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, &folder, &name) {
                                     println!("t={now:.1} с: сейв не записан: {e:#}");
                                 }
                             }
                             ui::menu::Act::Load(dir) => {
                                 (level, drive) = load_game(game, &mut renderer, &dir, args.fog)?;
-                                if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&dir); }
                                 hud = ui::hud::Hud::new(game, &level.name);
                                 death_shown = false;
                                 menu.start_game();
-                                announce_world(&mut net, &level.name, true);
                             }
                             _ => {}
                         }
@@ -1255,10 +816,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     }
                     // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
                     let auto = drive.script.as_ref().and_then(|sc| sc.shared.borrow_mut().autosave.take());
-                    // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
-                    if let Some(name) = auto.filter(|_| net.as_ref().is_none_or(|n| n.session.is_host())) {
+                    if let Some(name) = auto {
                         let root = game.root.clone();
-                        slot_save(game, &root, menu.profile.as_deref(), net.is_some(), &drive, &mut renderer, &camera, Some(&name));
+                        slot_save(game, &root, menu.profile.as_deref(), &drive, &mut renderer, &camera, Some(&name));
                     }
                     // Меню гибели по просьбе скрипта (`ShowDeathMenu`): окна сообщений закрываются отменой.
                     if drive.take_death_menu() {
@@ -1287,26 +847,17 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // иначе сообщение концовки r4m2 остаётся под чёрным экраном (issue #55).
                     // Меню игры ставит на паузу всё (`SetGameMenuMode`, модальное окно).
                     // Справка — модальное окно, как окно сообщения.
-                    // В сети — как в окне (`net_live` в `App::update`): меню, пауза, справка, снаряжение и город мир не держат.
-                    let net_live = net.is_some();
-                    let modal = drive.modal() || (!net_live && (menu.pauses() || drive.paused || hud.help_open()));
-                    let held = hud.inventory_open() && !net_live;
+                    let modal = drive.modal() || (menu.pauses() || drive.paused || hud.help_open());
+                    let held = hud.inventory_open();
                     let paused = (held && drive.in_town.is_none()) || modal;
                     drive.cinematic_frame(if paused && !drive.cinematic_exit_fade() { 0.0 } else { physics::STEP }, false);
-                    if let Some(net) = &mut net {
-                        net.frame(&mut drive, &level.name, game);
-                        net_chores(game, &level, &mut drive, &mut renderer, &camera, net, &mut net_autosave);
-                    }
-                    drive.talk_stop = hud.talking();
                     drive.day_cycle = menu.settings.day_cycle;
                     drive.day_smooth = menu.settings.day_smooth;
                     drive.weather_change = menu.settings.weather_change;
                     drive.fov = menu.settings.fov;
                     drive.deform = deform_power(&menu.settings);
-                    (drive.coop_teleport, drive.coop_triggers) = (menu.settings.coop_teleport, menu.settings.coop_triggers);
-                    let saving = net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some());
-                    if !held && !modal && !saving {
-                        sim::step(&mut drive, net.as_mut(), if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
+                    if !held && !modal {
+                        sim::step(&mut drive, if i < 60 || !menu.in_game { physics::Input::default() } else { input }, game, &level);
                     } else if held && !modal {
                         drive.paused_tick(game, &level);
                     }
@@ -1361,16 +912,11 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     // Затемнение идёт по настоящему времени и под окном сообщения, а переезд — когда оно закрыто.
                     if drive.passage_frame(physics::STEP) && !drive.modal() {
                         print_player_state(&drive, &level, "до переезда");
-                        if let Some(n) = net.as_mut() {
-                            n.leave_map(&drive);
-                        }
                         if let Some(carry) = drive.take_carry(game, &renderer) {
                             let (l, d) = next_map(game, &mut renderer, carry, args.fog)?;
                             (level, drive) = (l, d);
                             hud = ui::hud::Hud::new(game, &level.name);
                             println!("t={now:.1} с: карта {}", level.name);
-                            // Сеть: гости берут мир хоста на новой карте.
-                            announce_world(&mut net, &level.name, false);
                         }
                     }
                     step_time += (t1 - t0).as_secs_f64();
@@ -1482,16 +1028,6 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                 }
                 print_scripts(&drive);
                 print_player_state(&drive, &level, "итог");
-                if let Some(net) = &net {
-                    net.report(&drive);
-                    // Уход из игры в конце прогона — как из окна: сетевое сохранение.
-                    if menu.in_game {
-                        if let Err(e) = net_save(game, &drive, &mut renderer, &camera, net) {
-                            eprintln!("сеть: не сохранено: {e:#}");
-                        }
-                    }
-                }
-                close_net(&mut net);
                 print_difficulty(game);
                 if drive.game_over {
                     println!("игра окончена: машина игрока уничтожена");
@@ -1572,9 +1108,9 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                     let mut pending = 0.0f32;
                     // Части: шаги, синхронизация, анимации, интерфейс, отрисовка (процессор), видеокарта.
                     // Седьмая часть — время шагов и отрисовки вместе: с шагами в другом потоке (№266) — сколько шли
-                    // одновременно, по-старому (`EXM_SERIAL=1`, сетевая игра) — их сумма.
+                    // одновременно, по-старому (`EXM_SERIAL=1`) — их сумма.
                     let mut frames: Vec<[f64; 7]> = Vec::new();
-                    let overlap = overlap_sim() && net.is_none();
+                    let overlap = overlap_sim();
                     let input = physics::Input { throttle: args.throttle, steer: args.steer, handbrake: false, auto_brake: false };
                     let (mut render_before, mut sync_before) = (renderer.prof, drive.sync_prof);
                     let mut prof_mark = drive.prof;
@@ -1621,7 +1157,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                         };
                         pending += dt;
                         if !overlap {
-                            renderer.stepped = sim::advance(&mut drive, net.as_mut(), &mut pending, input, game, &level) > 0;
+                            renderer.stepped = sim::advance(&mut drive, &mut pending, input, game, &level) > 0;
                             drive.physics.render_alpha = Some(pending / physics::STEP);
                         }
                         lap(0, &mut f);
@@ -1653,7 +1189,7 @@ fn shot(args: &Args, game: &Game, mut level: Level, path: &std::path::Path, mut 
                                 },
                                 || {
                                     let t = Instant::now();
-                                    sim::advance(drive, None, pending, input, game, &level);
+                                    sim::advance(drive, pending, input, game, &level);
                                     drive.physics.render_alpha = Some(*pending / physics::STEP);
                                     t.elapsed().as_secs_f64() * 1000.0
                                 },
@@ -1902,7 +1438,7 @@ struct State {
     /// №266: шаги мира этого кадра, отложенные до отрисовки — они идут в главном потоке, пока кадр рисуется в другом.
     sim_job: Option<SimJob>,
     /// Доля шага для рисования тел (`Physics::render_alpha`) от отложенных шагов: ставится перед синхронизацией
-    /// следующего кадра, чтобы всё до неё (ввод, сеть) видело тела как прежде — без доли.
+    /// следующего кадра, чтобы всё до неё (ввод) видело тела как прежде — без доли.
     sim_alpha: Option<f32>,
 }
 
@@ -1918,17 +1454,16 @@ struct SimJob {
     dt: f32,
     waits: bool,
     inventory: bool,
-    net_live: bool,
 }
 
 /// Шаги мира кадра и то, что сразу за ними (`App::update`): шаги по накопленному времени, тик скриптов под панелью
 /// снаряжения, доля шага для рисования тел, катсцена после шага. Возвращает, был ли шаг, и время самих шагов, с.
-fn run_sim(drive: &mut Drive, net: Option<&mut sim::Net>, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (bool, f64) {
+fn run_sim(drive: &mut Drive, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (bool, f64) {
     let t = Instant::now();
-    let stepped = sim::advance(drive, net, pending, job.input, game, level) > 0;
+    let stepped = sim::advance(drive, pending, job.input, game, level) > 0;
     let world = t.elapsed().as_secs_f64();
     // Под панелью мир стоит, но скрипты получают события (`Update` с нулевым временем).
-    if job.inventory && !job.waits && !drive.paused && !job.net_live {
+    if job.inventory && !job.waits && !drive.paused {
         drive.paused_tick(game, level);
     }
     // Кадр рисует тела между последними двумя шагами: на доле накопленного времени. Катсцена после шага
@@ -1947,14 +1482,13 @@ fn overlap_sim() -> bool {
 /// Отрисовать кадр в другом потоке, пока главный делает шаги мира `job` (Lua и всё, что не `Send`, — в главном).
 /// Кадр рисует то, что синхронизация уже отдала рендеру, шаги меняют только мир — общего у них нет. Возвращает время
 /// шагов, с, и долю шага для рисования тел следующего кадра.
-/// Сетевая сессия (`net`) — в шагах, как в последовательном пути: она живёт в главном потоке (№288).
 #[allow(clippy::too_many_arguments)]
-fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, net: Option<&mut sim::Net>, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
+fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera, drive: &mut Drive, pending: &mut f32, job: &SimJob, game: &Game, level: &Level) -> (f64, Option<f32>) {
     renderer.stepped = *pending >= physics::STEP;
     let ((), out) = worker::run(
         || renderer.render(view, camera),
         || {
-            let (_, world) = run_sim(drive, net, pending, job, game, level);
+            let (_, world) = run_sim(drive, pending, job, game, level);
             (world, drive.physics.render_alpha.take())
         },
     );
@@ -1962,12 +1496,6 @@ fn render_with_sim(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &C
 }
 
 struct App {
-    /// Сетевая сессия (`--host`/`--join`): машины других игроков — призраки боя (`drive/ghosts.rs`).
-    net: Option<sim::Net>,
-    /// Гость подключается из меню (снимок мира ещё идёт).
-    join: Option<sim::Join>,
-    /// Когда было последнее сетевое сохранение (`net_chores`).
-    net_autosave: Instant,
     /// Окно снаряжения было открыто в прошлом кадре.
     inventory_was_open: bool,
     args: Args,
@@ -2012,9 +1540,9 @@ struct App {
     meter: (u32, f64, f64, Instant),
     /// Худшая работа кадра (игра и отрисовка, без ожидания монитора) за интервал журнала, мс.
     worst_frame: f64,
-    /// Разбивка «игры» кадра за интервал журнала: сеть, ход мира, синхронизация с
+    /// Разбивка «игры» кадра за интервал журнала: ход мира, синхронизация с
     /// рендером, звук, меню и консоль (с); раз в `DIAG_EVERY` — части шага и счётчики (`diag_line`).
-    parts: [f64; 5],
+    parts: [f64; 4],
     diag: (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]),
     draw_diag: ([f64; render::RENDER_PARTS], u64),
     frame_trace: Option<frame_profile::Trace>,
@@ -2034,8 +1562,6 @@ struct App {
     console: console::Console,
     /// Клавиши и мышь из очереди окна выбрасываются до следующего кадра: только что грузилась карта.
     discard_input: bool,
-    /// Клавиши и мышь, пришедшие за сетевое сохранение: разбираются после него (#118).
-    held_input: Vec<WindowEvent>,
 }
 
 /// Окно и графическое устройство до загрузки мира.
@@ -2183,7 +1709,7 @@ impl App {
             s.present(&surface);
         }
         let graphics = self.menu.as_ref().map_or_else(graphics::Graphics::default, |m| m.settings.graphics);
-        let (game, level, args, net) = (&self.game, &self.level, &self.args, &self.net);
+        let (game, level, args) = (&self.game, &self.level, &self.args);
         let built = loading::scope(
             &mut |p, s| {
                 if let Some(screen) = screen.as_mut() {
@@ -2198,9 +1724,6 @@ impl App {
                 let mut camera = start_camera(args, level);
                 stage_init();
                 if let Some(drive) = &mut drive {
-                    if args.load.is_none() && net.as_ref().is_some_and(|n| n.session.is_host()) {
-                        drive.net_players = Some(netsave::PlayerStates::default());
-                    }
                     drive.skip_intro = args.skip_intro.then_some(args.car);
                     drive.start_scripts(game, level);
                     drive.run_lua(&args.lua);
@@ -2232,7 +1755,7 @@ impl App {
         if self.menu.as_ref().is_some_and(|m| !m.in_game) {
             return 2;
         }
-        usize::from(self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.in_cinematic()))
+        usize::from(self.state.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| d.cinematic_mode()))
     }
 
     /// Модальное окно на экране (`GUI_IsModalEqualWndRunning`): меню, окно сообщения, панель снаряжения и города.
@@ -2242,7 +1765,6 @@ impl App {
 
     /// Всё нажатое отпускается молча и забывается (`ResetAllImpulses(true)`): модальное окно, потеря фокуса.
     fn release_input(&mut self) {
-        self.held_input.clear();
         self.imp.reset_all(true);
         self.keys.clear();
         self.fire = false;
@@ -2284,14 +1806,11 @@ impl App {
             // сбрасывается, мышь — окну (`GUI_BeginModalDlg`).
             let opened = !was_open && (hud.inventory_open() || hud.help_open());
             match ask {
-                // Сохраняет и загружает в сетевой игре только хост.
-                ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad if self.net.as_ref().is_some_and(|n| !n.session.is_host()) => {}
                 ImpulseAsk::QuickSave | ImpulseAsk::QuickLoad => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
-                    let net = self.net.is_some();
                     if matches!(ask, ImpulseAsk::QuickSave) {
-                        slot_save(&self.game, &self.game.root, profile.as_deref(), net, drive, &mut state.renderer, &state.camera, None);
-                    } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p, net), "quick_")) {
+                        slot_save(&self.game, &self.game.root, profile.as_deref(), drive, &mut state.renderer, &state.camera, None);
+                    } else if let Some(si) = profile.as_deref().and_then(|p| save::last(&save::list(&self.game, &self.game.root, p), "quick_")) {
                         state.load_save = Some(si.dir);
                     }
                 }
@@ -2395,14 +1914,14 @@ impl App {
                         continue;
                     }
                     match self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()) {
-                        Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0, initiator: None }),
+                        Some(script) => script.shared.borrow_mut().passage = Some(script::Passage { map: name, location: String::new(), angle: -1, immediate: true, fading: 0.0 }),
                         None => self.console.print(&format!("{}\n", strings::tr("console.no_scripts"))),
                     }
                 }
                 // `LoadSavedGame`: папка сейва — путь или имя папки в сейвах профиля.
                 ConsoleAct::Load(name) => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone()).unwrap_or_else(|| "default".into());
-                    let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile, self.net.is_some()).join(&name) };
+                    let dir = if std::path::Path::new(&name).is_dir() { PathBuf::from(&name) } else { save::own_dir(&self.game.root, &profile).join(&name) };
                     if !dir.is_dir() {
                         self.console.print(&format!("{}\n", strings::trf("console.no_save", &[("path", &dir.display())])));
                         continue;
@@ -2417,10 +1936,9 @@ impl App {
                 // `SaveGame(name, true)`.
                 ConsoleAct::Save(name) => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
-                    let net = self.net.is_some();
                     if let Some(st) = self.state.as_mut() {
                         if let Some(d) = st.drive.as_ref() {
-                            match save_now(&self.game, &self.game.root, profile.as_deref(), net, d, &mut st.renderer, &st.camera, &name, &name) {
+                            match save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &name, &name) {
                                 Ok(dir) => self.console.print(&format!("{}\n", strings::trf("console.saved", &[("path", &dir.display())]))),
                                 Err(e) => self.console.print(&format!("Сейв не записан: {e:#}\n")),
                             }
@@ -2434,57 +1952,14 @@ impl App {
     fn menu_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(menu) = self.menu.as_mut() else { return };
         menu.frame(&self.game, self.frame_dt);
-        // Гость подключается: ход — в окне меню, готовый мир хоста — загрузкой его снимка в следующем кадре.
-        if let Some(j) = self.join.as_mut() {
-            match j.tick() {
-                sim::JoinStep::Wait(t) => menu.coop_progress(&self.game, &t),
-                sim::JoinStep::Failed(e) => {
-                    println!("кооператив: {e}");
-                    self.join = None;
-                    menu.coop_failed(&self.game, &e);
-                }
-                sim::JoinStep::Done(blob) => {
-                    let mut j = self.join.take().unwrap();
-                    match guest_world(&self.game, &mut j.net, &blob, j.fresh, j.restore, j.initial) {
-                        Ok(dir) => {
-                            menu.start_game();
-                            self.net = Some(j.net);
-                            self.net_autosave = Instant::now() - NET_AUTOSAVE;
-                            if let Some(s) = self.state.as_mut() {
-                                s.load_save = Some(dir);
-                            }
-                        }
-                        Err(e) => menu.coop_failed(&self.game, &e),
-                    }
-                }
-            }
-        }
         let Some(menu) = self.menu.as_mut() else { return };
-        let roster = self.net.as_mut().map(|n| n.roster()).unwrap_or_default();
-        menu.net_guest = self.net.as_ref().is_some_and(|n| !n.session.is_host());
-        menu.net_host = self.net.as_ref().is_some_and(|n| n.session.is_host());
-        menu.set_net_players(&self.game, roster);
-        // Гость: хост сменил мир — своё в сетевое сохранение, мир хоста — заново (`Join::reload`).
-        if self.net.as_mut().is_some_and(|n| n.take_reset()) {
-            if let (Some(n), Some(st)) = (self.net.as_ref(), self.state.as_mut()) {
-                if let Some(d) = st.drive.as_ref() {
-                    match net_save(&self.game, d, &mut st.renderer, &st.camera, n).and_then(|dir| netsave::write_lineage(&dir, n.session.previous_lineage())) {
-                        Ok(()) => {}
-                        Err(e) => eprintln!("сеть: не сохранено: {e:#}"),
-                    }
-                }
-            }
-            self.join = self.net.take().map(sim::Join::reload);
-        }
         let acts = menu.take_acts();
         // Автосохранение по просьбе скрипта (`SavesManager:AutoSave`).
         let profile = menu.profile.clone();
         if let Some(st) = self.state.as_mut() {
             let auto = st.drive.as_ref().and_then(|d| d.script.as_ref()).and_then(|sc| sc.shared.borrow_mut().autosave.take());
-            // У гостя сетевой игры автосохранения скриптов нет: сохраняет только хост.
-            let auto = auto.filter(|_| self.net.as_ref().is_none_or(|n| n.session.is_host()));
             if let (Some(name), Some(d)) = (auto, st.drive.as_ref()) {
-                slot_save(&self.game, &self.game.root, profile.as_deref(), self.net.is_some(), d, &mut st.renderer, &st.camera, Some(&name));
+                slot_save(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, Some(&name));
             }
         }
         let Some(menu) = self.menu.as_mut() else { return };
@@ -2509,10 +1984,6 @@ impl App {
             println!("меню: {act:?}");
             match act {
                 ui::menu::Act::NewGame | ui::menu::Act::StartFromBegin => {
-                    // «Начать сначала» в меню гибели сессию не рвёт: игроки остаются вместе.
-                    if act == ui::menu::Act::NewGame {
-                        self.net_leave();
-                    }
                     if let Some(m) = self.menu.as_mut() {
                         m.start_game();
                     }
@@ -2520,60 +1991,7 @@ impl App {
                         s.restart = Some(Restart { name: first_level(&self.game), from_console: false });
                     }
                 }
-                ui::menu::Act::Coop(c) => {
-                    self.net_leave();
-                    let opened = if c.host {
-                        open_host(&self.game, &c).map(Some)
-                    } else {
-                        open_join(&c).map(|j| {
-                            self.join = Some(j);
-                            None
-                        })
-                    };
-                    match opened {
-                        Ok(Some((n, at))) => {
-                            self.net = Some(n);
-                            self.net_autosave = Instant::now();
-                            if let Some(m) = self.menu.as_mut() {
-                                m.start_game();
-                            }
-                            if let Some(s) = self.state.as_mut() {
-                                match at {
-                                    CoopStartAt::Map(name) => s.restart = Some(Restart { name, from_console: false }),
-                                    CoopStartAt::Save(dir) => s.load_save = Some(dir),
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            println!("кооператив: {e}");
-                            if let Some(m) = self.menu.as_mut() {
-                                m.coop_failed(&self.game, &e);
-                            }
-                        }
-                    }
-                }
-                ui::menu::Act::CoopCancel => self.join = None,
-                ui::menu::Act::KickGuest(id) => {
-                    if let Some(n) = self.net.as_mut() {
-                        n.kick_guest(id);
-                    }
-                }
-                ui::menu::Act::Respawn => {
-                    if let Some(n) = self.net.take().filter(|n| !n.session.is_host()) {
-                        // Прошлая машина — из своего сейва (№284): записать его, как он есть сейчас.
-                        if let Some(st) = self.state.as_mut() {
-                            if let Some(d) = st.drive.as_ref() {
-                                if let Err(e) = net_save(&self.game, d, &mut st.renderer, &st.camera, &n) {
-                                    eprintln!("сеть: не сохранено перед возрождением: {e:#}");
-                                }
-                            }
-                        }
-                        self.join = Some(sim::Join::respawn(n));
-                    }
-                }
                 ui::menu::Act::QuitToMainMenu => {
-                    self.net_leave();
                     if let Some(m) = self.menu.as_mut() {
                         m.open_main(&self.game);
                     }
@@ -2618,10 +2036,9 @@ impl App {
                 }
                 ui::menu::Act::Save { folder, name } => {
                     let profile = self.menu.as_ref().and_then(|m| m.profile.clone());
-                    let net = self.net.is_some();
                     if let Some(st) = self.state.as_mut() {
                         if let Some(d) = st.drive.as_ref() {
-                            if let Err(e) = save_now(&self.game, &self.game.root, profile.as_deref(), net, d, &mut st.renderer, &st.camera, &folder, &name) {
+                            if let Err(e) = save_now(&self.game, &self.game.root, profile.as_deref(), d, &mut st.renderer, &st.camera, &folder, &name) {
                                 eprintln!("сейв не записан: {e:#}");
                             }
                         }
@@ -2661,7 +2078,6 @@ impl App {
     }
 
     fn audio_frame_inner(&mut self, dt: f32, video_request: &mut Option<String>) {
-        let net_live = self.net.is_some();
         let Some(audio) = self.audio.as_mut() else { return };
         let mut paused = false;
         if let Some(menu) = self.menu.as_mut() {
@@ -2683,9 +2099,7 @@ impl App {
             // Панель — модальное окно с паузой и в городе (`GUI_BeginModalDlg(forcePause)` → `CMiracle3d::Pause` →
             // `PauseGroup(2)`): звуки мира молчат, шум зданий и музыка города — в других группах. Раньше в городе были
             // слышны выстрелы и эффекты окружения.
-            // Сеть: под снаряжением в пути мир идёт, и звуки мира с ним (issue #21, решение пользователя 27.10.2026);
-            // панель города глушит их, как в одиночной.
-            let held = hud.inventory_open() && !(net_live && drive.in_town.is_none());
+            let held = hud.inventory_open();
             paused |= held || hud.help_open() || drive.modal();
             audio.fight(std::mem::take(&mut drive.fight_events));
             let requests = drive.script.as_ref().map(|s| std::mem::take(&mut s.shared.borrow_mut().music)).unwrap_or_default();
@@ -2716,7 +2130,6 @@ impl App {
                 drive.horn_held = false;
             }
             audio.horn(drive.horn_sound(&self.game));
-            audio.ghost_horns(drive.ghost_horns(&self.game));
             if std::mem::take(&mut drive.recharge_sound) {
                 audio.recharge();
             }
@@ -2890,7 +2303,7 @@ impl App {
             // импульсам раскладки, как `View32`: газ важнее тормоза, влево важнее вправо.
             let in_menu = self.menu.as_ref().is_some_and(|m| !m.in_game || m.pauses());
             // Опрос импульсов езды (`CMiracle3d`, каждый кадр): гудок, переворот, фары, «выбраться», пауза.
-            let mode = usize::from(drive.in_cinematic());
+            let mode = usize::from(drive.cinematic_mode());
             // Начало катсцены отпускает все импульсы, нажатые клавиши помнятся (`CinematicInit`:
             // `ResetAllImpulses(false)`): иначе отпускание клавиши в катсцене (в её раскладке газа нет) терялось, и после
             // неё машина ехала и стреляла сама.
@@ -2930,21 +2343,17 @@ impl App {
                 drive.input.fire_groups[g] = self.imp.state(name) || all;
             }
             let fire = drive.input.fire_groups.iter().any(|&f| f);
-            drive.input.firing = fire && !state.free && !drive.in_cinematic() && !in_menu;
+            drive.input.firing = fire && !state.free && !drive.cinematic_mode() && !in_menu;
             // Свободную камеру ведут стрелки (`IM_FWD`, `IM_BK`, `IM_LEFT`, `IM_RIGHT`).
             let mut held = |name: &str| self.imp.state(name) as u8 as f32;
             drive.fly_move = Vec3::new(held("IM_RIGHT") - held("IM_LEFT"), 0.0, held("IM_FWD") - held("IM_BK"));
             // Окно снаряжения ставит игру на паузу, окно сообщения триггера — тоже, и катсцену с ней.
             // Меню игры держит всё, как окно сообщения триггера (`SetGameMenuMode`, модальное окно).
-            // В сетевой игре меню, снаряжение, справка и пауза мир не держат (`MULTYPLAYER-TODO.md`, «Меню паузы»): иначе
-            // у остальных замирают противники и машина этого игрока. Ввод под ними и так нулевой. Окно триггера (ход
-            // сюжета) держит по-прежнему.
-            let net_live = self.net.is_some();
-            let waits = drive.modal() || (!net_live && self.menu.as_ref().is_some_and(|m| m.pauses()));
+            let waits = drive.modal() || self.menu.as_ref().is_some_and(|m| m.pauses());
             // Справка — модальное окно: в одиночной игре мир стоит.
-            let modal = waits || (!net_live && state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open()));
+            let modal = waits || state.hud.as_ref().is_some_and(|h| h.inventory_open() || h.help_open());
             // Пауза (`IM_PAUSE` → `CServer::SetPause`): мир не идёт, как под модальным окном.
-            let game_paused = drive.paused && !net_live;
+            let game_paused = drive.paused;
             if modal || game_paused {
                 state.pending = 0.0;
             }
@@ -2958,41 +2367,30 @@ impl App {
             // Катсцена — до хода мира и после него (`FrameMove`); в паузе вне города стоит, кроме
             // выходного затемнения: сообщение из `GE_END_CINEMATIC` не должно держать чёрный экран (issue #55).
             drive.cinematic_frame(if modal && (drive.in_town.is_none() || waits) && !drive.cinematic_exit_fade() { 0.0 } else { dt }, false);
-            let t = Instant::now();
-            if let Some(net) = &mut self.net {
-                net.frame(drive, &self.level.name, &self.game);
-                net_chores(&self.game, &self.level, drive, &mut state.renderer, &state.camera, net, &mut self.net_autosave);
-                if net.save_pending.is_some() || net.save_hold.is_some() { state.pending = 0.0; }
-            }
-            self.parts[0] += t.elapsed().as_secs_f64();
-            drive.talk_stop = state.hud.as_ref().is_some_and(|h| h.talking());
             drive.day_cycle = self.menu.as_ref().is_none_or(|m| m.settings.day_cycle);
             drive.day_smooth = self.menu.as_ref().is_some_and(|m| m.settings.day_smooth);
             drive.weather_change = self.menu.as_ref().is_some_and(|m| m.settings.weather_change);
             if let Some(m) = self.menu.as_ref() {
                 drive.fov = m.settings.fov;
                 drive.deform = deform_power(&m.settings);
-                (drive.coop_teleport, drive.coop_triggers) = (m.settings.coop_teleport, m.settings.coop_triggers);
             }
-            let job = SimJob { input, dt, waits, inventory: state.hud.as_ref().is_some_and(|h| h.inventory_open()), net_live };
+            let job = SimJob { input, dt, waits, inventory: state.hud.as_ref().is_some_and(|h| h.inventory_open()) };
             // №266: шаги мира — в главном потоке одновременно с отрисовкой кадра в другом (`render_with_sim`): кадр
             // стоит не суммой шагов и отрисовки, а большим из них. Кадр показывает шаги прошлого кадра (+1 кадр к
             // отклику). Катсцена — по-старому, шаги до отрисовки: у неё свой порядок «до шага, шаг, после шага» с камерой.
-            // Сетевая игра с №288 — тоже одновременно: сессия шагов живёт в главном потоке, пакеты идут по шагам так же;
-            // до того кадр в сети стоил суммой шагов и отрисовки.
             state.sim_job = None;
-            if overlap_sim() && !drive.in_cinematic() {
+            if overlap_sim() && !drive.cinematic_mode() {
                 state.sim_job = Some(job);
                 drive.physics.render_alpha = state.sim_alpha.take();
             } else {
                 state.sim_alpha = None;
-                let (stepped, world) = run_sim(drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
+                let (stepped, world) = run_sim(drive, &mut state.pending, &job, &self.game, &self.level);
                 state.renderer.stepped = stepped;
-                self.parts[1] += world;
+                self.parts[0] += world;
             }
             let t = Instant::now();
             drive.sync(&self.game, &mut self.level, &mut state.renderer);
-            self.parts[2] += t.elapsed().as_secs_f64();
+            self.parts[1] += t.elapsed().as_secs_f64();
             // Анимации моделей (`SgAnimatedModelNode::Think`) и частицы: в паузе стоят, в городе тоже — панель города
             // модальная и держит таймер (`MotherPanel` → `Pause()`); идут только под катсценой города.
             let town_cine = drive.in_town.is_some() && drive.cinematic_mode() && !waits;
@@ -3004,9 +2402,6 @@ impl App {
             state.renderer.animate(whole as u32);
             // Экран темнеет перед другой картой (по настоящему времени); стемнел — переезд следующим кадром.
             if drive.passage_frame(dt) && !drive.modal() {
-                if let Some(n) = self.net.as_mut() {
-                    n.leave_map(drive);
-                }
                 state.loading = drive.take_carry(&self.game, &state.renderer);
             }
             // Въехал в город — панель города; панель велела выехать — выезд.
@@ -3055,39 +2450,6 @@ impl App {
     }
 }
 
-/// Хост собрал новый мир (загрузил сейв, начал сначала): гостям — `WorldReset`, они возьмут снимок заново. Своё начало
-/// сетевой игры (гостей ещё нет) — то же, без последствий.
-fn announce_world(net: &mut Option<sim::Net>, map: &str, restore: bool) {
-    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) {
-        n.load_ready = false;
-        n.reset_world(map, restore);
-        println!("сеть: мир сменился, карта {map}");
-    }
-}
-
-/// «Начать сначала» создаёт новую кампанию даже в уже открытой сетевой сессии.
-fn begin_network_campaign(net: &mut Option<sim::Net>) {
-    if let Some(n) = net.as_mut().filter(|n| n.session.is_host()) {
-        let (run, epoch) = n.session.lineage();
-        n.campaign = Some(run ^ (u64::from(epoch).wrapping_add(1)).rotate_left(32));
-    }
-}
-
-impl App {
-    /// Уйти из сетевой игры: сохраниться (хост — мир, гость — своё) и `Bye`. Выход в главное меню, новая игра, закрытие.
-    fn net_leave(&mut self) {
-        self.join = None;
-        if let (Some(net), Some(state)) = (self.net.as_ref(), self.state.as_mut()) {
-            if let Some(drive) = state.drive.as_ref().filter(|_| self.menu.as_ref().is_none_or(|m| m.in_game)) {
-                if let Err(e) = net_save(&self.game, drive, &mut state.renderer, &state.camera, net) {
-                    eprintln!("сеть: не сохранено: {e:#}");
-                }
-            }
-        }
-        close_net(&mut self.net);
-    }
-}
-
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Цикл окна ждёт срока кадра и может принимать мышь и клавиши в это время.
@@ -3101,7 +2463,6 @@ impl ApplicationHandler for App {
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    /// Окно закрывается — уйти из сессии сразу (`Bye`), а не тайм-аутом у других игроков.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(out) = self.frame_trace.as_mut() {
             if let Some(state) = self.state.as_mut() {
@@ -3114,7 +2475,6 @@ impl ApplicationHandler for App {
                 self.perf_log.write(format!("EXM_FRAME_TRACE: {e}"));
             }
         }
-        self.net_leave();
         self.perf_log.finish();
         quit_now(self.state.as_ref().map(|s| &*s.window));
     }
@@ -3157,11 +2517,11 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // Окно снаряжения закрылось (клавишей, `Esc`, крестиком) — мышь снова у камеры, как после
         // модального окна в оригинале.
         let was_open = self.inventory_open();
-        self.handle_window_event(event_loop, id, event);
+        self.handle_window_event(event_loop, event);
         if was_open && !self.inventory_open() {
             self.release_input();
             self.capture(true);
@@ -3174,13 +2534,7 @@ impl App {
         self.menu.as_ref().and_then(|m| m.settings.graphics.frame_cap(self.focused))
     }
 
-    /// Идёт сетевое сохранение (хост собирает сейвы гостей, мир стоит у всех).
-    fn net_saving(&self) -> bool {
-        self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some())
-            || self.state.as_ref().and_then(|s| s.drive.as_ref()).and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty())
-    }
-
-    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         // Пока идёт ролик, ввод — только ему: `Esc` при отпускании прерывает его (`EV_KEY_UP` → `M3dVideoPlayer->Stop`).
         if self.video.is_some() {
             match event {
@@ -3208,21 +2562,6 @@ impl App {
                 WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => return,
                 WindowEvent::RedrawRequested => self.discard_input = false,
                 _ => {}
-            }
-        }
-        // Сетевое сохранение держит мир у всех: клавиши и мышь за это время откладываются и разбираются после
-        // него по порядку (#118). Раньше они отпускали всё нажатое, и автоповтор зажатого газа у гостя на сейве хоста
-        // отпускал газ, хотя клавиша держалась.
-        let input = matches!(&event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. });
-        if input && self.net_saving() {
-            if self.held_input.len() < HELD_INPUT_MAX && !matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.repeat) {
-                self.held_input.push(event);
-            }
-            return;
-        }
-        if !self.held_input.is_empty() && !self.net_saving() {
-            for e in std::mem::take(&mut self.held_input) {
-                self.handle_window_event(event_loop, id, e);
             }
         }
         match event {
@@ -3459,10 +2798,10 @@ impl App {
                 let t = Instant::now();
                 self.menu_frame(event_loop);
                 self.console_frame(event_loop);
-                self.parts[4] += t.elapsed().as_secs_f64();
+                self.parts[3] += t.elapsed().as_secs_f64();
                 let t = Instant::now();
                 self.audio_frame(dt);
-                self.parts[3] += t.elapsed().as_secs_f64();
+                self.parts[2] += t.elapsed().as_secs_f64();
                 if std::mem::take(&mut self.release) {
                     self.capture(false);
                 }
@@ -3479,44 +2818,21 @@ impl App {
                 let updated = Instant::now();
                 let Some(state) = &mut self.state else { return };
                 // Загрузка сейва (`LoadSavedGame`): кадр заставки карты сейва, игра из сейва.
-                if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) {
-                    if n.load_failed {
-                        n.load_failed = false;
-                        state.load_save = None;
-                        if let Some(sc) = state.drive.as_ref().and_then(|d| d.script.as_ref()) {
-                            sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: false, text: "Загрузка отменена: игрок не ответил".into(), params: Vec::new() });
-                        }
-                    }
-                    if state.load_save.is_some() && n.session.connected() && !n.load_preparing && !n.load_ready && n.save_pending.is_none() {
-                        if let Some(sc) = state.drive.as_ref().and_then(|d| d.script.as_ref()) {
-                            let mut sh = sc.shared.borrow_mut();
-                            if sh.net_save_paths.is_empty() {
-                                sh.net_save_paths.push(sim::SaveRequest { dir: PathBuf::new(), name: String::new(), rgba: Vec::new(), width: 0, height: 0, camera: (Vec3::ZERO, 0.0, 0.0), for_load: true });
-                                n.load_preparing = true;
-                            }
-                        }
-                    }
-                }
-                let saving = self.net.as_ref().is_some_and(|n| n.save_pending.is_some() || n.save_hold.is_some() || n.load_preparing)
-                    || state.drive.as_ref().and_then(|d| d.script.as_ref()).is_some_and(|sc| !sc.shared.borrow().net_save_paths.is_empty());
-                if let Some(dir) = if saving { None } else { state.load_save.take() } {
-                    if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.load_ready = false; }
+                if let Some(dir) = state.load_save.take() {
                     let map = save::read(&dir).map(|l| l.map).unwrap_or_default();
                     let fog = self.args.fog;
                     match splash_load(&self.game, state, self.menu.as_ref(), &map, LOAD_STAGES + 1, |r| load_game(&self.game, r, &dir, fog)) {
                         Ok((level, drive, hud)) => {
                             self.level = level;
-                            if let Some(n) = self.net.as_mut().filter(|n| n.session.is_host()) { n.campaign = netsave::read_campaign(&dir); }
                             state.hud = Some(hud);
                             if let Some(sc) = drive.script.as_ref() {
                                 let name = save::read(&dir).ok().map(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
-                                let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default"), self.net.is_some()).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
+                                let shown = save::list(&self.game, &self.game.root, self.menu.as_ref().and_then(|m| m.profile.as_deref()).unwrap_or("default")).into_iter().find(|s| s.dir == dir).map_or(name, |s| s.name);
                                 sc.shared.borrow_mut().messages.push(script::Message { important: true, by_id: true, text: "GameWasLoaded".into(), params: vec![script::MsgParam::Str(shown)] });
                             }
                             state.drive = Some(drive);
                             state.free = false;
                             self.death_shown = false;
-                            announce_world(&mut self.net, &self.level.name, true);
                         }
                         Err(e) => eprintln!("загрузка сейва: {e:#}"),
                     }
@@ -3546,8 +2862,6 @@ impl App {
                                 if let Some(menu) = self.menu.as_mut() { menu.start_game(); }
                                 self.console.set_open(false);
                             }
-                            begin_network_campaign(&mut self.net);
-                            announce_world(&mut self.net, &self.level.name, true);
                         }
                         Err(e) => {
                             eprintln!("загрузка карты: {e:#}");
@@ -3568,8 +2882,6 @@ impl App {
                             self.level = level;
                             state.hud = Some(hud);
                             state.drive = Some(drive);
-                            // Сеть: гости берут мир хоста на новой карте.
-                            announce_world(&mut self.net, &self.level.name, false);
                         }
                         Err(e) => eprintln!("переезд: {e:#}"),
                     }
@@ -3613,7 +2925,7 @@ impl App {
                         let hidden = state.hud.as_ref().is_some_and(|h| h.interface_hidden()) && !window_open && !menu_shown;
                         // Катсцена прячет курсор (`CinemaPanel`, `CinemaFadePanel`: `SetCursorShow(false)`), если поверх
                         // неё не открыто окно или меню.
-                        let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.in_cinematic()) && !window_open && !menu_shown;
+                        let hidden = hidden || state.drive.as_ref().is_some_and(|d| d.cinematic_mode()) && !window_open && !menu_shown;
                         let menu_ui = self.menu.as_mut().filter(|m| m.open() || !m.in_game).map(|m| &mut m.ui);
                         let ui = match menu_ui {
                             Some(u) => Some(u),
@@ -3642,8 +2954,8 @@ impl App {
                         let gpu_marked = trace_frame.is_some_and(|id| state.renderer.gpu_timer.as_mut().is_some_and(|t| t.begin_frame(id)));
                         match (state.sim_job.take(), state.drive.as_mut()) {
                             (Some(job), Some(drive)) => {
-                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, self.net.as_mut(), &mut state.pending, &job, &self.game, &self.level);
-                                self.parts[1] += world;
+                                let (world, alpha) = render_with_sim(&mut state.renderer, &view, &state.camera, drive, &mut state.pending, &job, &self.game, &self.level);
+                                self.parts[0] += world;
                                 state.sim_alpha = alpha;
                             }
                             _ => state.renderer.render(&view, &state.camera),
@@ -3663,7 +2975,7 @@ impl App {
                         self.worst_frame = self.worst_frame.max(work);
                         if work > LONG_FRAME_MS {
                             // Части игры этого кадра и шаги мира по частям (`PROF_NAMES`) — то, что больше 1 мс.
-                            let p: Vec<String> = ["сеть", "мир", "синхронизация", "звук", "меню"].iter().zip(self.parts.iter().zip(parts_before)).map(|(n, (a, b))| format!("{n} {:.1}", (a - b) * 1000.0)).collect();
+                            let p: Vec<String> = ["мир", "синхронизация", "звук", "меню"].iter().zip(self.parts.iter().zip(parts_before)).map(|(n, (a, b))| format!("{n} {:.1}", (a - b) * 1000.0)).collect();
                             let steps: Vec<String> = match (state.drive.as_ref(), prof_before) {
                                 (Some(d), Some(was)) => drive::PROF_NAMES.iter().zip(d.prof.iter().zip(was)).map(|(n, (a, b))| (n, (a - b) * 1000.0)).filter(|(_, ms)| *ms >= 1.0).map(|(n, ms)| format!("{n} {ms:.1}")).collect(),
                                 _ => Vec::new(),
@@ -3681,7 +2993,7 @@ impl App {
                             out.values(id, "frame_ms", [("интервал от предыдущего кадра", interval.as_secs_f64() * 1000.0),
                                 ("работа CPU", work), ("обновление", game_ms), ("отрисовка с перекрытием", draw * 1000.0),
                                 ("получение поверхности", acquire_ms), ("показ", present_ms), ("чтение с диска", disk_ms)]);
-                            out.values(id, "cpu_update_ms", ["сеть", "шаги мира", "синхронизация", "звук", "меню и консоль"]
+                            out.values(id, "cpu_update_ms", ["шаги мира", "синхронизация", "звук", "меню и консоль"]
                                 .into_iter().zip(self.parts.into_iter().zip(parts_before).map(|(a, b)| (a - b) * 1000.0)));
                             out.values(id, "count", [("GPU-метки запрошены", gpu_marked as u8 as f64), ("окно в фокусе", self.focused as u8 as f64)]);
                             if let Some(t) = state.renderer.gpu_timer.as_mut() {
@@ -3702,9 +3014,9 @@ impl App {
                 }
                 // Кадр не нарисован, а шаги отложены до отрисовки (№266) — мир идёт и без кадра, как раньше.
                 if let (Some(job), Some(drive)) = (state.sim_job.take(), state.drive.as_mut()) {
-                    let (stepped, world) = run_sim(drive, None, &mut state.pending, &job, &self.game, &self.level);
+                    let (stepped, world) = run_sim(drive, &mut state.pending, &job, &self.game, &self.level);
                     state.renderer.stepped = stepped;
-                    self.parts[1] += world;
+                    self.parts[0] += world;
                     state.sim_alpha = drive.physics.render_alpha.take();
                 }
                 // Раз в секунду — частота кадров и куда уходит кадр, в журнал и в видимый заголовок.
@@ -3735,9 +3047,9 @@ impl App {
                     let p = self.parts.map(|t| t / n * 1000.0);
                     let [acquire, acquire_max, present] = std::mem::take(&mut self.surface_diag);
                     let cap = frame_cap.map_or_else(|| "выкл".into(), |fps| fps.to_string());
-                    self.perf_log.write(format!("{:8.1} с {} {line} [сеть {:.1}, мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}] [поверхность {:.2} мс, максимум {acquire_max:.2}, показ {:.2} мс; {}×{}, {:?}, лимит {cap}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], p[4], acquire / n, present / n, state.config.width, state.config.height, state.config.present_mode));
+                    self.perf_log.write(format!("{:8.1} с {} {line} [мир {:.1}, синхронизация {:.1}, звук {:.1}, меню {:.1}] [поверхность {:.2} мс, максимум {acquire_max:.2}, показ {:.2} мс; {}×{}, {:?}, лимит {cap}]", self.started.elapsed().as_secs_f64(), if self.focused { "в фокусе" } else { "в фоне" }, p[0], p[1], p[2], p[3], acquire / n, present / n, state.config.width, state.config.height, state.config.present_mode));
                     self.meter = (0, 0.0, 0.0, Instant::now());
-                    self.parts = [0.0; 5];
+                    self.parts = [0.0; 4];
                     if self.diag.0.elapsed() >= DIAG_EVERY {
                         if let Some(d) = state.drive.as_ref() {
                             let line = diag_line(&mut self.diag, d, self.audio.as_ref());
@@ -3785,7 +3097,7 @@ fn crash_log(root: &std::path::Path) {
 const DIAG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Части шага мира и синхронизации с рендером с прошлой строки (мс на шаг) и счётчики того, что может копиться: машины,
-/// призраки, ящики, тела физики, узлы и голоса звука. Долгий кадр у игрока виден по ним, без отладчика.
+/// ящики, тела физики, узлы и голоса звука. Долгий кадр у игрока виден по ним, без отладчика.
 fn diag_line(diag: &mut (Instant, [f64; drive::PROF_PARTS], [f64; drive::SYNC_PARTS]), drive: &Drive, audio: Option<&audio::Audio>) -> String {
     let secs = diag.0.elapsed().as_secs_f64().max(0.001);
     let steps = secs / physics::STEP as f64;
@@ -3925,13 +3237,9 @@ fn stage_init() {
 fn start_level(game: &Game, renderer: &mut Renderer, name: &str, fog: (f32, f32)) -> Result<(Level, Drive)> {
     let started = Instant::now();
     let mut level = Level::load(game, name).with_context(|| format!("карта {name}"))?;
-    prepare_level(game, &mut level);
     let mut next_renderer = renderer.for_level(game, &level, fog)?;
     stage_world();
     let mut drive = Drive::new(game, &level, &mut next_renderer, None, &drive::Outfit::default()).ok_or_else(|| anyhow::anyhow!("не удалось собрать машину игрока на карте {name}"))?;
-    // Пустой список означает новую кампанию: локальный сейв гостя от прежней игры не подходит.
-    // Отсутствующий список зарезервирован для совместимости со старыми сохранениями.
-    drive.net_players = Some(netsave::PlayerStates::default());
     stage_init();
     drive.start_scripts(game, &level);
     drive.sync(game, &mut level, &mut next_renderer);
@@ -3999,9 +3307,6 @@ fn load_game(game: &Game, renderer: &mut Renderer, dir: &std::path::Path, fog: (
     if let Some(d) = saved.desired_distance {
         drive.set_desired_distance(d);
     }
-    // Места машин игроков сети (сейв хоста): вернувшиеся встанут на свои (`netsave::personalize`).
-    drive.net_places = netsave::Places::load(dir).filter(|p| p.map.eq_ignore_ascii_case(&saved.map)).unwrap_or_default();
-    drive.net_players = netsave::PlayerStates::load(dir)?;
     drive.sync(game, &mut level, renderer);
     println!("сейв {} загружен за {:.2} с: карта {}", dir.display(), started.elapsed().as_secs_f32(), saved.map);
     Ok((level, drive))
@@ -4028,25 +3333,13 @@ fn prepare_menu_save(game: &Game, menu: &mut ui::menu::Menu, drive: &Drive, rend
 }
 
 /// Записать игру в свою папку сейва профиля (`SavesManager::SaveGame`) со снимком кадра и сказать игроку
-/// (`GameWasSaved`); `net` — хост сетевой игры, в список сетевых сохранений.
-fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bool, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
+/// (`GameWasSaved`).
+fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, folder: &str, name: &str) -> Result<std::path::PathBuf> {
     let profile = profile.unwrap_or("default");
-    let dir = save::own_dir(root, profile, net).join(folder);
-    if net && drive.net.as_ref().is_some_and(|role| role.host) && drive.script.as_ref().is_some_and(|sc| {
-        let sh = sc.shared.borrow();
-        sh.net_save_busy || !sh.net_save_paths.is_empty()
-    }) { anyhow::bail!("сетевое сохранение ещё выполняется"); }
+    let dir = save::own_dir(root, profile).join(folder);
     let (w, h) = screenshot_size(game);
     let rgba = renderer.capture(camera, w, h);
     let cam = (camera.pos, camera.yaw.to_radians(), camera.pitch.to_radians());
-    if net && drive.net.as_ref().is_some_and(|role| role.host) {
-        if let Some(sc) = drive.script.as_ref() {
-            let mut sh = sc.shared.borrow_mut();
-            if sh.net_save_busy || !sh.net_save_paths.is_empty() { anyhow::bail!("сетевое сохранение ещё выполняется"); }
-            sh.net_save_paths.push(sim::SaveRequest { dir: dir.clone(), name: name.to_string(), rgba, width: w, height: h, camera: cam, for_load: false });
-            return Ok(dir);
-        }
-    }
     let anims = drive.part_anims(renderer);
     drive.save_game(game, &dir, name, cam, Some((&rgba, w, h)), &anims)?;
     if let Some(sc) = drive.script.as_ref() {
@@ -4057,7 +3350,7 @@ fn save_now(game: &Game, root: &std::path::Path, profile: Option<&str>, net: boo
 }
 
 /// Быстрое сохранение (`QuickSave`) и автосохранение (`AutoSave`): слот папки и имя по оригиналу.
-fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bool, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
+fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, drive: &Drive, renderer: &mut Renderer, camera: &Camera, auto: Option<&str>) {
     // Быстрое сохранение (`IE_IMP_IM_QUICK_SAVE`): только когда скрипты разрешают — иначе сообщение.
     if auto.is_none() {
         if let Some(sc) = drive.script.as_ref() {
@@ -4071,7 +3364,7 @@ fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bo
     }
     let p = profile.unwrap_or("default");
     let (prefix, max, kind) = if auto.is_some() { ("auto_", 1, "AutoSave") } else { ("quick_", 5, "QuickSave") };
-    let folder = save::slot_folder(root, p, prefix, max, net);
+    let folder = save::slot_folder(root, p, prefix, max);
     let level = drive.script.as_ref().map(|sc| {
         let sh = sc.shared.borrow();
         let l = sh.world.level_name.clone();
@@ -4084,7 +3377,7 @@ fn slot_save(game: &Game, root: &std::path::Path, profile: Option<&str>, net: bo
     };
     // `GetQuickSaveName`: номер слота + 1; у автосохранения слот один — без номера.
     let name = if auto.is_some() { format!("{base} {ui_word} ") } else { format!("{base} {ui_word} {}", save::slot_number(&folder, prefix) + 1) };
-    if let Err(e) = save_now(game, root, profile, net, drive, renderer, camera, &folder, &name) {
+    if let Err(e) = save_now(game, root, profile, drive, renderer, camera, &folder, &name) {
         eprintln!("сейв не записан: {e:#}");
     }
 }
@@ -4135,7 +3428,7 @@ fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Gam
     let panel = hud.inventory_open();
     let modal = menu_open || msgbox || panel;
     let mut ask = ImpulseAsk::None;
-    if !((drive.in_cinematic() || drive.cinema_fade_shown()) && !modal) {
+    if !((drive.cinematic_mode() || drive.cinema_fade_shown()) && !modal) {
         if ev.state {
             // Верхнее модальное окно — панель (не окно сообщения и не меню поверх неё).
             let to_panel = !modal || (panel && !msgbox && !menu_open);
@@ -4148,8 +3441,6 @@ fn handle_impulse(ev: input::ImpulseEvent, imp: &mut input::Impulses, game: &Gam
                 "IM_QUICK_SAVE" if !modal => ask = ImpulseAsk::QuickSave,
                 "IM_QUICK_LOAD" if !modal => ask = ImpulseAsk::QuickLoad,
                 "IM_RELOAD_WEAPON" if !modal => drive.reload_weapons(),
-                // Сеть: хост ждёт игроков у выезда — Esc отменяет переезд, а не открывает меню (`drive/netpass.rs`).
-                "IM_MODE_GAME_MENU" if !modal && drive.net_pass_cancel() => {}
                 "IM_MODE_GAME_MENU" if !modal => ask = ImpulseAsk::GameMenu,
                 _ => {}
             }
@@ -4212,31 +3503,6 @@ fn print_difficulty(game: &Game) {
     let d = &game.difficulty;
     let c = d.coeffs();
     println!("сложность: {} ({}), урон врагов по игроку ×{}, задержка прицела врагов {} с", c.name, d.current(), c.enemy_weapon_coeff, c.enemy_shooting_delay);
-}
-
-/// В сцене карты есть игрок, но нет его машины (`mainmenu`): машину заводит стартовый триггер карты
-/// (`CreateVehicleEx` + `g_Player:AddChild`). Пробный прогон первого шага скриптов узнаёт, какую и где, —
-/// с неё бой и начинается, а когда настоящие скрипты заведут её снова, бой возьмёт её себе
-/// (`Drive::spawn_scripted`). Случайности скриптов повторяются от запуска к запуску, поэтому машина та же.
-fn script_player(game: &Game, level: &Level) -> Option<level::PlayerStart> {
-    let map_dir = game.root.join("data/maps").join(&level.name);
-    let world = world::World::load(game, &map_dir, &level.name, level.terrain.world_size());
-    world.player?;
-    let mut script = script::Script::new(&game.root, world, &map_dir).ok()?;
-    let mut inside = std::collections::HashSet::new();
-    script.cinematic(physics::STEP);
-    script.update(physics::STEP, &[], &mut inside);
-    let sh = script.shared.borrow();
-    let e = sh.world.player_vehicle().and_then(|v| sh.world.get(v))?;
-    println!("машина игрока — от скрипта карты: {} у {:.0} {:.0}", e.prototype, e.pos.x, e.pos.z);
-    Some(level::PlayerStart { headlights: false, prototype: e.prototype.clone(), pos: e.pos, rot: e.rot, belong: e.belong, name: e.name.clone(), parts: Vec::new(), health: None, wreck: None, absent: Vec::new(), absent_wheels: Vec::new(), id: Some(e.id), anims: Vec::new(), actions: Default::default(), groups: Vec::new(), durability: Vec::new(), path: None, motion: None })
-}
-
-/// Карта к бою: без машины игрока в сцене она берётся у скриптов карты (`script_player`).
-fn prepare_level(game: &Game, level: &mut Level) {
-    if level.player.is_none() {
-        level.player = script_player(game, level);
-    }
 }
 
 /// Итог скриптов после прогона: что сработало, ошибки, чего не хватило.
@@ -4462,16 +3728,14 @@ fn post_frame(renderer: &mut Renderer, camera: &Camera, drive: Option<&mut Drive
         }
         dead = d.game_over;
         if blur_view && !menu_film && !dead && !d.paused && d.camera_mode != drive::CameraMode::Fly
-            && !d.in_cinematic() && d.in_town.is_none() && !d.modal()
+            && !d.cinematic_mode() && d.in_town.is_none() && !d.modal()
         {
             renderer.driving_velocity = d.physics.car_velocity(&d.player.car);
         }
         asks.append(&mut d.post_asks);
         watch.damage.frame(d.player_hits.iter().map(|h| (h.seq, h.kind, h.damage, h.from.is_some())), &mut asks);
     }
-    // Экран гибели держится, пока игрок мёртв: в одиночной игре меню гибели останавливает мир и новых просьб нет, а в
-    // сетевой мир идёт, и погода по времени суток (`Reload` и своя последовательность) ложилась поверх `Dead` — кадр
-    // выбеливался, съехавшая плёнка уезжала дальше (26.10.2026).
+    // Удерживаем экран гибели до загрузки игры.
     if !dead {
         watch.dead_screen = false;
     } else if watch.dead_screen {

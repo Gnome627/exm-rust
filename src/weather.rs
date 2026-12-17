@@ -7,11 +7,10 @@
 //! выезде из города, а не сами по ходу времени. Солнце — по высотам карты на восход, день и закат
 //! (`SUN_*_ASCENTION`), ночью на горизонте.
 //!
-//! В сети (решение пользователя 27.10.2026, issue #20) время суток у всех игроков сменяется само, как только
+//! При включённой динамической смене время суток меняется, как только
 //! наступит его час по общему игровому времени, и плавно (`fade_day_time`): цвета, солнце, тени и звёзды за
 //! `FADE_SECONDS` переходят от прежних к новым, лайтмап и облака рендер смешивает с прежними с той же долей.
-//! В одиночной — так же при опции «Динамическая смена времени суток» (`Settings::day_cycle`, по умолчанию включена);
-//! выключена — как у оригинала. Фонари в плавной смене зажигаются в её начале, гаснут в конце (`lamps`).
+//! Без неё — при выезде из города. Фонари в плавной смене зажигаются в её начале, гаснут в конце (`lamps`).
 //!
 //! «Постоянная смена времени суток» (issue #72, решение пользователя 03.11.2026; флажок под динамической сменой,
 //! `Settings::day_smooth`) растягивает переход на весь цикл (`set_smooth`): опоры — середины периодов суток, между
@@ -27,7 +26,7 @@
 use crate::combat::Rand;
 use crate::formats::xml;
 use crate::game::Game;
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -57,22 +56,29 @@ pub struct Wind {
     prev: Vec3,
     pub current: Vec3,
     pub delta: Vec3,
+    direction: Vec3,
     vel_timer: f32,
     dir_timer: f32,
 }
 
 impl Wind {
     fn read(el: Option<&xml::Element>) -> Self {
-        let num = |name: &str, d: f32| el.and_then(|e| e.attr_f32(name)).unwrap_or(d);
-        let start = Vec3::new(0.01, 0.0, 0.01);
+        let num = |name: &str, d: f32| el.and_then(|e| e.attr_f32(name)).filter(|v| v.is_finite()).unwrap_or(d);
+        // Первый случайный замер может быть лишь через 100 секунд. До него дует средний
+        // ветер этой погоды. Храним направление и в штиль, чтобы следующий порыв его подхватил.
+        let max = num("windMaxVel", 0.0).max(0.0);
+        let min = num("windMinVel", 0.0).clamp(0.0, max);
+        let direction = Vec3::new(0.01, 0.0, 0.01).normalize();
+        let start = direction * (0.5 * min + 0.5 * max);
         Wind {
-            max: num("windMaxVel", 0.0),
-            min: num("windMinVel", 0.0),
+            max,
+            min,
             change_vel: num("windChangeVelTime", 100_000.0),
             change_dir: num("windChangeDirTime", 100_000.0),
             prev: start,
             current: start,
             delta: Vec3::ZERO,
+            direction,
             vel_timer: 0.0,
             dir_timer: 0.0,
         }
@@ -85,22 +91,38 @@ impl Wind {
         self.prev = self.current;
         self.vel_timer += dt;
         self.dir_timer += dt;
+        let mut speed = self.current.length();
         if self.vel_timer > self.change_vel {
             self.vel_timer -= self.change_vel;
             let r = (10_000 * rand.next() as i32) / 0x8000;
-            let speed = (self.max - self.min) * r as f32 * 0.000_099_999_997 + self.min;
-            self.current = self.current.normalize_or_zero() * speed;
+            speed = (self.max - self.min) * r as f32 * 0.000_099_999_997 + self.min;
         }
         if self.dir_timer > self.change_dir {
             self.dir_timer -= self.change_dir;
             let r = (10_000 * rand.next() as i32) / 0x8000;
             let angle = r as f64 * 0.000_314_159_26_f32 as f64 - 1.570_796_4_f32 as f64;
             let (s, c) = (angle.sin() as f32, angle.cos() as f32);
-            let v = self.current;
-            self.current.x = v.x * c + s * v.z;
-            self.current.z = v.x * -s + c * v.z;
+            let v = self.direction;
+            self.direction = Vec3::new(v.x * c + s * v.z, 0.0, v.x * -s + c * v.z).normalize();
         }
+        self.current = self.direction * speed;
         self.delta = self.current - prev;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Airflow {
+    /// Текущее движение воздуха в метрах в секунду и накопленный перенос в плоскости XZ.
+    pub velocity: Vec2,
+    pub travel: Vec2,
+}
+
+impl Airflow {
+    /// Те же волны порывов в мировых координатах, что двигают траву в `model.wgsl`.
+    pub fn gust_at(self, xz: Vec2) -> f32 {
+        let p = xz - self.travel;
+        0.5 + 0.30 * p.dot(Vec2::new(0.086, 0.061)).sin()
+            + 0.20 * (p.dot(Vec2::new(0.048, -0.095)) + 1.7).sin()
     }
 }
 
@@ -173,6 +195,17 @@ fn vector(el: &xml::Element, name: &str) -> Option<Vec3> {
 }
 
 impl Kind {
+    fn surface_wind(&self) -> Vec2 {
+        if self.wind.max > 0.0 {
+            let v = self.wind.current;
+            return Vec2::new(v.x, v.z).clamp_length_max(22.0);
+        }
+        // В штатных погодах движение воды часто задано при нулевом WindInfo.
+        // Берём направление волн (как у океана) и восстанавливаем умеренный ветер у поверхности.
+        let (sin, cos) = self.water_waves.course.sin_cos();
+        Vec2::new(-sin, -cos) * (30.0 * self.water_waves.speed).min(9.0)
+    }
+
     /// `DefaultInitialize` + `ReadFromXmlNode` своего класса. `rand()` тратится, как в оригинале:
     /// у грозы по два раза при заведении и при чтении.
     fn read(item: &xml::Element, rand: &mut Rand) -> Kind {
@@ -308,7 +341,7 @@ fn temperate_smooth(s: Smooth) -> Vec3 {
     compass_sun(ba + (bb - ba) * s.t, ea + (eb - ea) * s.t)
 }
 
-/// Сколько секунд идёт плавная смена времени суток в сети.
+/// Сколько секунд идёт плавная смена времени суток.
 pub const FADE_SECONDS: f32 = 30.0;
 
 /// Смена погоды (№279): шанс другой погоды на смене времени суток — один из `CHANGE_ODDS`.
@@ -381,6 +414,8 @@ impl Fade {
 
 pub struct Weather {
     pub water_seconds: f32,
+    airflow: Airflow,
+    airflow_prev: Airflow,
     /// Границы суток в секундах (`m_globalTimeParams`).
     times: [f32; 4],
     pub stars: String,
@@ -402,7 +437,7 @@ pub struct Weather {
     pub lightning: Vec<(String, u32)>,
     /// Ширина экрана в точках для столбца молнии (`r_width`).
     pub screen_width: u32,
-    /// Идёт плавная смена времени суток (только в сети).
+    /// Идёт плавная смена времени суток.
     fade: Option<Fade>,
     /// Смена на весь цикл (issue #72): пока она есть, вид — смесь соседних опор, а `fade` не заводится.
     smooth: Option<Smooth>,
@@ -446,7 +481,7 @@ impl Weather {
             return None;
         }
         let current = rand.next() as usize % kinds.len();
-        let mut w = Weather { water_seconds: 0.0, times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, sun_override: false, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false, wet: None };
+        let mut w = Weather { water_seconds: 0.0, airflow: Airflow::default(), airflow_prev: Airflow::default(), times, stars, kinds, current, day_time: NIGHT, colors: [Vec3::splat(255.0); 7], clouds_offset: 0.0, clouds_prev: 0.0, sun, sun_override: false, stale: true, lightning: Vec::new(), screen_width: 1024, fade: None, smooth: None, from_save: false, wet: None };
         w.set_active(current);
         Some(w)
     }
@@ -541,7 +576,7 @@ impl Weather {
         true
     }
 
-    /// Другая погода без сброса перехода (смена погоды, погода хоста у гостя).
+    /// Другая погода без сброса перехода (смена погоды).
     pub fn switch(&mut self, index: usize) {
         if index >= self.kinds.len() || index == self.current {
             return;
@@ -585,7 +620,7 @@ impl Weather {
         }
     }
 
-    /// Сеть: время суток сменилось по игровому времени — сразу и плавно (решение пользователя 27.10.2026, issue #20;
+    /// время суток сменилось по игровому времени — сразу и плавно (решение пользователя 27.10.2026, issue #20;
     /// у оригинала — ступенью при выезде из города). Переход начинается с того, что видно сейчас, даже если прежний
     /// не кончился. Возвращает, сменилось ли время суток.
     pub fn fade_day_time(&mut self, time: [i32; 5]) -> bool {
@@ -619,7 +654,7 @@ impl Weather {
         self.fade.as_ref().map_or(1.0, |f| f.share(self.current))
     }
 
-    /// Исходная пара погоды и времени. У гостя цель перехода может смениться с приходом погоды хоста.
+    /// Исходная пара погоды и времени.
     pub fn fade_from(&self) -> Option<(usize, usize)> {
         self.fade.as_ref().map(|f| (f.kind, f.day_time))
     }
@@ -723,6 +758,14 @@ impl Weather {
         }
     }
 
+    pub fn airflow(&self, alpha: Option<f32>) -> Airflow {
+        let a = alpha.unwrap_or(1.0).clamp(0.0, 1.0);
+        Airflow {
+            velocity: self.airflow_prev.velocity.lerp(self.airflow.velocity, a),
+            travel: self.airflow_prev.travel.lerp(self.airflow.travel, a),
+        }
+    }
+
     /// Кадр (`UpdateWheatherParticles` и `Render` погоды): ветер, молния по часам `now_ms`, цвета,
     /// сдвиг облаков. `dt` — секунды кадра.
     pub fn frame(&mut self, dt: f32, now_ms: i64, rand: &mut Rand) {
@@ -735,6 +778,10 @@ impl Weather {
         let speed = |k: &Kind| k.clouds_speed[day_time];
         let clouds_speed = speed(&self.kinds[from]) + (speed(&self.kinds[self.current]) - speed(&self.kinds[from])) * share;
         self.kinds[shown].wind.update(dt, rand);
+        let target = self.kinds[from].surface_wind().lerp(self.kinds[self.current].surface_wind(), share);
+        self.airflow_prev = self.airflow;
+        self.airflow.velocity = self.airflow.velocity.lerp(target, 1.0 - (-dt * 1.4).exp());
+        self.airflow.travel += self.airflow.velocity * dt;
         if let Some(t) = storm.and_then(|k| self.kinds[k].thunder.as_mut()) {
             if now_ms - t.last > t.timeout as i64 {
                 t.redraw(rand);
@@ -1009,6 +1056,17 @@ impl Weather {
 mod tests {
     use super::*;
 
+    #[test]
+    fn surface_wind_prefers_wind_info_and_uses_waves_in_old_presets() {
+        let preset = |text| Kind::read(&xml::parse(text).unwrap(), &mut Rand::new(1));
+        let nominal = preset(r#"<WeatherItem waterSpeed="0.13" waterCourseAngle="0"/>"#);
+        assert!(nominal.surface_wind().abs_diff_eq(Vec2::new(0.0, -3.9), 1e-5));
+        let calm = preset("<WeatherItem/>");
+        assert_eq!(calm.surface_wind(), Vec2::ZERO);
+        let configured = preset(r#"<WeatherItem waterSpeed="0.13"><WindInfo windMinVel="6" windMaxVel="8"/></WeatherItem>"#);
+        assert!((configured.surface_wind().length() - 7.0).abs() < 1e-5);
+    }
+
     /// Переопределённое солнце (№232): утром на востоке и вечером на западе низко, днём на юге ниже ключей карты по
     /// умолчанию; ночью — на горизонте. В смене на весь цикл азимут идёт только вперёд, под горизонтом высота 0.
     #[test]
@@ -1060,9 +1118,9 @@ mod tests {
         assert!(w.lightmap(&game.root.join("data/maps/r1m1")).is_some());
     }
 
-    /// Сеть: ночь → восход плавно — цвета, солнце и звёзды на полпути на половине `FADE_SECONDS`, потом ровно новые.
+    /// ночь → восход плавно — цвета, солнце и звёзды на полпути на половине `FADE_SECONDS`, потом ровно новые.
     #[test]
-    fn day_time_fades_in_network() {
+    fn day_time_fades() {
         let root = Game::locate(None).expect("папка игры");
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");

@@ -7,10 +7,8 @@
 //! забирает мышь и клавиши, пока открыто. Что сделать игре (новая игра, выход, применить настройки),
 //! меню отдаёт просьбами `Act` (`take_acts`), как оригинал — сообщениями `UM_…` в очередь.
 
-mod avatar;
-mod netplayers;
 
-use super::combo::{Combo, ComboHit};
+use super::combo::Combo;
 use super::msgbox::{MsgBox, MB_OK};
 use super::{text, Rect, Sprite, Ui, Wnd, WS_DISABLE, WS_IS_VISIBLE, WS_NOFRAME};
 use crate::game::Game;
@@ -47,30 +45,6 @@ pub enum Act {
     Save { folder: String, name: String },
     /// Загрузить игру из папки сейва (`LoadWnd::OnLoad`, «Загрузить последнюю»).
     Load(PathBuf),
-    /// «Начать» в окне «Новая игра» в кооперативе: открыть сессию и начать игру (хост — с первой карты, гость — на карте
-    /// хоста). Не вышло — `coop_failed`.
-    Coop(CoopStart),
-    /// Гость отменил подключение (кнопка окна хода подключения).
-    CoopCancel,
-    KickGuest(crate::net::NetId),
-    /// Гость возрождается после гибели (`MULTYPLAYER-TODO.md`, «Респавн»): мир хоста заново, Bug01 и 100 монет.
-    Respawn,
-}
-
-/// Кооператив из окна «Новая игра»: поля проверены (`check_coop`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct CoopStart {
-    pub host: bool,
-    pub nick: String,
-    /// Гость: адрес хоста без порта.
-    pub addr: String,
-    pub port: u16,
-    pub password: String,
-    pub id: String,
-    /// Хост: продолжить сетевое сохранение (`exm_net/host`), пароль — из него.
-    pub resume: bool,
-    /// Аватар (`модель:скин:облик`).
-    pub avatar: String,
 }
 
 /// Строка списка сейвов (`SaveButton`): сейв или «новый сейв» (первая строка окна сохранения).
@@ -112,8 +86,6 @@ enum Top {
     Credits,
     Profiles,
     NewProfile,
-    /// Выбор аватара сетевой игры (`avatar.rs`).
-    Avatar,
 }
 
 /// Страница титров (`CreditsWnd::PageInfo`): текст, кегль, сколько показывать.
@@ -154,14 +126,16 @@ struct Credits {
 /// Вкладки настроек (`OptionsWnd::Tab`).
 /// Строки списков окна видео (список, подпись, рамка) — под опции движка `graphics::CHOICES` по порядку; имена окон —
 /// из разметки оригинала и с опцией не связаны (каждая опция держит прежнее окно, №211 сменил только порядок). Места
-/// Списки теней от облаков, материалов и тумана — копии строки сглаживания (`add_fps_rows`).
-const GFX_SLOTS: [(&str, &str, &str); 11] = [
+/// Дополнительные списки — копии строки сглаживания (`add_fps_rows`).
+const GFX_SLOTS: [(&str, &str, &str); 13] = [
     ("cbShadows", "lblShadows", "emboss_cbShadows"),
     ("cbBlum", "lblBlum", "emboss_cbBlum"),
+    ("cbShadowQuality", "lblShadowQuality", "emboss_cbShadowQuality"),
     ("cbCloudShadows", "lblCloudShadows", "emboss_cbCloudShadows"),
     ("cbVolClouds", "lblVolClouds", "emboss_cbVolClouds"),
     ("cbGrass", "lblGrass", "emboss_cbGrass"),
     ("cbMaterials", "lblMaterials", "emboss_cbMaterials"),
+    ("cbGrassQuality", "lblGrassQuality", "emboss_cbGrassQuality"),
     ("cbWaterQuality", "lblWaterQuality", "emboss_cbWaterQuality"),
     ("cbAntialiasing", "lblAntialiasing", "emboss_cbAntialiasing"),
     ("cbFog", "lblFog", "emboss_cbFog"),
@@ -171,17 +145,17 @@ const GFX_SLOTS: [(&str, &str, &str); 11] = [
 
 /// Строки «флажок + ползунок» вкладки «Графика» (копии строки ограничителя кадров; просьбы пользователя 02.11.2026).
 /// Второе — ключ опции `graphics::CHOICES`, под которой строка стоит (`""` — первой); порядок — как принято в играх
-/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под фильтрацией, Ground Ambient и затенение окружения
+/// (№211): детальные тени (№124, без флажка — `NO_CHECK`) — под качеством теней, Ground Ambient и затенение окружения
 /// (№307) — под объёмными облаками, флажок трассировки — под «Отражениями»,
 /// сумеречные лучи — под «Солнцем». Ограничитель кадров — не здесь, а под разрешением (`SCREEN_ROWS`). Строку «Лужи в
 /// дождь» (№319) пользователь убрал 20.11.2026 — лужи всегда.
-const INLINE_ROWS: [(&str, &str); 8] = [
-    ("ShadowDist", "exm_filtering"),
-    ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
+const INLINE_ROWS: [(&str, &str); 9] = [
+    ("ShadowDist", "exm_shadow_quality"),
+    ("ImprovedWind", "exm_cloud_placement"), ("Ambient", "exm_cloud_placement"), ("Ao", "exm_cloud_placement"),
     ("RayTrace", "exm_reflections"), ("GodRays", "exm_sun_path"),
     ("Halo", "exm_bloom"), ("ChromaticAberration", "exm_bloom"), ("MotionBlur", "exm_bloom"),
 ];
-const CHECK_ROWS: [&str; 10] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace", "Halo", "ChromaticAberration", "MotionBlur"];
+const CHECK_ROWS: [&str; 11] = ["Ambient", "Ao", "GodRays", "ShadowDist", "FpsLimit", "FpsBg", "RayTrace", "Halo", "ChromaticAberration", "MotionBlur", "ImprovedWind"];
 /// Строки под разрешением сверху вниз (№146, просьба пользователя 04.11.2026): полный экран, вертикальная
 /// синхронизация (флажок), ограничитель и «В фоне» (строки `CHECK_ROWS`); яркость и опции — под ними.
 const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
@@ -189,7 +163,7 @@ const SCREEN_ROWS: [&str; 4] = ["FullScreen", "VSync", "FpsLimit", "FpsBg"];
 /// уступают флажку, и ползунок был короче на его ширину — пользователь 20.11.2026).
 const NO_CHECK: [&str; 1] = ["ShadowDist"];
 /// Строки `CHECK_ROWS` с одним флажком.
-const NO_SLIDER: [&str; 3] = ["RayTrace", "Halo", "ChromaticAberration"];
+const NO_SLIDER: [&str; 4] = ["RayTrace", "Halo", "ChromaticAberration", "ImprovedWind"];
 
 /// Строки опций сверху вниз: `Ok` — номер опции `graphics::CHOICES`, `Err` — строка `INLINE_ROWS`.
 fn gfx_order() -> Vec<Result<usize, &'static str>> {
@@ -394,13 +368,6 @@ impl MenuItem {
     }
 }
 
-/// Пункт меню гибели гостя сетевой игры и сколько секунд он неактивен с открытия меню гибели (решение пользователя
-/// 26.10.2026: 45 с).
-const RESPAWN: &str = "menu.respawn";
-const RESPAWN_WAIT: f32 = 45.0;
-/// Пометка сетевых сохранений в окнах сохранения и загрузки хоста (решение пользователя 27.10.2026).
-const NET_MARK: &str = "menu.net_mark";
-
 /// Дерево меню в игре (`CreateGameMenuWnd`).
 fn game_menu_tree() -> MenuItem {
     let mut root = MenuItem::new("main", 101, Ctrl::Button);
@@ -420,10 +387,6 @@ fn game_menu_tree() -> MenuItem {
     for (name, id) in [("Load Last Game", 105), ("Load Game", 104), ("Start Game From Begin", 110), ("Quit to Main Menu", 106), ("Quit to Windows", 107)] {
         death.children.push(MenuItem::new(name, id, Ctrl::Button));
     }
-    // Сетевая игра, гость: «Возродиться» (своё, у оригинала нет; подпись — сама строка, строки в данных игры нет).
-    let mut respawn = MenuItem::new(RESPAWN, 111, Ctrl::Button);
-    respawn.visible = false;
-    death.children.insert(3, respawn);
     root.children.push(death);
     root
 }
@@ -471,10 +434,6 @@ enum Ask {
     Overwrite { folder: String, name: String },
     /// «Выбранная игра будет удалена. Продолжить?» (`SaveGameDeleteWarning`).
     DeleteSave(crate::save::SaveInfo),
-    /// Ход подключения к сетевой игре: кнопка — отменить.
-    CoopWait,
-    /// «Возродиться? Все ресурсы будут потеряны».
-    Respawn,
 }
 
 /// Куда шли, когда спросили о раскладке.
@@ -502,46 +461,6 @@ struct Options {
     /// окон строк без прокрутки.
     video_bar: super::scroll::ScrollBar,
     video_base: HashMap<usize, f32>,
-}
-
-/// Режим новой игры в окне «Новая игра»: строки списка `cbGameMode`.
-const GAME_MODES: [&str; 3] = ["newgame.single", "newgame.host", "newgame.join"];
-
-/// Поля кооператива окна «Новая игра» (`MULTYPLAYER-TODO.md`, «Сессия и подключение»): подпись, значение по умолчанию и
-/// в каких режимах поле включено (бит на строку `GAME_MODES`).
-const COOP_FIELDS: [(&str, &str, u8); 5] = [
-    ("newgame.nick", "", 0b110),
-    ("newgame.addr", "", 0b100),
-    ("newgame.port", "27500", 0b110),
-    ("newgame.password", "", 0b110),
-    ("newgame.id", "", 0b100),
-];
-
-/// Окно «Новая игра» движка (решение пользователя 26.10.2026): оригинальное `RequestDifficultyWnd` шире, с «Отменой»
-/// (у оригинала открытое окно не закрыть ничем, кроме «Выбрать») и выбором режима; ниже — поля кооператива, в одиночной
-/// игре спрятанные, а рамка ужата (пользователь 03.11.2026). Достраивается кодом (`build_new_game`) из образцов других окон игры.
-struct NewGameForm {
-    mode: Option<usize>,
-    /// Поля ввода по `COOP_FIELDS` и подписи: подпись, чьё включение она повторяет, обычный цвет, цвет выключенной.
-    fields: [Option<usize>; 5],
-    labels: Vec<(usize, Option<usize>, u32, u32)>,
-    /// Флажок «впервые» у идентификатора (`MULTYPLAYER-TODO.md`: новый игрок получает id сам) и его подпись.
-    first: Option<usize>,
-    start: Option<usize>,
-    /// Флажок хоста «продолжить» сетевое сохранение.
-    resume: Option<usize>,
-    /// Кнопка «Аватар» (окно выбора; подпись — модель).
-    avatar_btn: Option<usize>,
-    /// Черта образца, вынутая из окна (пользователь 04.11.2026): по ней черты рисует окно аватара.
-    separator: Option<usize>,
-    /// Раскладка по режиму (`layout_new_game`): окно, рамка и её место со всеми строками, строки кооператива (в одиночной
-    /// игре вынуты из окна), окна выше и ниже них с местами со всеми строками, высота строк кооператива.
-    parent: usize,
-    frame: (usize, Rect),
-    coop: Vec<usize>,
-    above: Vec<(usize, Rect)>,
-    below: Vec<(usize, Rect)>,
-    cut: f32,
 }
 
 /// `WS_EDIT_QUICK_ERASE_ON_ACTIVATION`: при активации поле выделяет текст, первая буква его заменяет.
@@ -606,15 +525,6 @@ pub struct Menu {
     pub has_screenshot: bool,
     /// Скрипты разрешают сохраняться (`IsSaveAllowed`): иначе «Сохранить» выключено.
     pub save_allowed: bool,
-    /// Сетевая игра, и мы не хост: сохранять и загружать может только хост (`MULTYPLAYER-TODO.md`, «Сохранения»,
-    /// решение пользователя 26.10.2026) — «Сохранить» и «Загрузить» выключены.
-    pub net_guest: bool,
-    /// Сетевая игра, мы хост: окна сохранения и загрузки — со списком сетевых сохранений (`exm_net/saves`), «Загрузить
-    /// последнюю» берёт и сетевое сохранение (`exm_net/host`), если оно свежее.
-    pub net_host: bool,
-    /// Гость: когда (время меню) можно возродиться (`RESPAWN_WAIT` с открытия меню гибели) и какой остаток показан.
-    respawn_at: Option<f32>,
-    respawn_shown: i32,
     /// Окна снимка окон сохранения и загрузки.
     shots: [Option<usize>; 2],
     /// Окна профилей (`ChangeProfileWnd`, `NewProfileWnd`) и выбранный профиль.
@@ -626,22 +536,12 @@ pub struct Menu {
     pub profile: Option<String>,
     /// Время меню (секунды настоящего времени, `GetCurTimeUnscaled`), его двигает `frame`.
     clock: f32,
-    new_game: Option<NewGameForm>,
     /// Поле ввода, в которое идут буквы, когда в окне их несколько (щелчок, Tab).
     edit_focus: Option<usize>,
-    /// Последний показанный ход подключения гостя.
-    coop_status: Option<String>,
-    /// Окно выбора аватара и портреты игроков в меню паузы (`avatar.rs`).
-    avatar: Option<avatar::AvatarWnd>,
-    portraits: Vec<super::model::ModelWnd>,
     /// Частота монитора — предел ползунков ограничителя кадров (`set_refresh_rate`).
     refresh_hz: u32,
     /// Устройства вывода звука в списке вкладки «Звук» (№322), без строки «системное»; спрашиваются при её показе.
     audio_devices: Vec<String>,
-    /// Сетевая игра: игроки для меню паузы — ник, идентификатор, на связи ли (`set_net_players`).
-    net_players: Vec<(String, String, bool, String)>,
-    /// Окно игроков слева от меню паузы (`netplayers.rs`).
-    net: netplayers::NetPlayersWnd,
 }
 
 /// Пустое окно класса `class` (`Wnd::Create`).
@@ -723,7 +623,6 @@ impl Menu {
         gm.parent = None;
         let game_wnd = ui.wnds.len();
         ui.wnds.push(gm);
-        let net = netplayers::NetPlayersWnd::new(&mut ui);
         // Ползунки (`TEX_SLIDER_*` из схемы).
         let schema = crate::formats::xml::load(&game.root.join("data/if/frames/uiSchema2.xml")).ok().and_then(|r| r.child("schema").cloned());
         let tex = |k: &str| schema.as_ref().and_then(|s| s.attr(k)).and_then(|p| super::game_path(game, p));
@@ -774,23 +673,13 @@ impl Menu {
             place: (String::new(), 0),
             has_screenshot: false,
             save_allowed: true,
-            net_guest: false,
-            net_host: false,
-            respawn_at: None,
-            respawn_shown: -1,
             shots: [None; 2],
             profiles_wnd: None,
             new_profile_wnd: None,
             new_profile_wnds: [None; 2],
             profile: crate::settings::current_profile(game),
             clock: 0.0,
-            new_game: None,
             edit_focus: None,
-            coop_status: None,
-            net_players: Vec::new(),
-            net,
-            avatar: None,
-            portraits: Vec::new(),
             refresh_hz: 144,
             audio_devices: Vec::new(),
         };
@@ -827,10 +716,8 @@ impl Menu {
         // `RequestDifficultyWnd::GameDataSetup`: список уровней.
         menu.difficulty = difficulty.and_then(|d| Some((d, menu.ui.find(d, "cbDifficultyLevels")?)));
         if let Some((d, _)) = menu.difficulty {
-            let edit = new_profile_wnd.and_then(|w| menu.ui.find(w, "editName"));
-            let check = pages[2].and_then(|p| menu.ui.find(p, "checkMouseFlipY"));
             let label = pages[3].and_then(|p| menu.ui.find(p, "lblGameDifficulty"));
-            menu.build_new_game(game, d, edit, check, label);
+            menu.build_new_game(game, d, label);
         }
         // Настройки: вкладки и раскладка клавиш внутри «Управления» (`ControlOptionsWnd::GameDataSetup`).
         if let Some(o) = options {
@@ -916,7 +803,6 @@ impl Menu {
                 }
             }
         }
-        menu.build_avatar(game);
         // Сохранений нет: «Загрузить» и «Удалить» выключены (`OnSaveSelectionChange` без выбора).
         for (w, name) in [(menu.load, "btnLoad"), (menu.save, "btnDelete")] {
             if let Some(b) = w.and_then(|w| menu.ui.find(w, name)) {
@@ -962,7 +848,6 @@ impl Menu {
             Top::Load => self.load,
             Top::Credits => self.credits.as_ref().map(|c| c.wnd),
             Top::Profiles => self.profiles_wnd,
-            Top::Avatar => self.avatar.as_ref().map(|a| a.wnd),
             Top::NewProfile => self.new_profile_wnd,
         }
     }
@@ -981,9 +866,6 @@ impl Menu {
     fn hide(&mut self, top: Top) {
         if let Some(w) = self.wnd_of(top) {
             self.ui.detach(w);
-        }
-        if top == Top::Game {
-            self.ui.detach(self.net.wnd);
         }
         // `CreditsWnd::OnAfterRemoveFromWndStation` → `StopAllSoundsAndMusic`: музыка — снова игры.
         if top == Top::Credits && self.shown.contains(&Top::Credits) {
@@ -1040,7 +922,6 @@ impl Menu {
 
     /// Новая игра началась: окна меню закрыты.
     pub fn start_game(&mut self) {
-        self.coop_status = None;
         self.in_game = true;
         self.close_all();
     }
@@ -1061,30 +942,20 @@ impl Menu {
             return;
         }
         // «Сохранить» выключено, пока скрипты не разрешают (`IsSaveAllowed`, `SetMenuLevel`).
-        let (allowed, guest) = (self.save_allowed, self.net_guest);
+        let allowed = self.save_allowed;
         for c in self.tree.at_mut(&path).children.iter_mut() {
             match c.name {
-                "SaveGame" => c.disabled = !allowed || guest,
-                "Load Game" | "Load Last Game" => c.disabled = guest,
+                "SaveGame" => c.disabled = !allowed,
                 _ => {}
             }
         }
         // У гибели «Загрузить» видны, только если есть сохранения; «Начать сначала» — всегда.
         if level == "DeathMenu" {
-            let has_saves = if self.net_host { crate::netsave::latest(&self.root_dir).is_some() } else { self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p, false).is_empty()) };
-            self.respawn_at = self.net_guest.then_some(self.clock + RESPAWN_WAIT);
-            self.respawn_shown = -1;
+            let has_saves = self.profile.as_ref().is_some_and(|p| !crate::save::list(game, &self.root_dir, p).is_empty());
             let death = self.tree.at_mut(&path);
-            // Гость сетевой игры: загрузок и «Начать сначала» нет — «Возродиться» и выход (`MULTYPLAYER-TODO.md`, «Респавн»).
-            let guest = self.net_guest;
             for c in &mut death.children {
                 match c.name {
-                    "Load Game" | "Load Last Game" => c.visible = has_saves && !guest,
-                    "Start Game From Begin" => c.visible = !guest,
-                    RESPAWN => {
-                        c.visible = guest;
-                        c.disabled = guest;
-                    }
+                    "Load Game" | "Load Last Game" => c.visible = has_saves,
                     _ => {}
                 }
             }
@@ -1099,9 +970,7 @@ impl Menu {
             Top::Game => self.layout_game_menu(game),
             Top::Difficulty => {
                 self.fill_difficulty();
-                self.fill_new_game();
             }
-            Top::Avatar => self.avatar_fill(),
             Top::Options => {
                 let last = self.options.as_ref().map_or(0, |o| o.last);
                 self.set_tab(Some(last));
@@ -1159,7 +1028,6 @@ impl Menu {
     /// `GameMenuWnd::RecalcLayout`: окно заново из пунктов текущего уровня.
     fn layout_game_menu(&mut self, game: &Game) {
         let gm = self.game_wnd;
-        self.portraits.clear();
         for c in self.ui.wnds[gm].children.clone() {
             self.widgets.remove(&c);
             self.ui.detach(c);
@@ -1181,10 +1049,6 @@ impl Menu {
             let (mut x0, mut w, mut h) = (base_x, base_w, crate::ui::layout::get().game_menu_item_h);
             let caption = match item.name {
                 "" => String::new(),
-                RESPAWN => match self.respawn_at {
-                    Some(t) => trf("menu.respawn_in", &[("s", &((t - self.clock).ceil().max(1.0) as i32))]),
-                    None => tr("menu.respawn").to_string(),
-                },
                 n => self.ui.string(n),
             };
             match item.ctrl {
@@ -1261,7 +1125,6 @@ impl Menu {
         let (sw, sh) = crate::ui::layout::space();
         b.x = (sw - b.w) * 0.5;
         b.y = (sh - b.h) * 0.5;
-        self.layout_net_players();
         let _ = game;
     }
 
@@ -1438,7 +1301,7 @@ impl Menu {
     fn add_fps_rows(&mut self, video: usize, game_page: usize) {
         let src = |m: &Self, page: usize, name: &str| m.ui.find(page, name);
         let [c, p, s, n] = self.slider_row_places(video, "btnGammaPrev", "sliderGamma", "btnGammaNext");
-        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing")), ("Halo", tr("gfx.halo")), ("ChromaticAberration", tr("gfx.chromatic_aberration")), ("MotionBlur", tr("gfx.motion_blur"))] {
+        for (row, label) in [("Ambient", tr("gfx.ambient")), ("Ao", tr("gfx.ambient_occlusion")), ("GodRays", tr("gfx.god_rays")), ("ShadowDist", tr("gfx.shadow_dist")), ("FpsLimit", tr("gfx.fps_limit")), ("FpsBg", tr("gfx.fps_bg")), ("RayTrace", tr("gfx.ray_tracing")), ("Halo", tr("gfx.halo")), ("ChromaticAberration", tr("gfx.chromatic_aberration")), ("MotionBlur", tr("gfx.motion_blur")), ("ImprovedWind", tr("gfx.improved_wind"))] {
             // Как в `gameoptionswnd.xml` и `add_day_cycle_row`: первый ребёнок рисуется сверху.
             // Тиснение должно оставаться под флажком, иначе закрывает его светлым квадратом (№79).
             let parts = [
@@ -1469,7 +1332,7 @@ impl Menu {
             }
         }
         // Дополнительные списки: копии строки сглаживания, место ставит `update_page`.
-        for slot in ["Fog", "CloudShadows", "VolClouds", "Materials"] {
+        for slot in ["ShadowQuality", "Fog", "CloudShadows", "VolClouds", "Materials", "GrassQuality"] {
             for from in ["cbAntialiasing", "emboss_cbAntialiasing", "lblAntialiasing"] {
                 let Some(s) = src(self, video, from) else { continue };
                 let mut wnd = self.ui.wnds[s].clone();
@@ -1658,6 +1521,7 @@ impl Menu {
         self.set_check(self.page_child(0, "checkHalo"), g.halo);
         self.set_check(self.page_child(0, "checkChromaticAberration"), g.chromatic_aberration);
         self.set_check(self.page_child(0, "checkVolClouds"), g.vol_clouds);
+        self.set_check(self.page_child(0, "checkImprovedWind"), g.improved_wind);
         for (name, enabled) in [
             ("checkRayTrace", ray_supported),
             ("cbVolClouds", g.vol_clouds),
@@ -2237,8 +2101,6 @@ impl Menu {
         m.close(&mut self.ui);
         match ask {
             Ask::Info => {}
-            Ask::CoopWait => self.acts.push(Act::CoopCancel),
-            Ask::Respawn if r == 1 => self.acts.push(Act::Respawn),
             Ask::Quit if r == 1 => self.acts.push(Act::Quit),
             Ask::QuitToMain if r == 1 => {
                 self.close_all();
@@ -2310,7 +2172,7 @@ impl Menu {
                 }
             }
         }
-        self.net_hit(x, y).or_else(|| self.hit_in(top, x, y))
+        self.hit_in(top, x, y)
     }
 
     fn hit_in(&self, id: usize, x: f32, y: f32) -> Option<usize> {
@@ -2322,7 +2184,7 @@ impl Menu {
         }
         // Прокручиваемый список рисует строки только в своих границах (`ScrollWnd`): строки, уехавшие за край, мышь не
         // ловят — иначе скрытая строка раскладки под ползунком чувствительности забирала щелчок.
-        let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id) || self.net_clips(id);
+        let clipped = Some(id) == self.bind_list() || self.top().and_then(|t| self.ls_list(t)).is_some_and(|l| l.wnd == id);
         if clipped && !inside(&r, x, y) {
             return None;
         }
@@ -2364,7 +2226,7 @@ impl Menu {
             self.process_binding(game, btn, vec![key.to_string()]);
             return;
         }
-        if self.video_mouse(x, y, action, steps) || self.net_mouse(x, y, action, steps) {
+        if self.video_mouse(x, y, action, steps) {
             return;
         }
         if action == "down" && self.scroll_press(x, y) {
@@ -2564,8 +2426,6 @@ impl Menu {
             "checkWeatherChange" => self.settings.weather_change = on,
             "checkDeform" => self.settings.deform = on,
             "checkGearSound" => self.settings.gear_sound = on,
-            "checkCoopTeleport" => self.settings.coop_teleport = on,
-            "checkCoopTriggers" => self.settings.coop_triggers = on,
             "checkFpsLimit" => {
                 self.settings.graphics.fps_on = on;
                 self.update_fps_rows();
@@ -2581,6 +2441,7 @@ impl Menu {
             "checkChromaticAberration" => self.settings.graphics.chromatic_aberration = on,
             "checkMotionBlur" => self.settings.graphics.motion_blur = on,
             "checkAo" => self.settings.graphics.ao = on,
+            "checkImprovedWind" => self.settings.graphics.improved_wind = on,
             "checkSun" => self.settings.graphics.sun = on,
             "checkVolClouds" => {
                 self.settings.graphics.vol_clouds = on;
@@ -2597,7 +2458,6 @@ impl Menu {
                 self.save_settings();
                 return self.acts.push(Act::Video);
             }
-            "checkCoopFirst" | "checkCoopResume" => return self.update_new_game(),
             _ => return,
         }
         self.acts.push(Act::Settings);
@@ -2614,14 +2474,12 @@ impl Menu {
                 self.settings.gravity = if i == 1 { crate::physics::Gravity::Original } else { crate::physics::Gravity::ComRem };
                 self.acts.push(Act::Settings);
             }
-            "cbGameMode" => self.update_new_game(),
             // Сразу, как разрешение: звук переходит на устройство в `Audio::apply_volumes` (№322).
             "cbAudioDevice" => {
                 self.settings.audio_device = if i == 0 { String::new() } else { self.audio_devices.get(i - 1).cloned().unwrap_or_default() };
                 self.save_settings();
                 self.acts.push(Act::Settings);
             }
-            "cbAvatarModel" => self.avatar_pick(i),
             "cbResolution" => {
                 let mut modes = self.modes.clone();
                 if !modes.contains(&(self.settings.width, self.settings.height)) {
@@ -2655,16 +2513,10 @@ impl Menu {
         let item_id = self.widgets[&id].id;
         match self.top() {
             Some(Top::Main) => self.main_click(game, &name),
-            Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(game, true),
-            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(game, false),
-            Some(Top::Difficulty) if name == "btnAvatar" => self.show(game, Top::Avatar),
-            Some(Top::Avatar) => self.avatar_click(&name),
+            Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(true),
+            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(false),
             Some(Top::Game) => {
-                if let Some(guest) = self.net.kick_buttons.get(&id) {
-                    self.acts.push(Act::KickGuest(*guest));
-                } else {
                     self.game_click(game, id, item_id);
-                }
             }
             Some(Top::Options) => self.options_click(game, &name),
             Some(t @ (Top::Save | Top::Load)) => match name.as_str() {
@@ -2716,9 +2568,9 @@ impl Menu {
     }
 
     /// `SaveList::CreateItems`: у окна сохранения первая строка — новый сейв (имя карты, время сейчас),
-    /// дальше сейвы профиля по выбранному порядку; выбрана первая. У хоста сетевой игры — только сетевые сохранения.
+    /// дальше сейвы профиля по выбранному порядку; выбрана первая.
     fn refresh_saves(&mut self, game: &Game, top: Top) {
-        let saves = self.profile.as_ref().map_or(Vec::new(), |p| crate::save::list(game, &self.root_dir, p, self.net_host));
+        let saves = self.profile.as_ref().map_or(Vec::new(), |p| crate::save::list(game, &self.root_dir, p));
         let when = |t: std::time::SystemTime| local_time(t);
         let mut rows: Vec<SaveRow> = saves.into_iter().map(|si| SaveRow { name: si.name.clone(), when: when(si.modified), level: si.level.clone(), time: si.time, info: Some(si) }).collect();
         let (by_name, inc) = self.sort;
@@ -2849,7 +2701,7 @@ impl Menu {
                 self.ask(game, &text, 2, Ask::Overwrite { folder: si.folder, name });
             }
             None => {
-                let folder = crate::save::new_folder(&self.root_dir, &profile, self.net_host);
+                let folder = crate::save::new_folder(&self.root_dir, &profile);
                 self.finish_save(folder, name);
             }
         }
@@ -2930,8 +2782,7 @@ impl Menu {
             } else {
                 l.colors.1
             };
-            // Список хоста сетевой игры — сетевые сохранения: помечены, чтобы не путать с одиночными.
-            let name = if self.net_host { format!("{}{}", tr(NET_MARK), row.name) } else { row.name.clone() };
+            let name = row.name.clone();
             for (pat, text) in [(&l.name, &name), (&l.time, &row.when)] {
                 let mut w = pat.clone();
                 w.caption = text.clone();
@@ -3216,16 +3067,8 @@ impl Menu {
     }
 
     /// Окно сложности закрылось (`CloseModal`): уровень применяется при любом закрытии
-    /// (`OnBeforeRemoveFromWndStation` → `ApplyDifficultyLevel`), а новая игра — только по «Выбрать». В кооперативе
-    /// сперва проверяются поля: с ошибкой окно остаётся открытым. Режим и поля запоминаются в профиле при любом закрытии.
-    fn close_difficulty(&mut self, game: &Game, chose: bool) {
-        let coop = match (chose, self.new_game_mode()) {
-            (true, m) if m != 0 => match self.check_coop() {
-                Ok(c) => Some(c),
-                Err(e) => return self.ask(game, &e, MB_OK, Ask::Info),
-            },
-            _ => None,
-        };
+    /// (`OnBeforeRemoveFromWndStation` → `ApplyDifficultyLevel`), а новая игра — только по «Выбрать».
+    fn close_difficulty(&mut self, chose: bool) {
         if let Some((_, cb)) = self.difficulty {
             if let Some(Widget { kind: Kind::Combo(c), .. }) = self.widgets.get(&cb) {
                 if !c.items.is_empty() {
@@ -3234,135 +3077,14 @@ impl Menu {
                 }
             }
         }
-        self.store_new_game();
         self.save_settings();
         self.hide(Top::Difficulty);
-        match coop {
-            Some(c) => self.acts.push(Act::Coop(c)),
-            None if chose => self.acts.push(Act::NewGame),
-            None => {}
+        if chose {
+            self.acts.push(Act::NewGame);
         }
     }
 
-    /// Окно «Новая игра» по профилю (`Settings::coop_mode`, `coop`): режим, поля; ник по умолчанию — имя профиля,
-    /// порт — 27500; «впервые» стоит, пока идентификатора нет.
-    fn fill_new_game(&mut self) {
-        let Some(f) = self.new_game.as_ref() else { return };
-        let (mode, fields, first) = (f.mode, f.fields, f.first);
-        let saved = self.settings.coop.clone();
-        let sel = self.settings.coop_mode.min(GAME_MODES.len() - 1);
-        self.set_combo(mode, GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), sel);
-        for (i, (_, default, _)) in COOP_FIELDS.iter().enumerate() {
-            let value = match (saved[i].trim(), i) {
-                ("", 0) => self.profile.clone().unwrap_or_default(),
-                ("", _) => default.to_string(),
-                (v, _) => v.to_string(),
-            };
-            self.set_edit(fields[i], value);
-        }
-        if let Some(Widget { kind: Kind::Check(c), .. }) = first.and_then(|c| self.widgets.get_mut(&c)) {
-            *c = saved[4].trim().is_empty();
-        }
-        self.edit_focus = None;
-        self.update_new_game();
-    }
-
-    /// Режим и поля окна «Новая игра» — в настройки профиля (записывает вызывающий).
-    fn store_new_game(&mut self) {
-        let Some(f) = self.new_game.as_ref() else { return };
-        let fields = f.fields;
-        self.settings.coop_mode = self.new_game_mode();
-        for (i, id) in fields.iter().enumerate() {
-            if id.is_some() {
-                self.settings.coop[i] = self.edit_text(*id).trim().to_string();
-            }
-        }
-    }
-
-    /// Поля кооператива — в `CoopStart` или текст ошибки. Присоединяющийся «впервые» получает идентификатор здесь: он
-    /// встаёт в поле, флажок снимается, и в профиль он уйдёт вместе с полями (`MULTYPLAYER-TODO.md`: ~4 символа).
-    fn check_coop(&mut self) -> Result<CoopStart, String> {
-        let host = self.new_game_mode() == 1;
-        let Some(f) = self.new_game.as_ref() else { return Err("Нет окна «Новая игра»".into()) };
-        let (fields, first_box, resume_box) = (f.fields, f.first, f.resume);
-        let text = |m: &Menu, i: usize| m.edit_text(fields[i]).trim().to_string();
-        let nick = crate::net::clean_nick(&text(self, 0));
-        if nick.is_empty() {
-            return Err(tr("newgame.err_nick").into());
-        }
-        let addr = text(self, 1);
-        if !host && addr.is_empty() {
-            return Err(tr("newgame.err_addr").into());
-        }
-        let port = match text(self, 2).parse::<u16>() {
-            Ok(p) if p > 0 => p,
-            _ => return Err(tr("newgame.err_port").into()),
-        };
-        let resume = host && resume_box.is_some_and(|c| self.ui.wnds[c].style & WS_DISABLE == 0 && matches!(self.widgets.get(&c).map(|w| &w.kind), Some(Kind::Check(true))));
-        let password = text(self, 3);
-        if password.is_empty() && !resume {
-            return Err(tr(if host { "newgame.err_host_password" } else { "newgame.err_password" }).into());
-        }
-        let first = first_box.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
-        let mut id = text(self, 4).to_ascii_uppercase();
-        // Хост — тоже со своим постоянным идентификатором: поле у него выключено, берётся сохранённый или новый.
-        if first || id.is_empty() {
-            if !host && !first {
-                return Err(tr("newgame.err_no_id").into());
-            }
-            if first || crate::net::NetId::parse(&id).is_none() {
-                id = crate::net::NetId::random().as_str().to_string();
-            }
-        }
-        if crate::net::NetId::parse(&id).is_none() {
-            return Err(tr("newgame.err_id").into());
-        }
-        self.set_edit(fields[4], id.clone());
-        if let Some(Widget { kind: Kind::Check(c), .. }) = first_box.and_then(|c| self.widgets.get_mut(&c)) {
-            *c = false;
-        }
-        let avatar = self.profile_avatar().text();
-        Ok(CoopStart { host, nick, addr, port, password, id, resume, avatar })
-    }
-
-    /// Ход подключения гостя («Подключение к хосту…», «Загрузка мира хоста: 45%»): окно сообщения с кнопкой — отменить.
-    pub fn coop_progress(&mut self, game: &Game, text: &str) {
-        self.coop_status = Some(text.to_string());
-        // Окно сообщения переносит само, `\n` не понимает.
-        let text = trf("newgame.wait_cancel", &[("text", &text)]);
-        match self.msgbox.as_ref() {
-            Some((m, Ask::CoopWait)) => m.set_text(&mut self.ui, &text),
-            _ => self.ask(game, &text, MB_OK, Ask::CoopWait),
-        }
-    }
-
-    /// Игроки сетевой игры для меню паузы; изменился список, а меню открыто — разложить заново.
-    pub fn set_net_players(&mut self, game: &Game, list: Vec<(String, String, bool, String)>) {
-        if list == self.net_players {
-            return;
-        }
-        self.net_players = list;        if self.top() == Some(Top::Game) {
-            self.layout_game_menu(game);
-        }
-    }
-
-    /// Последний показанный ход подключения.
-    pub fn coop_status(&self) -> Option<&str> {
-        self.coop_status.as_deref()
-    }
-
-    /// Сессия не открылась (порт занят, хост отказал или молчит): снова главное меню и окно «Новая игра» с текстом.
-    pub fn coop_failed(&mut self, game: &Game, text: &str) {
-        self.coop_status = None;
-        self.open_main(game);
-        self.show(game, Top::Difficulty);
-        self.ask(game, text, MB_OK, Ask::Info);
-    }
-
-    /// Окно «Новая игра» (`NewGameForm`): рамка оригинала раздвигается вокруг той же середины, сложность и режим —
-    /// строками «подпись — список», ниже поля кооператива, внизу «Начать» и «Отмена». Образцы: поле — `editName` окна
-    /// нового профиля, флажок — `checkMouseFlipY` «Управления», подпись — `lblGameDifficulty` вкладки «Игра».
-    fn build_new_game(&mut self, game: &Game, d: usize, edit: Option<usize>, check: Option<usize>, label: Option<usize>) {
+    fn build_new_game(&mut self, game: &Game, d: usize, label: Option<usize>) {
         let find = |m: &Menu, n: &str| m.ui.find(d, n);
         let (Some(frame), Some(cb), Some(btn)) = (find(self, "wndMainFrame"), find(self, "cbDifficultyLevels"), find(self, "btnChose")) else { return };
         // Своё окно (у оригинала нет): числа — в единицах HD CR, в интерфейсе оригинала ужаты (#96).
@@ -3373,105 +3095,35 @@ impl Menu {
         let ROW: f32 = sc(58.0);
         #[allow(non_snake_case)]
         let FIELD_W: f32 = sc(334.0);
-        // Строки: сложность, режим, поля кооператива, сетевое сохранение хоста, аватар.
-        let rows = 2 + COOP_FIELDS.len() + 2;
-        let h = sc(120.0) + rows as f32 * ROW + sc(74.0) + sc(31.0);
+        let h = sc(120.0) + ROW + sc(74.0) + sc(31.0);
         let f = self.ui.wnds[frame].bounds;
         let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
         let (x0, y0) = ((cx - W * 0.5).round(), (cy - h * 0.5).round());
         let (left, inner) = (x0 + sc(50.0), W - sc(100.0));
         let field_x = left + inner - FIELD_W;
-        let row_y = |i: usize| y0 + sc(120.0) + i as f32 * ROW;
+        let row_y = y0 + sc(120.0);
         self.ui.wnds[frame].bounds = Rect::new(x0, y0, W, h);
         if let Some(l) = find(self, "lbl") {
             self.ui.wnds[l].bounds = Rect::new(left, y0 + sc(32.0), inner, sc(70.0));
             self.ui.wnds[l].caption = tr("newgame.title").into();
         }
         // Черты образца над строками и над кнопками в этом окне лишние (пользователь 04.11.2026) — вынуты из окна.
-        // Первая — образец черты окна аватара (`build_avatar`).
-        let sep_y = row_y(rows) + sc(6.0);
+        let sep_y = row_y + ROW + sc(6.0);
         let separator = find(self, "wndSeparator1");
         for s in [separator, find(self, "wndSeparator2")].into_iter().flatten() {
             self.ui.detach(s);
         }
-        // Подписи строк — по образцу, прижаты вправо к своему полю.
-        let mut labels = Vec::new();
-        let mut add_label = |m: &mut Menu, text: &str, r: Rect, format: i32, of: Option<usize>| -> Option<usize> {
-            let mut w = m.ui.wnds[label?].clone();
+        if let Some(label) = label {
+            let mut w = self.ui.wnds[label].clone();
             w.children.clear();
-            (w.name, w.caption, w.bounds, w.format) = (String::new(), text.into(), r, format);
-            let disabled = w.attr("textColorDisabled").and_then(|c| u32::from_str_radix(c.trim(), 16).ok()).unwrap_or(0xFF7F_7F7F);
-            let color = w.text_color;
-            let id = m.ui.add(w, d);
-            labels.push((id, of, color, disabled));
-            Some(id)
-        };
-        // У списка подпись выбранного — верхние `selTextFixedHeight` (36) окна, у поля — всё окно.
-        let label_rect = |y: f32| Rect::new(left, y, field_x - left - sc(16.0), sc(51.0));
-        let combo_label = |y: f32| Rect::new(left, y, field_x - left - sc(16.0), sc(36.0));
-        let difficulty = self.ui.string("GameDifficulty");
-        add_label(self, &difficulty, combo_label(row_y(0)), text::TF_RIGHT, None);
-        self.ui.wnds[cb].bounds = Rect::new(field_x, row_y(0), FIELD_W, sc(51.0));
-        add_label(self, tr("newgame.mode"), combo_label(row_y(1)), text::TF_RIGHT, None);
-        let mut mode = self.ui.wnds[cb].clone();
-        (mode.name, mode.bounds, mode.children) = ("cbGameMode".into(), Rect::new(field_x, row_y(1), FIELD_W, sc(51.0)), Vec::new());
-        let mode = self.ui.add(mode, d);
-        self.register(game, mode);
-        self.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 0);
-        // Поля кооператива; у идентификатора поле короче, справа — флажок «впервые».
-        let mut fields = [None; 5];
-        let mut first = None;
-        for (i, (text, default, _)) in COOP_FIELDS.iter().enumerate() {
-            let y = row_y(2 + i);
-            let Some(e) = edit else { continue };
-            let mut w = self.ui.wnds[e].clone();
-            let is_id = i == COOP_FIELDS.len() - 1;
-            (w.name, w.children) = (format!("editCoop{i}"), Vec::new());
-            w.bounds = Rect::new(field_x, y, if is_id { sc(120.0) } else { FIELD_W }, sc(51.0));
-            w.style &= !WS_EDIT_QUICK_ERASE;
-            let id = self.ui.add(w, d);
-            self.register(game, id);
-            let value = if i == 0 { self.profile.clone().unwrap_or_default() } else { default.to_string() };
-            self.set_edit(Some(id), value);
-            fields[i] = Some(id);
-            add_label(self, tr(text), label_rect(y), text::TF_RIGHT, Some(id));
-            if let (true, Some(c)) = (is_id, check) {
-                let mut w = self.ui.wnds[c].clone();
-                (w.name, w.children) = ("checkCoopFirst".into(), Vec::new());
-                w.bounds = Rect::new(field_x + sc(136.0), y + sc(9.5), sc(32.0), sc(32.0));
-                w.attrs.insert("isChecked".into(), "1".into());
-                let id = self.ui.add(w, d);
-                self.register(game, id);
-                first = Some(id);
-                add_label(self, tr("newgame.first"), Rect::new(field_x + sc(176.0), y, FIELD_W - sc(176.0), sc(51.0)), text::TF_LEFT, Some(id));
-            }
+            w.name.clear();
+            w.bounds = Rect::new(left, row_y, field_x - left - sc(16.0), sc(36.0));
+            w.caption = self.ui.string("GameDifficulty");
+            w.format = text::TF_RIGHT;
+            self.ui.add(w, d);
         }
-        // Сетевое сохранение хоста: флажок «продолжить» (`exm_net/host`).
-        let mut resume = None;
-        if let Some(c) = check {
-            let y = row_y(2 + COOP_FIELDS.len());
-            let mut w = self.ui.wnds[c].clone();
-            (w.name, w.children) = ("checkCoopResume".into(), Vec::new());
-            w.bounds = Rect::new(field_x, y + sc(9.5), sc(32.0), sc(32.0));
-            w.attrs.insert("isChecked".into(), "0".into());
-            let id = self.ui.add(w, d);
-            self.register(game, id);
-            resume = Some(id);
-            add_label(self, tr("newgame.net_save"), label_rect(y), text::TF_RIGHT, Some(id));
-            add_label(self, tr("newgame.resume"), Rect::new(field_x + sc(40.0), y, FIELD_W - sc(40.0), sc(51.0)), text::TF_LEFT, Some(id));
-        }
-        // Аватар: кнопка открывает окно выбора (`avatar.rs`).
-        let avatar_btn = {
-            let y = row_y(3 + COOP_FIELDS.len());
-            let mut b = self.ui.wnds[btn].clone();
-            (b.name, b.caption, b.tip, b.children) = ("btnAvatar".into(), String::new(), String::new(), Vec::new());
-            b.bounds = Rect::new(field_x, y + sc(3.0), FIELD_W, sc(45.0));
-            let id = self.ui.add(b, d);
-            self.register(game, id);
-            add_label(self, tr("newgame.avatar"), label_rect(y), text::TF_RIGHT, Some(id));
-            Some(id)
-        };
-        // «Начать» (бывшее «Выбрать») и «Отмена» рядом под второй чертой; рамки-тиснения — по образцу у «Выбрать».
+        self.ui.wnds[cb].bounds = Rect::new(field_x, row_y, FIELD_W, sc(51.0));
+        // «Начать» (бывшее «Выбрать») и «Отмена» рядом под выбором сложности; рамки-тиснения — по образцу у «Выбрать».
         let btn_y = sep_y + sc(15.0);
         let emboss = find(self, "emboss_btnChose");
         let bw = self.ui.wnds[btn].bounds.w;
@@ -3498,110 +3150,6 @@ impl Menu {
         // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
         self.ui.wnds[d].children.retain(|&c| c != frame);
         self.ui.wnds[d].children.push(frame);
-        // Строки кооператива — поля, флажки, кнопка аватара и их подписи; прочие окна в рамке выше или ниже них.
-        let mut coop: Vec<usize> = fields.iter().flatten().copied().chain(first).chain(resume).chain(avatar_btn).collect();
-        coop.extend(labels.iter().filter(|l| l.1.is_some()).map(|l| l.0));
-        let (coop_top, bottom) = (row_y(2), y0 + h);
-        let (mut above, mut below) = (Vec::new(), Vec::new());
-        for &c in &self.ui.wnds[d].children {
-            let r = self.ui.wnds[c].bounds;
-            if c == frame || coop.contains(&c) {
-                continue;
-            }
-            if r.y >= y0 && r.y < coop_top {
-                above.push((c, r));
-            } else if r.y >= coop_top && r.y < bottom {
-                below.push((c, r));
-            }
-        }
-        let cut = (rows - 2) as f32 * ROW;
-        let frame = (frame, self.ui.wnds[frame].bounds);
-        self.new_game = Some(NewGameForm { mode: Some(mode), fields, labels, first, start: Some(btn), resume, avatar_btn, separator, parent: d, frame, coop, above, below, cut });
-        self.update_new_game();
-    }
-
-    /// Режим окна «Новая игра» (`cbGameMode`), 0 — одиночная.
-    fn new_game_mode(&self) -> usize {
-        match self.new_game.as_ref().and_then(|f| f.mode).and_then(|m| self.widgets.get(&m)) {
-            Some(Widget { kind: Kind::Combo(c), .. }) => c.sel,
-            _ => 0,
-        }
-    }
-
-    /// Строки кооператива по режиму: в одиночной игре они вынуты из окна, рамка ужата на их высоту вокруг той же середины.
-    fn layout_new_game(&mut self, single: bool) {
-        let Some(f) = self.new_game.as_ref() else { return };
-        let (d, (frame, base), cut) = (f.parent, f.frame, if single { f.cut } else { 0.0 });
-        let dy = (cut * 0.5).round();
-        let moves: Vec<(usize, Rect)> = f.above.iter().map(|&(w, r)| (w, Rect { y: r.y + dy, ..r })).chain(f.below.iter().map(|&(w, r)| (w, Rect { y: r.y + dy - cut, ..r }))).collect();
-        let coop = f.coop.clone();
-        self.ui.wnds[frame].bounds = Rect { y: base.y + dy, h: base.h - cut, ..base };
-        for (w, r) in moves {
-            self.ui.wnds[w].bounds = r;
-        }
-        for w in coop {
-            match (single, self.ui.wnds[w].parent) {
-                (true, Some(_)) => self.ui.detach(w),
-                (false, None) => {
-                    // Обратно — перед рамкой: она последний ребёнок и рисуется под всеми.
-                    self.ui.wnds[w].parent = Some(d);
-                    let at = self.ui.wnds[d].children.iter().position(|&c| c == frame).unwrap_or(self.ui.wnds[d].children.len());
-                    self.ui.wnds[d].children.insert(at, w);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Поля кооператива — по режиму: в одиночной игре спрятаны и выключены все, у хоста нет адреса и идентификатора, у
-    /// присоединяющегося идентификатор выключен, пока стоит «впервые».
-    fn update_new_game(&mut self) {
-        let mode = self.new_game_mode();
-        self.layout_new_game(mode == 0);
-        let Some(f) = self.new_game.as_ref() else { return };
-        let first = f.first.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
-        let mut on: Vec<(usize, bool)> = Vec::new();
-        for (i, (_, _, modes)) in COOP_FIELDS.iter().enumerate() {
-            let mut enabled = modes & (1 << mode) != 0;
-            if i == COOP_FIELDS.len() - 1 && first {
-                enabled = false;
-            }
-            on.extend(f.fields[i].map(|id| (id, enabled)));
-        }
-        on.extend(f.first.map(|c| (c, mode == 2)));
-        on.extend(f.avatar_btn.map(|b| (b, mode != 0)));
-        if let Some(b) = f.avatar_btn {
-            let caption = avatar::Avatar::parse(&self.settings.coop_avatar).map_or(tr("newgame.avatar_pick").to_string(), |a| trf("newgame.avatar_change", &[("model", &avatar::title(&a.model))]));
-            if let Some(wd) = self.widgets.get_mut(&b) {
-                wd.caption = caption;
-            }
-        }
-        let Some(f) = self.new_game.as_ref() else { return };
-        let saved = crate::netsave::latest(&self.root_dir).is_some();
-        on.extend(f.resume.map(|c| (c, mode == 1 && saved)));
-        // Продолжая сохранение, пароль берётся из него (`MULTYPLAYER-TODO.md`: менять — только руками в файле); сохранение
-        // до первого входа гостя — без `session.xml`, пароль тогда из окна.
-        let session = crate::netsave::Session::load(&self.root_dir).is_some();
-        let resuming = mode == 1 && saved && session && f.resume.and_then(|c| self.widgets.get(&c)).is_some_and(|w| matches!(w.kind, Kind::Check(true)));
-        if resuming {
-            on.extend(f.fields[3].map(|p| (p, false)));
-        }
-        let labels = f.labels.clone();
-        for (id, enabled) in on {
-            if enabled {
-                self.ui.wnds[id].style &= !WS_DISABLE;
-            } else {
-                self.ui.wnds[id].style |= WS_DISABLE;
-            }
-        }
-        // Подпись гаснет вместе со своим полем.
-        for (lbl, of, color, disabled) in labels {
-            let enabled = of.map_or(true, |w| self.ui.wnds[w].style & WS_DISABLE == 0);
-            self.ui.wnds[lbl].text_color = if enabled { color } else { disabled };
-        }
-        if self.edit_focus.is_some_and(|e| self.ui.wnds[e].style & WS_DISABLE != 0) {
-            self.edit_focus = None;
-        }
     }
 
     /// Tab в окне с несколькими полями: фокус на следующее включённое поле (Shift — на предыдущее).
@@ -3637,13 +3185,7 @@ impl Menu {
             }
             // «Загрузить последнюю» (`LastLoad`): последний записанный сейв любого вида.
             105 => {
-                // Хост сетевой игры: самое свежее из сетевых — свои сохранения и сохранение хоста (вход и уход игроков,
-                // раз в 5 минут).
-                let pick = if self.net_host {
-                    crate::netsave::latest(&self.root_dir)
-                } else {
-                    self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p, false), "")).map(|si| si.dir)
-                };
+                let pick = self.profile.clone().and_then(|p| crate::save::last(&crate::save::list(game, &self.root_dir, &p), "")).map(|si| si.dir);
                 if let Some(dir) = pick {
                     self.close_all();
                     self.acts.push(Act::Load(dir));
@@ -3673,10 +3215,6 @@ impl Menu {
             110 => {
                 self.close_all();
                 self.acts.push(Act::StartFromBegin);
-            }
-            111 => {
-                let text = tr("menu.respawn_ask");
-                self.ask(game, text, 2, Ask::Respawn);
             }
             _ => {
                 // Подменю по номеру пункта.
@@ -3831,7 +3369,7 @@ impl Menu {
             KeyCode::Home | KeyCode::End | KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Delete if self.top_edit().is_some() => {
                 self.edit_key(code);
             }
-            // Вставка из буфера обмена (у оригинала её нет; пользователь 27.10.2026 — адрес хоста кооператива): первая
+            // Вставка из буфера обмена (у оригинала её нет): первая
             // строка без пробелов по краям, буквами через `text` — сколько влезет в поле.
             KeyCode::KeyV | KeyCode::Insert if self.top_edit().is_some() && (self.mods[0] && code == KeyCode::KeyV || self.mods[1] && code == KeyCode::Insert) => {
                 if let Some(c) = crate::console::get_clipboard() {
@@ -3841,8 +3379,7 @@ impl Menu {
             }
             KeyCode::Tab if self.top() == Some(Top::Difficulty) => self.next_edit(self.mods[1]),
             KeyCode::Enter | KeyCode::NumpadEnter => match self.top() {
-                Some(Top::Difficulty) => self.close_difficulty(game, true),
-                Some(Top::Avatar) => self.avatar_done(true),
+                Some(Top::Difficulty) => self.close_difficulty(true),
                 Some(Top::Profiles) => self.chose_profile(game),
                 Some(Top::NewProfile) => self.create_profile(game),
                 Some(Top::Save) => self.ls_save(game),
@@ -3867,8 +3404,7 @@ impl Menu {
         }
         match self.top() {
             Some(Top::Main) => self.quit_to_windows(game),
-            Some(Top::Difficulty) => self.close_difficulty(game, false),
-            Some(Top::Avatar) => self.avatar_done(false),
+            Some(Top::Difficulty) => self.close_difficulty(false),
             Some(Top::Game) => {
                 self.game_back();
                 if std::mem::take(&mut self.relayout) {
@@ -3900,8 +3436,6 @@ impl Menu {
         if self.top() == Some(Top::Credits) {
             self.credits_frame();
         }
-        self.avatar_frame();
-        self.respawn_frame(game);
         if self.options.is_some() {
             self.slider_ends();
         }
@@ -3927,28 +3461,6 @@ impl Menu {
                     }
                 }
             }
-        }
-    }
-
-    /// Обратный отсчёт «Возродиться (через N с)»: раз в секунду меню гибели раскладывается заново, по истечении пункт
-    /// включается.
-    fn respawn_frame(&mut self, game: &Game) {
-        let Some(t) = self.respawn_at else { return };
-        let left = (t - self.clock).ceil() as i32;
-        if left == self.respawn_shown {
-            return;
-        }
-        self.respawn_shown = left;
-        if left <= 0 {
-            self.respawn_at = None;
-            if let Some(path) = self.tree.path_to("DeathMenu") {
-                if let Some(r) = self.tree.at_mut(&path).children.iter_mut().find(|c| c.name == RESPAWN) {
-                    r.disabled = false;
-                }
-            }
-        }
-        if self.top() == Some(Top::Game) && self.tree.at(&self.cur).name == "DeathMenu" {
-            self.layout_game_menu(game);
         }
     }
 
@@ -4073,7 +3585,6 @@ impl Menu {
             if Some(id) == self.bind_list() {
                 self.paint_scroll(id, out);
             }
-            self.paint_net_bar(id, out);
             if let (Some(bar), Some(p), Some(o)) = (self.video_bar_rect(), self.scroll_pane.as_ref(), self.options.as_ref()) {
                 if o.pages[0] == Some(id) {
                     let screen = Rect::new(0.0, 0.0, self.ui.width, self.ui.height);
@@ -4274,71 +3785,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
-    /// Окно «Новая игра» движка: «Отмена» закрывает без новой игры; поля кооператива — по режиму; «Начать» в
-    /// кооперативе проверяет поля и отдаёт `Act::Coop`, «впервые» выдаёт идентификатор.
     #[test]
-    fn new_game_cancel_and_coop_fields() {
+    fn new_game_cancel() {
         let (game, mut m) = menu();
-        // Поля — с чистого профиля, не с того, что записал игрок.
-        (m.settings.coop_mode, m.settings.coop) = (0, Default::default());
         m.open_main(&game);
         let w = find(&m, Top::Main, "itemNewGame");
         click(&mut m, &game, w);
-        let disabled = |m: &Menu, name: &str| m.ui.wnds[find(m, Top::Difficulty, name)].style & WS_DISABLE != 0;
-        // Одиночная: строк кооператива в окне нет, рамка ниже, «Начать» выше.
-        let shown = |m: &Menu, name: &str| m.wnd_of(Top::Difficulty).and_then(|t| m.ui.find(t, name)).is_some();
-        let frame_h = |m: &Menu| m.ui.wnds[find(m, Top::Difficulty, "wndMainFrame")].bounds.h;
-        let start_y = |m: &Menu| m.ui.screen_rect(find(m, Top::Difficulty, "btnChose")).y;
-        assert!(!shown(&m, "editCoop0") && !shown(&m, "checkCoopResume") && !shown(&m, "btnAvatar") && !disabled(&m, "btnChose"));
-        let (single_h, single_y) = (frame_h(&m), start_y(&m));
-        let mode = find(&m, Top::Difficulty, "cbGameMode");
-        for (sel, nick, ip, id) in [(1, false, true, true), (2, false, false, true)] {
-            m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), sel);
-            m.on_combo(mode, sel);
-            assert_eq!((disabled(&m, "editCoop0"), disabled(&m, "editCoop1"), disabled(&m, "editCoop4"), disabled(&m, "btnChose")), (nick, ip, id, false), "режим {sel}");
-            assert!(frame_h(&m) > single_h + 300.0 && start_y(&m) > single_y + 150.0, "режим {sel}");
-        }
-        m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 0);
-        m.on_combo(mode, 0);
-        assert!(!shown(&m, "editCoop0") && !shown(&m, "checkCoopFirst"));
-        assert_eq!((frame_h(&m), start_y(&m)), (single_h, single_y));
-        // «Присоединиться» без «впервые» — идентификатор включён; Tab идёт по включённым полям сверху вниз.
-        m.set_combo(Some(mode), GAME_MODES.iter().map(|s| tr(s).to_string()).collect(), 2);
-        m.on_combo(mode, 2);
-        let first = find(&m, Top::Difficulty, "checkCoopFirst");
-        click(&mut m, &game, first);
-        assert!(!disabled(&m, "editCoop4"));
-        let edit = |m: &Menu, i: usize| find(m, Top::Difficulty, &format!("editCoop{i}"));
-        m.put_edit(edit(&m, 0), "Гость".into());
-        assert_eq!(m.top_edit(), Some(edit(&m, 0)));
-        m.next_edit(false);
-        m.text("10.0.0.5");
-        assert_eq!(m.edit_text(Some(edit(&m, 1))), "10.0.0.5");
-        // Пароля нет — Enter не начинает, окно остаётся с сообщением.
-        m.take_acts();
-        m.key(&game, KeyCode::Enter, true);
-        assert_eq!(m.top(), Some(Top::Difficulty));
-        assert!(m.msgbox.is_some());
-        m.msgbox = None;
-        // Пароль есть, «впервые» снова стоит — идентификатор выдан и встал в поле; «Начать» — `Act::Coop`.
-        m.put_edit(edit(&m, 3), "секрет".into());
-        click(&mut m, &game, first);
-        let start = find(&m, Top::Difficulty, "btnChose");
-        click(&mut m, &game, start);
-        let coop = m.take_acts().into_iter().find_map(|a| if let Act::Coop(c) = a { Some(c) } else { None }).expect("Act::Coop");
-        assert_eq!((coop.host, coop.nick.as_str(), coop.addr.as_str(), coop.port, coop.password.as_str()), (false, "Гость", "10.0.0.5", 27500, "секрет"));
-        assert!(crate::net::NetId::parse(&coop.id).is_some(), "{}", coop.id);
-        assert_eq!((m.settings.coop_mode, m.settings.coop[4].as_str()), (2, coop.id.as_str()));
-        // Снова окно: поля из профиля, «впервые» снят (идентификатор уже есть); «Отмена» закрывает без новой игры.
-        m.open_main(&game);
-        let w = find(&m, Top::Main, "itemNewGame");
-        click(&mut m, &game, w);
-        assert_eq!(m.edit_text(Some(edit(&m, 1))), "10.0.0.5");
-        assert!(!disabled(&m, "editCoop4"));
         let cancel = find(&m, Top::Difficulty, "btnCancel");
         click(&mut m, &game, cancel);
         assert_eq!(m.top(), Some(Top::Main));
-        assert!(!m.take_acts().iter().any(|a| matches!(a, Act::NewGame | Act::Coop(_))));
+        assert!(!m.take_acts().iter().any(|a| matches!(a, Act::NewGame)));
         let _ = std::fs::remove_dir_all(&m.root_dir);
     }
 
@@ -4360,25 +3816,6 @@ mod tests {
         assert!(!names.contains(&m.ui.string("Back")) && !names.contains(&m.ui.string("Load Game")));
         m.key(&game, KeyCode::Escape, true);
         assert!(m.open());
-    }
-
-    /// Сеть, пожелания #34: под списком игроков у гостя — «Телепортироваться к хосту», у хоста — «Активация триггеров
-    /// гостями»; щелчок — в настройки.
-    #[test]
-    fn coop_pause_checks() {
-        for guest in [true, false] {
-            let (game, mut m) = menu();
-            m.start_game();
-            m.net_guest = guest;
-            m.set_net_players(&game, vec![("Хост".into(), "HOST".into(), true, String::new()), ("Гость".into(), "GST1".into(), true, String::new())]);
-            m.open_game_menu(&game, "main");
-            let name = if guest { "checkCoopTeleport" } else { "checkCoopTriggers" };
-            let id = m.widgets.keys().copied().find(|&i| m.ui.wnds[i].name == name).expect("флажок");
-            assert!(matches!(m.widgets[&id].kind, Kind::Check(true)));
-            click(&mut m, &game, id);
-            assert_eq!(if guest { m.settings.coop_teleport } else { m.settings.coop_triggers }, false);
-            let _ = std::fs::remove_dir_all(&m.root_dir);
-        }
     }
 
     #[test]
@@ -4456,6 +3893,11 @@ mod tests {
         assert_eq!(y(&m, "lblVolClouds"), y(&m, "lblCloudShadows") + step);
         let cloud_check = m.page_child(0, "checkVolClouds").unwrap();
         let cloud_combo = m.page_child(0, "cbVolClouds").unwrap();
+        let wind = m.page_child(0, "checkImprovedWind").unwrap();
+        assert_eq!(y(&m, "lblImprovedWind"), y(&m, "lblVolClouds") + step);
+        assert!(m.settings.graphics.improved_wind);
+        m.on_check(wind, false);
+        assert!(!m.settings.graphics.improved_wind);
         let check = m.ui.wnds[cloud_check].bounds;
         let list = m.ui.wnds[cloud_combo].bounds;
         assert!((check.y + 0.5 * check.h - list.y - 0.5 * list.h).abs() <= 3.0);
@@ -4606,11 +4048,32 @@ mod tests {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", -1.0);
         }
         assert!(visible(&m, "cbFiltration") && !visible(&m, "checkFpsBg"));
+        let grass = m.page_child(0, "cbGrassQuality").unwrap();
+        assert!(visible(&m, "cbGrassQuality"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblGrassQuality").unwrap()].caption, "Качество травы");
+        let Kind::Combo(combo) = &m.widgets[&grass].kind else { panic!("качество травы должно быть списком") };
+        assert_eq!(combo.items.iter().map(|item| item.2.as_str()).collect::<Vec<_>>(), ["Низкое", "Среднее", "Высокое", "Ультра"]);
+        use crate::graphics::GrassQuality;
+        assert_eq!(m.settings.graphics.grass_quality, GrassQuality::High);
+        for (i, quality) in [GrassQuality::Low, GrassQuality::Medium, GrassQuality::High, GrassQuality::Ultra].into_iter().enumerate() {
+            m.on_combo(grass, i);
+            assert_eq!(m.settings.graphics.grass_quality, quality);
+        }
         for _ in 0..rows {
             m.video_mouse(bar.x - 100.0, bar.y + 10.0, "wheel", 1.0);
         }
         assert!(visible(&m, "cbShadows"));
         // Выбор в списке — сразу в настройки.
+        let cb = m.page_child(0, "cbShadowQuality").unwrap();
+        assert!(visible(&m, "cbShadowQuality"));
+        assert_eq!(m.ui.wnds[m.page_child(0, "lblShadowQuality").unwrap()].caption, "Качество теней");
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Ultra);
+        m.on_combo(cb, 0);
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Medium);
+        m.on_combo(cb, 1);
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::High);
+        m.on_combo(cb, 2);
+        assert_eq!(m.settings.graphics.shadow_quality, crate::graphics::ShadowQuality::Ultra);
         let check = m.page_child(0, "checkAmbient").unwrap();
         m.on_check(check, true);
         assert_eq!(m.settings.graphics.lighting, crate::graphics::Lighting::Enhanced);
@@ -4980,7 +4443,7 @@ mod tests {
         assert_eq!(name, m.ui.string("DefaultProfileName"));
         assert_eq!(m.top(), Some(Top::Main));
         assert_eq!(crate::settings::current_profile_in(&m.root_dir).as_deref(), Some(name.as_str()));
-        assert!(crate::save::list(&game, &m.root_dir, &name, false).is_empty());
+        assert!(crate::save::list(&game, &m.root_dir, &name).is_empty());
         // Удалить единственный профиль — окно нового профиля поверх окна профилей.
         let w = find(&m, Top::Main, "btnChangeProfile");
         click(&mut m, &game, w);

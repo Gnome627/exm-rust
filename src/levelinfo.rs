@@ -552,6 +552,19 @@ impl LevelInfos {
         }
     }
 
+    /// Совместимость со старыми сейвами: после восстановления города карта уже хранила
+    /// новое состояние, а узел сцены мог унаследовать IsRuined из предыдущего сейва.
+    pub fn restore_repaired_towns(&self, world: &mut World) {
+        let Some(towns) = self.objects.get(&world.level_name) else { return };
+        let entities = &world.entities;
+        world.ruined.retain(|&id| {
+            let town = &entities[id as usize];
+            !towns.get(&town.name).is_some_and(|saved| {
+                saved.is_town() && !saved.ruined && saved.prototype.eq_ignore_ascii_case(&town.prototype)
+            })
+        });
+    }
+
     pub fn object(&self, level: &str, name: &str) -> Option<&ObjectInfo> {
         self.objects.get(level)?.get(name)
     }
@@ -708,6 +721,32 @@ mod tests {
         // Сейв движка до №213.
         m.load_saved_list(Some(&gui("")));
         assert_eq!(m.saved, [("r1m1".to_string(), "Bunker".to_string()), ("r1m2".to_string(), "Kef".to_string())]);
+    }
+
+    #[test]
+    fn old_scene_keeps_ruins_but_recovers_repaired_town() {
+        use crate::world::{Entity, Kind};
+
+        let mut world = World::default();
+        world.level_name = "somalia".into();
+        let mut add = |name: &str| {
+            let id = world.add(Entity::new(name.into(), "PetrolStationTown".into(), "Town".into(), Kind::Other, 1080, None));
+            world.ruined.insert(id);
+            id
+        };
+        let repaired = add("Repaired");
+        let ruined = add("Ruined");
+        let uncharted = add("Uncharted");
+        let mut levels = LevelInfos::default();
+        let saved = crate::formats::xml::parse(r#"<LevelInfoManager><LevelObjects><Level LevelName="somalia"><Objects>
+            <Object Name="Repaired" PrototypeName="PetrolStationTown" IsRuined="0" />
+            <Object Name="Ruined" PrototypeName="PetrolStationTown" IsRuined="1" />
+        </Objects></Level></LevelObjects></LevelInfoManager>"#).unwrap();
+        levels.load_save(&saved);
+        levels.restore_repaired_towns(&mut world);
+        assert!(!world.ruined.contains(&repaired));
+        assert!(world.ruined.contains(&ruined));
+        assert!(world.ruined.contains(&uncharted));
     }
 
     #[test]

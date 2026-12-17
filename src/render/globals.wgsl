@@ -58,6 +58,9 @@ struct Globals {
     // Качание растений (№171, `render::wind_term`): x, y — изгиб деревьев на метр высоты (`m_treeBendTerm`), z — фаза
     // травы (2·t), w — дальность травы оригинала (`g_grassDrawDist`), от неё сила качания.
     wind: vec4<f32>,
+    // Дальность травы, начало и конец перехода к разрежённому кусту.
+    grass_quality: vec4<f32>,
+    airflow: vec4<f32>,
     // Динамические отражения (№208, `envcube.rs`): xyz — середина кубической карты окружения (у машины игрока), w — её
     // радиус для поправки параллакса (0 — куба нет).
     probe: vec4<f32>,
@@ -80,7 +83,7 @@ struct Globals {
     ao_view_proj: mat4x4<f32>,
     ao_camera: vec4<f32>,
     ao_forward: vec4<f32>,
-    ao: vec4<f32>, // x — сила, y — отладка моделей, z — дальность карты
+    ao: vec4<f32>, // x — сила AO, y — отладка моделей, z — дальность тени машин, w — качество теней (0…2)
     // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
     vblend: vec4<f32>,
     // Лужи (№319, `puddles.wgsl`): x — мокрость земли (0 — сухо), y — сила дождя, z — часы, с; w — угол точки экрана
@@ -93,6 +96,7 @@ struct Globals {
     fog_layer_shape: vec4<f32>,
     fog_layer_eye: vec4<f32>,
     town_fog: array<TownFog, 16>,
+    preview_rim: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 
@@ -209,7 +213,7 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
 
 @group(0) @binding(27) var<uniform> vehicle_sky: array<VehicleSkyProjection, 3>;
 
-fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> vec2<f32> {
+fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32, improved: bool) -> vec2<f32> {
     let index = u32(xy.y * 32 + xy.x);
     let sample = vehicle_sky[vehicle].samples[index / 4u][index % 4u];
     let distance = f32(sample >> 16u) * 0.001;
@@ -219,12 +223,19 @@ fn vehicle_sky_sample(vehicle: u32, xy: vec2<i32>, receiver_y: f32) -> vec2<f32>
     }
     // Шина слегка пересекается с дорогой при ходе подвески.
     let above_ground = smoothstep(-0.20, 0.0, clearance);
+    if (improved) {
+        // Доля закрытого неба в приближении диском. С ростом просвета
+        // диск виден под меньшим углом, а за границей силуэта тень исчезает.
+        let height = max(clearance, 0.0) + 0.18;
+        let occlusion = distance * distance / (distance * distance + height * height);
+        return vec2<f32>(occlusion * smoothstep(0.0, 0.24, distance) * above_ground, 1.0);
+    }
     // Широкий переход внутрь пятна сохраняет мягкость без выхода за контур.
     let shadow = smoothstep(0.0, 1.25, distance - max(clearance, 0.0)) * above_ground;
     return vec2<f32>(shadow, 1.0);
 }
 
-fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
+fn vehicle_sky_blocked(world: vec3<f32>, improved: bool) -> f32 {
     var blocked = 0.0;
     for (var i = 0u; i < 3u; i = i + 1u) {
         let bounds = vehicle_sky[i].bounds;
@@ -240,26 +251,34 @@ fn vehicle_sky_visibility(world: vec3<f32>) -> f32 {
         }
         let p = vec2<i32>(floor(texel));
         let t = fract(texel);
-        let a = mix(vehicle_sky_sample(i, p, delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 0), delta.y), t.x);
-        let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), delta.y), vehicle_sky_sample(i, p + vec2<i32>(1, 1), delta.y), t.x);
+        let a = mix(vehicle_sky_sample(i, p, delta.y, improved), vehicle_sky_sample(i, p + vec2<i32>(1, 0), delta.y, improved), t.x);
+        let b = mix(vehicle_sky_sample(i, p + vec2<i32>(0, 1), delta.y, improved), vehicle_sky_sample(i, p + vec2<i32>(1, 1), delta.y, improved), t.x);
         let sample = mix(a, b, t.y);
         // Ближайшая ячейка весит не меньше 1/4. При пустой ближайшей
         // ячейке покрытие не больше 3/4 и тень остаётся внутри проекции.
-        blocked = max(blocked, sample.x * smoothstep(0.75, 1.0, sample.y));
+        blocked = max(blocked, sample.x * smoothstep(select(0.75, 0.25, improved), 1.0, sample.y));
     }
-    return 1.0 - 0.32 * blocked;
+    return blocked;
 }
 
-// Тень от неба по лайтмапу. Её сила по погоде не зависит от видимости солнечных каскадов.
+// Тень от неба по лайтмапу, до добавления прямого света фар и фонарей.
 fn ground_sky_light(world: vec3<f32>, baked: vec3<f32>, lit: vec3<f32>) -> vec3<f32> {
-    if (g.ao.x <= 0.0 || g.sky.a <= 0.0 || g.weather.w > 0.5 || all(g.sky.rgb <= vec3<f32>(0.0))) {
+    let improved = g.ao.w > 0.5;
+    if (g.weather.w > 0.5 || g.ao.z <= 0.0
+        || (!improved && (g.ao.x <= 0.0 || g.sky.a <= 0.0 || all(g.sky.rgb <= vec3<f32>(0.0))))) {
         return lit;
     }
-    let depth = dot(world - g.camera.xyz, g.forward.xyz);
+    let delta = world - g.camera.xyz;
+    let depth = select(dot(delta, g.forward.xyz), length(delta), improved);
     if (depth > g.ao.z) {
         return lit;
     }
-    let raw_visibility = vehicle_sky_visibility(world);
+    let blocked = vehicle_sky_blocked(world, improved);
+    if (improved) {
+        let fade = 1.0 - smoothstep(0.8 * g.ao.z, g.ao.z, depth);
+        return lit * (1.0 - 0.55 * fade * blocked);
+    }
+    let raw_visibility = 1.0 - 0.32 * blocked;
     // Ориентир для контраста — дневной дождь Rustic (20/128). Выше этого значения
     // сила растёт медленнее, чтобы ясная погода давала такое же мягкое пятно.
     let rain_strength = 20.0 / 128.0;
@@ -478,7 +497,7 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
     return min(cascade_visibility(world), terrain);
 }
 
-// Тень моделей по каскадам: каскад выбирается по глубине, край тени размывается выборкой 3x3.
+// Тень моделей по каскадам. Полоса смешивания учтена в матрицах и отсечении геометрии (render/mod.rs).
 fn cascade_visibility(world: vec3<f32>) -> f32 {
     let depth = dot(world - g.camera.xyz, g.forward.xyz);
     let end = g.splits[1].z;
@@ -486,12 +505,32 @@ fn cascade_visibility(world: vec3<f32>) -> f32 {
         return 1.0;
     }
     let index = cascade_at(depth);
+    var blend = 0.0;
+    if (g.ao.w > 0.5 && index + 1 < i32(g.splits[1].y)) {
+        let split = g.splits[index / 4][index % 4];
+        blend = smoothstep(0.9 * split, split, depth);
+    }
+    var vis = 0.0;
+    let count = select(1, 2, blend > 0.0);
+    for (var layer = 0; layer < count; layer = layer + 1) {
+        let weight = select(1.0 - blend, blend, layer == 1);
+        vis = vis + weight * cascade_sample(world, index + layer);
+    }
+    return mix(vis, 1.0, smoothstep(end * 0.8, end, depth));
+}
+
+fn cascade_sample(world: vec3<f32>, index: i32) -> f32 {
     let p = g.shadow_vp[index] * vec4<f32>(world, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     let texel = 1.0 / g.splits[1].w;
     // Строка глубины матрицы каскада — 1 / его глубину в метрах.
     let m = g.shadow_vp[index];
-    let bias = SHADOW_BIAS_TEXELS * g.sun_texel[index / 4][index % 4] * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+    let depth_per_texel = g.sun_texel[index / 4][index % 4] * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+    let bias = SHADOW_BIAS_TEXELS * depth_per_texel;
+    let z = p.z - bias;
+    if (g.ao.w > 1.5 && index == 0) {
+        return sun_penumbra(uv, z, depth_per_texel, 1.0 / texel);
+    }
     // Девять билинейных выборок сравнения через тексель (3×3) — это ядро на 4×4 текселя с весами `(1 − f), 1, 1, f` по
     // каждой оси (`f` — доля точки между текселями). Те же веса дают две выборки на ось, поставленные внутрь пар
     // текселей так, чтобы билинейная доля повторила отношение весов пары (№292): 4 выборки вместо 9, ядро прежнее.
@@ -503,13 +542,35 @@ fn cascade_visibility(world: vec3<f32>) -> f32 {
     let wb = (vec2<f32>(1.0) + f) / 3.0;
     let pa = (base - vec2<f32>(0.5) + vec2<f32>(1.0) / (vec2<f32>(2.0) - f)) * texel;
     let pb = (base + vec2<f32>(1.5) + f / (vec2<f32>(1.0) + f)) * texel;
-    let z = p.z - bias;
     let sum = wa.x * wa.y * textureSampleCompareLevel(shadow_map, shadow_sampler, pa, index, z)
         + wb.x * wa.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2<f32>(pb.x, pa.y), index, z)
         + wa.x * wb.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2<f32>(pa.x, pb.y), index, z)
         + wb.x * wb.y * textureSampleCompareLevel(shadow_map, shadow_sampler, pb, index, z);
-    // К дальней границе тени плавно сходят на нет.
-    return mix(sum, 1.0, smoothstep(end * 0.8, end, depth));
+    return sum;
+}
+
+// Две глубины оценивают просвет, при котором диск солнца даёт полутень
+// шириной один или три текселя. Радиус плавно меняет ширину выборок сравнения.
+fn sun_penumbra(uv: vec2<f32>, z: f32, depth_per_texel: f32, size: f32) -> f32 {
+    let gap = depth_per_texel / SUN_RADIUS;
+    let stride = 2.0 / size;
+    let a = uv + vec2<f32>(stride, 0.0);
+    let b = uv - vec2<f32>(stride, 0.0);
+    let c = uv + vec2<f32>(0.0, stride);
+    let d = uv - vec2<f32>(0.0, stride);
+    let close = textureSampleCompareLevel(shadow_map, shadow_sampler, a, 0, z - gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, b, 0, z - gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, c, 0, z - gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, d, 0, z - gap);
+    let far = textureSampleCompareLevel(shadow_map, shadow_sampler, a, 0, z - 3.0 * gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, b, 0, z - 3.0 * gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, c, 0, z - 3.0 * gap)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, d, 0, z - 3.0 * gap);
+    let radius = (0.65 + 1.25 * clamp(2.0 - 0.5 * close, 0.0, 1.0) + 2.1 * clamp(2.0 - 0.5 * far, 0.0, 1.0)) / (size * sqrt(2.0));
+    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(radius, radius), 0, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-radius, radius), 0, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(radius, -radius), 0, z)
+        + textureSampleCompareLevel(shadow_map, shadow_sampler, uv - vec2<f32>(radius, radius), 0, z));
 }
 
 // Радиус кривизны купола неба, м (`ATMO_RADIUS` в `render/mod.rs`): его высота над камерой — `clouds.z − r²/радиус`.
@@ -561,7 +622,7 @@ fn cloud_map_at(xz: vec2<f32>) -> vec4<f32> {
 // солнца уже нет — облако их второй раз не темнит. Доля бывает меньше 0 и больше 1 — `shade` линейна. Переопределённое
 // солнце — `ground_relit`.
 fn ground_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
-    if (textureDimensions(terrain_horizon).x >= 2u && g.weather.z > 0.5 && g.weather.y > 0.0) {
+    if (textureDimensions(terrain_horizon).x >= 2u && g.weather.z > 0.5 && ground_shadow_strength() > 0.0) {
         return ground_relit(shadow_at, world, lit);
     }
     // Солнце «Из погоды» (или теней нет): лайтмап запечён под это же солнце — только каскады и облака.
@@ -581,7 +642,7 @@ fn ground_visibility(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> 
 //   не светлеет. У всех точек одна цель тени: доля от своей яркости и порог «запечённой тени» давали пятна на буграх.
 // - Тень окрестности — в доле проявленных теней (`blend.z`, №237): иначе в конце смены на ночь склоны разом светлели.
 fn ground_relit(shadow_at: vec3<f32>, world: vec3<f32>, lit: vec3<f32>) -> f32 {
-    let k = g.weather.y;
+    let k = ground_shadow_strength();
     let normal = terrain_normal_at(world.xz);
     let was = dot(normal, normalize(g.map_sun.xyz));
     let now = max(dot(normal, normalize(g.sun.xyz)), 0.0);
@@ -630,10 +691,36 @@ fn lightmap_ratio(world: vec3<f32>, lit: vec3<f32>) -> f32 {
     return dot(lit, luma) / max(dot(around, luma) * 2.0, 0.02);
 }
 
-// Во сколько раз тень темнее света — как тени на земле у оригинала (`lsdetailedshadows.fx`):
-// `1 - тень * ShadowTransparency / 128` погоды и времени суток.
+fn ground_shadow_strength() -> f32 {
+    if (g.ao.w <= 0.5) {
+        return g.weather.y;
+    }
+    if (g.weather.z < 0.5) {
+        return 0.0;
+    }
+    let luma = vec3<f32>(0.299, 0.587, 0.114);
+    let sky = max(dot(g.ambient.rgb, luma), 0.001);
+    let sun = max(dot(g.diffuse.rgb, luma), 0.0);
+    let daylight = smoothstep(0.0, 0.18, g.sun.y);
+    let direct = sun * mix(0.45, 1.0, daylight);
+    return clamp(max(g.weather.y, 0.9 * direct / (sky + direct) * g.blend.z), 0.0, 0.85);
+}
+
+// На земле основа цвета запечена. При удалении прямого света смещаем
+// оттенок оставшегося освещения к ambient, сохраняя яркость полутени.
 fn shade(visibility: f32) -> vec3<f32> {
-    return vec3<f32>(1.0 - (1.0 - visibility) * g.weather.y);
+    let blocked = (1.0 - visibility) * ground_shadow_strength();
+    let shade = 1.0 - blocked;
+    if (g.ao.w <= 0.5 || blocked <= 0.0) {
+        return vec3<f32>(shade);
+    }
+    let luma = vec3<f32>(0.299, 0.587, 0.114);
+    let ambient = max(g.ambient.rgb, vec3<f32>(0.0));
+    let open = ambient + max(g.diffuse.rgb, vec3<f32>(0.0));
+    let tint = ambient / max(open, vec3<f32>(0.01));
+    let brightness = dot(tint, luma);
+    let chroma = clamp(tint - brightness, vec3<f32>(-0.24), vec3<f32>(0.24));
+    return clamp(shade + 0.7 * blocked * chroma, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Оба качества делят два слоя: общую дымку и плотный приземный слой. Низкое солнце поднимает оба слоя;
@@ -709,9 +796,10 @@ fn town_fog_glow(ray: vec3<f32>) -> vec3<f32> {
         // Воздух над крышами тоже рассеивает свет. Подсветка остаётся заметной у городов на возвышенности,
         // где оба слоя фонового тумана могут почти исчезнуть.
         let density = max(local_density, 0.78 * g.fog_layer_eye.z);
-        light += (1.0 - exp(-density * weighted_length)) * fog_transmittance(y, sample_at);
+        // Усиливаем рассеяние в компактном объёме, сохраняя мягкий спад к его границе.
+        light += (1.0 - exp(-1.65 * density * weighted_length)) * fog_transmittance(y, sample_at);
     }
-    return vec3<f32>(0.95, 0.62, 0.32) * (g.blend.y * light / (1.0 + 2.0 * light));
+    return vec3<f32>(1.12, 0.65, 0.25) * (0.44 * g.blend.y * light / (1.0 + 2.0 * light));
 }
 
 // Рассеянный свет поселения на моделях. Максимум у стен, ниже центра ореола в воздухе.

@@ -7,7 +7,8 @@
 
 use crate::formats::xml;
 use crate::game::Game;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use crate::weather::Airflow;
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -798,7 +799,7 @@ impl System {
     /// притягиватели начальные; у локальной системы место — в осях узла.
     fn add_particle(&self, l: &mut List, pos: Vec3, rng: &mut Rng) {
         let mut p = Particle::default();
-        p.fade = ((self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min) * l.life_mul;
+        p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
         p.time0 = l.time;
         let at = if self.update_xform { l.xform.inverse().transform_point3(pos) } else { pos - l.xform.w_axis.truncate() };
         p.dir = at.normalize_or_zero();
@@ -829,7 +830,7 @@ impl System {
     }
 
     /// `ParticleSystem::Update` и `PhysicModelPS::Update`.
-    fn update(&mut self, l: &mut List, dt: f32, fader: f32, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
+    fn update(&mut self, l: &mut List, dt: f32, airflow: Option<Airflow>, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
         if l.start1 > l.phase_time {
             l.update_called = true;
             l.phase_time += dt;
@@ -858,6 +859,7 @@ impl System {
         }
         let time = l.time;
         let origin = l.xform.w_axis.truncate();
+        let inverse_local = (airflow.is_some() && self.update_xform).then(|| local.inverse());
         l.particles.retain_mut(|p| {
             for a in &self.attrs {
                 a.affect_particle(p, time, &local, self.orient, self.scaleparts, rng);
@@ -877,6 +879,19 @@ impl System {
             p.step(dt);
             if self.update_xform {
                 p.origin = origin;
+            }
+            if let Some(air) = airflow {
+                let at = if self.update_xform { origin + local * p.locorigin } else { p.origin + p.locorigin };
+                // По мере рассеивания клуб всё быстрее подхватывает ветер, а порывы растягивают шлейф.
+                let age = 1.0 - p.fade / p.ttl;
+                let gust = air.gust_at(Vec2::new(at.x, at.z));
+                let shift = air.velocity * (0.4 + 0.45 * age) * (0.65 + 0.95 * gust) * dt;
+                let shift = Vec3::new(shift.x, 0.0, shift.y);
+                if let Some(inverse) = inverse_local {
+                    p.locorigin += inverse * shift;
+                } else {
+                    p.origin += shift;
+                }
             }
             true
         });
@@ -911,6 +926,9 @@ impl System {
                 }
                 let mut p = Particle::default();
                 p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
+                if airflow.is_some() {
+                    p.fade *= 1.8;
+                }
                 p.time0 = l.time;
                 let dest = if self.x0_cst != Cst::Cart { forces_polar(&self.x0, l.time, rng) } else { forces_cart(&self.x0, l.time, rng) };
                 let org = l.origin + dest;
@@ -958,11 +976,12 @@ impl System {
                 self.move_particles(l, &poses);
             }
         }
-        for j in 0..l.particles.len() {
-            let c = self.particle_color(&l.particles[j], fader);
-            let s = self.particle_size(&l.particles[j]);
-            l.particles[j].clr = fade_alpha(c, l.alpha_mul);
-            l.particles[j].size = s * l.size_mul;
+        for p in &mut l.particles {
+            let c = self.particle_color(p, 1.0);
+            let s = self.particle_size(p);
+            let spread = if airflow.is_some() { 1.0 + 0.55 * (1.0 - p.fade / p.ttl) } else { 1.0 };
+            p.clr = fade_alpha(c, l.alpha_mul / spread.powi(2));
+            p.size = s * l.size_mul * spread;
         }
         l.time += dt;
         l.sprite_angle += self.sprite_angle * dt;
@@ -1093,11 +1112,10 @@ struct List {
     /// Доля рождения частиц (`Particles::set_density`, сила дождя при смене погоды, №279) и дробный остаток рождений.
     density: f32,
     born_carry: f32,
-    /// Множители частиц узла (`Particles::set_scale`, пыль колёс №257): размера, прозрачности (альфа цвета) и жизни;
-    /// 1 — как в данных.
+    /// Множители размера и альфы колёсной пыли (№257) и признак, что на неё действует улучшенный ветер (№480).
     size_mul: f32,
     alpha_mul: f32,
-    life_mul: f32,
+    wheel_dust: bool,
 }
 
 impl List {
@@ -1133,7 +1151,7 @@ impl List {
             born_carry: 0.0,
             size_mul: 1.0,
             alpha_mul: 1.0,
-            life_mul: 1.0,
+            wheel_dust: false,
         }
     }
 
@@ -1254,6 +1272,22 @@ pub struct Ground {
 const ROAD_CELL: f32 = 32.0;
 
 impl Ground {
+    pub fn on_road(&self, p: glam::Vec2) -> bool {
+        let cell = (p / ROAD_CELL).floor().as_ivec2();
+        self.roads.get(&(cell.x, cell.y)).is_some_and(|tris| tris.iter().any(|t| {
+            let [a, b, c] = t.map(|v| glam::Vec2::new(v.x, v.z));
+            let ab = b - a;
+            let ac = c - a;
+            let det = ab.perp_dot(ac);
+            if det.abs() < 1e-5 {
+                return false;
+            }
+            let u = (p - a).perp_dot(ac) / det;
+            let v = ab.perp_dot(p - a) / det;
+            u >= 0.0 && v >= 0.0 && u + v <= 1.0
+        }))
+    }
+
     pub fn new(level: &crate::level::Level) -> Ground {
         let mut roads: HashMap<(i32, i32), Vec<[Vec3; 3]>> = HashMap::new();
         for b in level.roads.iter().filter(|b| b.ground) {
@@ -1297,6 +1331,10 @@ const OWN_KEYS: u64 = 1 << 56;
 pub const WORLD_KEYS: u64 = 1 << 57;
 
 impl Particles {
+    pub fn ground(&self) -> Option<&Ground> {
+        self.ground.as_ref()
+    }
+
     /// Имена систем: `<ParticlesServer><Item id file>` из `commonservers.xml` и `servers.xml` карты (первое имя
     /// остаётся, как `AddItem` с уже известным именем).
     pub fn new(game: &Game, map_dir: Option<&std::path::Path>, ground: Option<Ground>) -> Particles {
@@ -1502,11 +1540,11 @@ impl Particles {
         }
     }
 
-    /// Множители частиц узла (пыль колёс, №257): размера, альфы цвета и жизни (рождённые раньше живут свою).
-    pub fn set_scale(&mut self, key: u64, size: f32, alpha: f32, life: f32) {
+    /// Пометить дымовые системы колёсной пыли, в том числе для переноса ветром после отпускания узла.
+    pub fn set_wheel_dust(&mut self, key: u64, size: f32, alpha: f32) {
         if let Some(n) = self.nodes.get_mut(&key) {
             for (_, l) in &mut n.lists {
-                (l.size_mul, l.alpha_mul, l.life_mul) = (size, alpha, life);
+                (l.size_mul, l.alpha_mul, l.wheel_dust) = (size, alpha, true);
             }
         }
     }
@@ -1525,7 +1563,7 @@ impl Particles {
     }
 
     /// Ход частиц на `ms` миллисекунд (`SgParticlesNode::Think` → `UpdateItem`): скорость узла — по сдвигу его матрицы.
-    pub fn update(&mut self, ms: u32) {
+    pub fn update(&mut self, ms: u32, airflow: Option<Airflow>) {
         self.pending_ms += ms;
         let ms = std::mem::take(&mut self.pending_ms);
         if ms == 0 {
@@ -1555,11 +1593,15 @@ impl Particles {
                     l.world_vel = Vec3::ZERO;
                 }
                 l.xform = n.xform;
-                self.systems[*s].update(l, dt, 1.0, &mut self.rng, &mut self.splinters);
+                let dust_airflow = if l.wheel_dust { airflow } else { None };
+                self.systems[*s].update(l, dt, dust_airflow, &mut self.rng, &mut self.splinters);
                 l.update_bounds(&self.systems[*s]);
                 // `IsFree`: пуст больше двух раз. Пока фаза запуска не прошла, список пуст по праву — не в счёт.
                 if l.particles.is_empty() && l.start1 <= l.phase_time {
                     l.empty_times += 1;
+                } else if l.wheel_dust {
+                    // Паузы рождения у стоящего колеса не считаются после появления новой пыли.
+                    l.empty_times = 0;
                 }
                 free &= l.empty_times > 2;
             }
@@ -1956,6 +1998,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn released_wheel_dust_follows_wind_and_outlives_stock_smoke() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let air = Some(Airflow { velocity: Vec2::X * 8.0, travel: Vec2::ZERO });
+        let run = |wheel_dust, airflow| {
+            let mut ps = Particles::new(&game, None, None);
+            let effect = [("PS_SMALLGROUNDSPLASH_SMOKE".into(), false)];
+            let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
+            let system = ps.nodes[&key].lists[0].0;
+            ps.systems[system].emitter.ttl_min = 1.5;
+            ps.systems[system].emitter.ttl_max = 1.5;
+            if wheel_dust {
+                ps.set_wheel_dust(key, 1.0, 1.0);
+                ps.set_density(key, 0.0);
+                for _ in 0..8 { ps.update(17, airflow); }
+                ps.set_density(key, 1.0);
+            }
+            ps.update(50, airflow);
+            let ttl = ps.nodes[&key].lists[0].1.particles[0].ttl;
+            ps.stop(key, false);
+            for _ in 0..30 { ps.update(17, airflow); }
+            let p = &ps.nodes[&key].lists[0].1.particles[0];
+            let pos = p.origin + p.locorigin;
+            for _ in 0..90 { ps.update(17, airflow); }
+            let remaining = ps.node_particles(key);
+            for _ in 0..120 { ps.update(17, airflow); }
+            assert!(!ps.nodes.contains_key(&key));
+            (ttl, pos, remaining)
+        };
+        let (ttl, pos, remaining) = run(true, air);
+        let (stock_ttl, stock_pos, stock_remaining) = run(true, None);
+        assert_eq!(run(false, air), run(false, None));
+        assert!((ttl - stock_ttl * 1.8).abs() < 0.001);
+        assert!(pos.x > stock_pos.x + 1.0, "{pos:?} → {stock_pos:?}");
+        assert!(remaining > 0);
+        assert_eq!(stock_remaining, 0);
+    }
+
     /// Смена действия отпускает вспышку, но её узел остаётся на дуле до конца жизни.
     #[test]
     fn released_effect_follows_parent() {
@@ -1965,13 +2045,13 @@ mod tests {
         let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], local, false).unwrap();
         ps.attach(key, 7, local);
         ps.add_particles(key, &[Vec3::Y]);
-        ps.update(17);
+        ps.update(17, None);
         let count = ps.count().1;
         assert!(count > 0);
         ps.stop(key, false);
         let world = Mat4::from_rotation_translation(Quat::from_rotation_y(0.7), Vec3::new(12.0, 3.0, 5.0));
         ps.move_parent(7, Some(world));
-        ps.update(17);
+        ps.update(17, None);
         assert_eq!(ps.nodes[&key].xform, world * local);
         assert_eq!(ps.count().1, count, "отпущенные частицы доигрывают");
         // Повторное использование номера модели не забирает старый эффект.
@@ -1979,7 +2059,7 @@ mod tests {
         ps.move_parent(7, Some(Mat4::IDENTITY));
         assert_eq!(ps.nodes[&key].xform, world * local);
         for _ in 0..100 {
-            ps.update(17);
+            ps.update(17, None);
         }
         assert!(!ps.nodes.contains_key(&key), "доигравший узел удаляется");
         assert!(!ps.children.contains_key(&7));
@@ -2007,7 +2087,7 @@ mod tests {
         let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
         ps.attach(key, 10, Mat4::IDENTITY);
         ps.stop(key, false);
-        for _ in 0..600 { ps.update(17); }
+        for _ in 0..600 { ps.update(17, None); }
         assert!(!ps.nodes.contains_key(&key));
         assert!(!ps.children.contains_key(&10));
     }
@@ -2021,7 +2101,7 @@ mod tests {
         let at = Vec3::new(0.0, 0.0, 0.0);
         ps.spawn(&game, None, &[("PS_LENS_D1".into(), false)], Mat4::from_translation(at), false).expect("узел");
         for _ in 0..30 {
-            ps.update(17);
+            ps.update(17, None);
         }
         let width = |ps: &Particles, d: f32| {
             let f = ps.frame(at + Vec3::new(0.0, 0.0, -d), Vec3::X, Vec3::Y, None, false);
@@ -2093,14 +2173,14 @@ mod tests {
         let key = ps.spawn(&game, None, &[("PS_CYCLOPS01_EX_MAIN1".into(), false)], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
         let mut most = 0;
         for _ in 0..60 {
-            ps.update(17);
+            ps.update(17, None);
             most = most.max(ps.count().1);
         }
         assert!(most > 0, "частиц нет");
         let f = ps.frame(Vec3::new(100.0, 50.0, 90.0), Vec3::X, Vec3::Y, None, false);
         let _ = f;
         for _ in 0..2000 {
-            ps.update(50);
+            ps.update(50, None);
         }
         assert!(!ps.nodes.contains_key(&key) || ps.count().1 < most, "эффект не кончается");
     }
@@ -2117,7 +2197,7 @@ mod tests {
         ps.add_particles(key, &[from, end]);
         ps.move_particles(key, &[from, at]);
         ps.stop(key, false);
-        ps.update(17);
+        ps.update(17, None);
         assert_eq!(ps.count().1, 2);
         let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None, false);
         let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
@@ -2130,13 +2210,13 @@ mod tests {
         // Машина уехала и повернула: узел стоит, начало ставится к новому дулу, конец — в ту же точку попадания.
         let muzzle = Vec3::new(6.0, 1.0, 0.0);
         ps.move_particles(key, &[muzzle, at]);
-        ps.update(17);
+        ps.update(17, None);
         let f = ps.frame(Vec3::new(40.0, 1.0, -30.0), Vec3::X, Vec3::Y, None, false);
         let xs: Vec<f32> = f.vertices.iter().map(|v| v.pos[0]).collect();
         let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
         assert!((lo - muzzle.x).abs() < 0.5 && (hi - at.x).abs() < 0.5, "полоса за дулом {lo}..{hi}");
         for _ in 0..30 {
-            ps.update(17);
+            ps.update(17, None);
         }
         assert!(!ps.nodes.contains_key(&key), "узел трассера не ушёл");
     }

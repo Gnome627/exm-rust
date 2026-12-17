@@ -60,14 +60,6 @@ pub enum State {
     Action,
 }
 
-/// Личное гостя сети, снятое до итога хоста (`Script::personal_keep`, №282): ход личных триггеров (имя, состояние,
-/// счётчик, от чьего лица) и значения личных переменных (номер триггера, имя, значение Lua).
-#[derive(Default)]
-pub struct PersonalKept {
-    triggers: Vec<(String, State, i32, Option<i32>)>,
-    vars: Vec<(i32, String, Value)>,
-}
-
 /// Триггер карты: события, при которых он срабатывает, и его функция.
 pub struct Trigger {
     pub name: String,
@@ -93,14 +85,6 @@ pub struct Trigger {
     /// Номер первого поднятого события (`World::event_seq`), которое триггер ещё слышит: включённый триггер подписан на
     /// события с этой минуты (`m_eventRecipients`), а поднятые раньше — уже разосланы (`CauseEvent` → `PostMessage`).
     pub since: u64,
-    /// От чьего лица выполнить скрипт (`Shared::acting`): машина другого игрока сети, вызвавшая событие локации.
-    pub acting: Option<i32>,
-    /// Включён (`Activate`) из скрипта от лица другого игрока: и сам выполнится от его лица (ролик выезда
-    /// `RolikExitToMap12` разворачивает машину того, кто въехал в `ToR1M2`).
-    pub inherit: Option<i32>,
-    /// Скрипт пересаживает игрока (`g_Player:AddChild`, `AddPlayerNewVehicle`, `CapturePlayerVehicle`): в сети от лица
-    /// гостя его выполняет гость у себя (`Shared::forward`, решение пользователя 23.11.2026, №346).
-    pub swaps_player: bool,
 }
 
 // Booster Mod r1m1 обращается к машине через необъявленную переменную с именем команды.
@@ -170,11 +154,6 @@ fn booster_construction_script(name: &str, script: &str) -> Option<String> {
     })
 }
 
-/// Скрипт триггера пересаживает игрока (без закомментированного `--`).
-fn swaps_player(script: &str) -> bool {
-    script.lines().map(|l| l.split("--").next().unwrap_or("")).any(|l| l.contains("g_Player:AddChild") || l.contains("AddPlayerNewVehicle") || l.contains("CapturePlayerVehicle"))
-}
-
 /// Общие данные скриптов и движка: реестр объектов, триггеры, сводка.
 pub struct Shared {
     pub world: World,
@@ -225,13 +204,8 @@ pub struct Shared {
     /// Просьбы скриптов к погоде (`UpdateWeather`, `SetWeather`): `None` — пересчитать время суток,
     /// номер — сменить погоду и пересчитать.
     pub weather: Vec<Option<usize>>,
-    /// Сеть, гость: погода хоста из итога сюжета (`worldsync`) — номер, как у `SetWeather`.
-    pub net_weather: Option<usize>,
     /// Просьбы скриптов к музыке: `Some(имя)` — `PlayCustomMusic`, `None` — `StopPlayingCustomMusic`.
     pub music: Vec<Option<String>>,
-    /// Хост сетевой игры: действия скриптов, которых не видно в командах боя (музыка, пути пешеходов), — гостям
-    /// (`drive/netops.rs`).
-    pub net_ops: Vec<crate::net::Op>,
     /// `PauseRadio` / `ResumeRadio`: радио молчит.
     pub radio_paused: bool,
     /// `ShowDeathMenu`: меню гибели (`UM_SHOWGAMEMENU` с `DEATH_LEVEL_NAME`), окна сообщений — закрыть отменой.
@@ -273,9 +247,6 @@ pub struct Shared {
     pub radar: RadarSettings,
     /// Скрипт попросил автосохранение (`SavesManager:AutoSave(имя)`): имя сейва (пусто — имя карты).
     pub autosave: Option<String>,
-    /// Ожидающие сбора личных данных сетевые сохранения хоста.
-    pub net_save_paths: Vec<crate::sim::SaveRequest>,
-    pub net_save_busy: bool,
     /// Можно ли сохраняться (`ObjContainer::m_bSaveAllowed`, `AllowSave` скриптов; каждая загрузка карты —
     /// снова можно, `CServer::Init`).
     pub save_allowed: bool,
@@ -290,36 +261,10 @@ pub struct Shared {
     pub levels: crate::levelinfo::LevelInfos,
     /// Окно сообщения, которого ждёт триггер (`MsgManager:ShowMsgBox`): его покажет интерфейс.
     pub ask: Option<Ask>,
-    /// Сеть, у хоста: триггер выполняется от лица другого игрока — машина его в реестре (`World::remote`).
-    /// `g_Player:GetVehicle()` отдаёт её, окно сообщения уходит ему, `PassToMap` — с ним инициатором (решение
-    /// пользователя 27.10.2026, issue #34: выезд гостя с карты).
-    pub acting: Option<i32>,
-    /// Сеть: с прошлого раза выполнялся личный триггер (`netpersonal`, №282) — скачок своей машины от него (переезд
-    /// Пешта) не сюжетный, хост не собирает к себе гостей (`Drive::net_place_host` забирает флажок).
-    pub personal_ran: bool,
-    /// Хост сети: триггеры, пересаживающие игрока, дошедшие до выполнения от лица гостя, — машина гостя и имя; их
-    /// выполняет он сам (`net::Op::RunTrigger`, №346).
-    pub forward: Vec<(i32, String)>,
-    /// Гость сети: триггеры, которые он выполняет у себя (присланные хостом и включённые ими), — как личные: итог хоста
-    /// их ход не затирает (№346). Карта и имя.
-    pub local_triggers: HashSet<(String, String)>,
-    /// Выполняется местный триггер гостя: что он включит — тоже местное.
-    pub local_run: bool,
-    /// Гость: машины мира хоста, в которые он пересел местным триггером (`net::Message::Took`).
-    pub took: Vec<i32>,
-    /// Сеть, хост: замечают ли локации машины других игроков («Активация триггеров гостями», пожелание #34).
-    pub remote_triggers: bool,
     /// Переезд на другую карту, начатый `PassToMap` (`thePassageData`).
     pub passage: Option<Passage>,
     /// Справка (`HelpManager`): автосправка и показанные экраны профиля, просьбы скриптов показать справку.
     pub help: HelpState,
-    /// Сеть в торговле (`netshop`): замки кабин, кузовов и машин мастерской и вид прилавков хоста.
-    pub net_shop: crate::netshop::State,
-    /// Примерка скина в мастерской (№215): машина и купленный скин, пока окно скинов открыто. Другим игрокам сети
-    /// уходит купленный — примерка видна только своему экрану (решение пользователя 10.11.2026).
-    pub skin_preview: Option<(i32, i32)>,
-    /// Сеть в ящиках (`netchest`): ящики хоста у гостя и вклады гостей у хоста.
-    pub net_chest: crate::netchest::State,
 }
 
 /// Справка профиля (`PP_AUTOHELP_ENABLED`, `PP_HELP_ID_*`) и просьбы `HelpManager:ShowHelp` (строка справки, можно ли
@@ -344,8 +289,6 @@ pub struct Ask {
     pub text: String,
     pub buttons: u32,
     pub pause: bool,
-    /// Триггер выполняется от лица другого игрока сети (`Shared::acting`): спросить его машину, а не показывать здесь.
-    pub remote: Option<i32>,
 }
 
 /// Переезд (`PassageData`): куда, в какую локацию, курс (-1 — от парной локации) и сколько секунд
@@ -357,8 +300,6 @@ pub struct Passage {
     pub angle: i32,
     pub immediate: bool,
     pub fading: f32,
-    /// Переезд начат триггером от лица другого игрока сети (машина в реестре хоста): сбор у него, отменяет он.
-    pub initiator: Option<i32>,
 }
 
 /// Скрипты и консоль игры (`g_Console`): текст в вывод (`PrintF`), строки как набранные (`InputLine`), команды
@@ -998,11 +939,10 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                 let s = shared(lua);
                 let sh = s.borrow();
                 let mut r = sh.world.relations.borrow_mut();
-                // Сюжет: отношение к игроку — у всех игроков сети (#115).
                 if set {
-                    r.set_story(a, b, v);
+                    r.set(a, b, v);
                 } else {
-                    r.inc_story(a, b, v);
+                    r.inc(a, b, v);
                 }
                 Ok(())
             })
@@ -1155,10 +1095,6 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                     if let Handle::Entity(c) = *child.borrow::<Handle>()? {
                         let s = shared(lua);
                         let mut sh = s.borrow_mut();
-                        // Гость пересел местным триггером в машину мира хоста (№346): хост уберёт свою копию.
-                        if sh.local_run && sh.world.player == Some(id) && sh.world.player_vehicle() != Some(c) {
-                            sh.took.push(c);
-                        }
                         let w = &mut sh.world;
                         w.adopt(id, c);
                         if w.player == Some(id) {
@@ -1271,8 +1207,11 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                         Some(parts) => crate::skins::set(&w.skin_cache, parts, skin),
                         None => skin,
                     };
-                    if let Some(e) = w.get_mut(id) {
+                    if let Some(e) = w.get_mut(id).filter(|e| e.skin != skin) {
                         e.skin = skin;
+                        if !matches!(e.kind, Kind::Vehicle(_)) {
+                            w.model_skin_changes.insert(id);
+                        }
                     }
                     // Случайный скин нового объекта у оригинала ставится при создании (`CreateObject` → `SetRandomSkin`), до
                     // этого `SetSkin`; у нас просьба ждёт `sync` и затёрла бы скин скрипта (Лиса r1m1 в катсценах не голубая).
@@ -1346,10 +1285,7 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                     f!(move |lua, _: Value| {
                         let s = shared(lua);
                         let sh = s.borrow();
-                        let v = match sh.acting {
-                            Some(a) if sh.world.player == Some(id) => Some(a),
-                            _ => sh.world.player_vehicle_of(id),
-                        };
+                    let v = sh.world.player_vehicle_of(id);
                         Ok(v.and_then(|v| sh.world.get(v)).and_then(|e| e.health).map_or(0.0, |h| if max { h.1 } else { h.0 }))
                     })
                 },
@@ -1411,12 +1347,8 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                 "GetVehicle" => f!(move |lua, _: Value| {
                     let sh = shared(lua);
                     let v = {
-                        let sh = sh.borrow();
-                        // Триггер от лица другого игрока сети: машина игрока — его.
-                        match sh.acting {
-                            Some(a) if sh.world.player == Some(id) => Some(a),
-                            _ => sh.world.player_vehicle(),
-                        }
+                    let sh = sh.borrow();
+                    sh.world.player_vehicle()
                     };
                     object(lua, v)
                 }),
@@ -1431,15 +1363,10 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     sh.world.add_money(id, m);
-                    // Хост сетевой игры: награду скрипта получают и гости (каждый себе); списание — только хост
-                    // (issue #34, решение пользователя 27.10.2026).
-                    if m > 0 && sh.net_shop.on && sh.net_shop.host && sh.world.player == Some(id) {
-                        sh.net_ops.push(crate::net::Op::Money { amount: m.min(i32::MAX as i64) as i32 });
-                    }
                     Ok(())
                 }),
                 // Переменные триггера (`Trigger::SetVar`, `Var`): любое значение Lua по имени.
-                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = __AICopy(v); if __LocalRun then __LocalVars = __LocalVars or {}; __LocalVars[k] = true end end").set_name("SetVar").eval(),
+                "SetVar" => lua.load("return function(self, k, v) local t = __TriggerVars[self:GetId()] or {}; __TriggerVars[self:GetId()] = t; t[k] = __AICopy(v) end").set_name("SetVar").eval(),
                 "Var" => lua.load("return function(self, k) local t = __TriggerVars[self:GetId()]; return __AIParam(t and t[k]) end").set_name("Var").eval(),
                 // Список объектов триггера (`AddTriggeredObjectID`; номера без проверки, повтор не отсекается).
                 "AddTriggeredObjectID" | "GetTriggeredObjectAmount" | "GetTriggeredObjectID" if matches!(s.borrow().world.get(id).map(|e| e.kind), Some(Kind::Trigger(_))) => {
@@ -1492,23 +1419,15 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                         let mut sh = s.borrow_mut();
                         let clock = sh.world.clock;
                         let seq = sh.world.event_seq();
-                        let acting = sh.acting;
-                        // Гость: включённое местным триггером — тоже местное (№346).
-                        if key == "Activate" && sh.local_run {
-                            let entry = (sh.world.level_name.clone(), sh.triggers[i].name.clone());
-                            sh.local_triggers.insert(entry);
-                        }
                         let t = &mut sh.triggers[i];
                         Ok(match key.as_str() {
                             "Activate" => {
                                 activate(t, clock, seq);
-                                t.inherit = acting;
                                 Value::Nil
                             }
                             "Deactivate" => {
                                 t.state = State::Off;
                                 t.count = 0;
-                                t.inherit = None;
                                 Value::Nil
                             }
                             "IsActivated" => Value::Boolean(t.state != State::Off),
@@ -1931,9 +1850,6 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                         let props = w.walker_props.get(&proto).copied().unwrap_or_default();
                         let walker = w.walkers.entry(id).or_insert_with(|| crate::walkers::Walker::new(props));
                         let ok = if set { walker.set_path(&name, &path) } else { walker.add_path(&name, &path) };
-                        if ok && sh.net_shop.on && sh.net_shop.host {
-                            sh.net_ops.push(crate::net::Op::WalkPath { id, name: name.clone(), set });
-                        }
                         if !ok {
                             println!("Error: path '{name}' не {} пешеходу {id}", if set { "задан" } else { "добавлен" });
                         }
@@ -2873,17 +2789,12 @@ pub struct Script {
     pub quests: Rc<crate::quests::QuestStates>,
     /// Триггер, который ждёт ответа окна сообщения (сопрограмма), и триггеры этого шага после него.
     /// Триггер, ждущий ответа окна сообщения: сопрограмма, номер, имя, от чьего лица, остальные триггеры шага.
-    waiting: Option<(mlua::Thread, usize, String, Option<i32>, Vec<(usize, String, i32, Option<i32>)>)>,
+    waiting: Option<(mlua::Thread, usize, String, Vec<(usize, String, i32)>)>,
     /// Покинутые карты этой игры (`SaveVisitedMap` во временную папку, `<карта>.xml` сейва): сцена карты без
     /// игрока, записанная при отъезде, по имени карты. Вернувшись, игрок застаёт её такой (`LoadVisitedMap`).
     saved_maps: HashMap<String, crate::formats::xml::Element>,
     /// Команды спутников, уехавшие с игроком: их ход и ИИ (у оригинала команда переезжает объектом целиком).
     passing_teams: Vec<(i32, Option<TeamState>, Option<Ai>)>,
-    /// Сеть, гость: сюжет общий и идёт у хоста (`MULTYPLAYER-TODO.md`, «Сюжет и катсцены») — триггеры карты не
-    /// срабатывают. Города, торговля, реплики и квесты бармена — не триггеры карты, они идут.
-    pub muted: bool,
-    /// Сетевая игра (хост или гость): действуют личные триггеры (`netpersonal`, №282).
-    pub net: bool,
 }
 
 
@@ -2988,9 +2899,7 @@ impl Script {
             caravan_hits: Vec::new(),
             forced_fire: HashMap::new(),
             weather: Vec::new(),
-            net_weather: None,
             music: Vec::new(),
-            net_ops: Vec::new(),
             radio_paused: false,
             death_menu: false,
             boss_indicator: -1,
@@ -3014,12 +2923,7 @@ impl Script {
             effects: Vec::new(),
             radar: RadarSettings::default(),
             autosave: None,
-            net_save_paths: Vec::new(),
-            net_save_busy: false,
             help: HelpState::default(),
-            net_shop: Default::default(),
-            skin_preview: None,
-            net_chest: Default::default(),
             save_allowed: true,
             messages: Vec::new(),
             talk: Talk::default(),
@@ -3028,13 +2932,6 @@ impl Script {
             ))),
             levels: crate::levelinfo::LevelInfos::load(root),
             ask: None,
-            acting: None,
-            personal_ran: false,
-            forward: Vec::new(),
-            local_triggers: HashSet::new(),
-            local_run: false,
-            took: Vec::new(),
-            remote_triggers: true,
             passage: None,
         }));
         lua.set_app_data(shared.clone());
@@ -3050,7 +2947,7 @@ impl Script {
             .unwrap_or_else(|| "data/gamedata/Quests.xml".into());
         let quests = Rc::new(crate::quests::QuestStates::new(Rc::new(crate::quests::Quests::load(&root.join(quests_path.replace('\\', "/"))))));
         lua.set_app_data(quests.clone());
-        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new(), muted: false, net: false };
+        let mut script = Script { lua, root: root.to_path_buf(), shared, quests, waiting: None, saved_maps: HashMap::new(), passing_teams: Vec::new() };
         script.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         script.run_file("data\\scripts\\core.lua");
         // Окна интерфейса заводит менеджер интерфейса (`TruxxUIManager`).
@@ -3292,13 +3189,9 @@ impl Script {
                 if let Some(wg) = g.child("WeaponGroupManager") {
                     sh.world.weapon_groups = crate::weapongroups::WeaponGroups::load_xml(wg);
                 }
-                // Гость сети: свои личные отклонения отношений поверх таблицы хоста (#115).
-                if let Some(nr) = g.child("NetRelations") {
-                    sh.world.net_relations = crate::world::parse_net_relations(nr);
-                    sh.world.overlay_net_relations();
-                }
                 if let Some(li) = g.child("LevelInfoManager") {
                     sh.levels.load_save(li);
+                    sh.levels.restore_repaired_towns(&mut sh.world);
                 }
                 sh.levels.load_saved_list(Some(g));
                 sh.journal.load_save(g);
@@ -3404,6 +3297,9 @@ impl Script {
             let groups = std::mem::take(&mut sh.world.weapon_groups);
             let names = std::mem::take(&mut sh.world.dynamic.names);
             sh.world = world;
+            if again {
+                sh.levels.restore_repaired_towns(&mut sh.world);
+            }
             sh.submarines.clear();
             sh.graph.change_map(&sh.cine_root, map_dir);
             sh.world.stats = stats;
@@ -3578,9 +3474,7 @@ impl Script {
                 // Пауза, если не сказано `false` (`SpawnMessageBox` и `false` превращает в паузу).
                 let pause = !matches!(pause, Value::Boolean(false));
                 println!("окно сообщения {id}: {}", msg.text);
-                // От лица другого игрока: спросить его, мир хоста не останавливать.
-                let remote = sh.acting;
-                sh.ask = Some(Ask { id, text: msg.text, buttons: msg.buttons, pause: pause && remote.is_none(), remote });
+                sh.ask = Some(Ask { id, text: msg.text, buttons: msg.buttons, pause });
                 Ok(None)
             })?,
         )?;
@@ -3606,8 +3500,7 @@ impl Script {
                 println!("Passing to map '{map}', location '{location}', angle = {angle}, immediate = {}", immediate as i32);
                 // Переезд, уже начатый, затирается (как в оригинале).
                 let sh = shared(lua);
-                let initiator = sh.borrow().acting;
-                sh.borrow_mut().passage = Some(Passage { map, location, angle, immediate, fading: 0.0, initiator });
+                sh.borrow_mut().passage = Some(Passage { map, location, angle, immediate, fading: 0.0 });
                 Ok(())
             })?,
         )?;
@@ -3647,15 +3540,6 @@ impl Script {
                     let text = text(&first.as_bytes());
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
-                    // Хост сетевой игры: сообщение сюжета видят и гости (`drive/netops.rs`).
-                    if sh.net_shop.on && sh.net_shop.host {
-                        let params = params.iter().filter_map(|p| match p {
-                            MsgParam::Num(n) => Some((true, n.to_string())),
-                            MsgParam::Str(s) => Some((false, s.clone())),
-                            _ => None,
-                        });
-                        sh.net_ops.push(crate::net::Op::Fading { important, by_id, text: text.clone(), params: params.collect() });
-                    }
                     sh.messages.push(Message { important, by_id, text, params });
                     Ok(())
                 })?,
@@ -3710,9 +3594,6 @@ impl Script {
                     let s = shared(lua);
                     let mut sh = s.borrow_mut();
                     let name = n.to_string_lossy().to_string();
-                    if sh.net_shop.on && sh.net_shop.host {
-                        sh.net_ops.push(crate::net::Op::Music(Some(name.clone())));
-                    }
                     sh.music.push(Some(name));
                 }
                 Ok(())
@@ -3752,9 +3633,6 @@ impl Script {
         g.set("StopPlayingCustomMusic", lua.create_function(|lua, _: Variadic<Value>| {
             let s = shared(lua);
             let mut sh = s.borrow_mut();
-            if sh.net_shop.on && sh.net_shop.host {
-                sh.net_ops.push(crate::net::Op::Music(None));
-            }
             sh.music.push(None);
             Ok(())
         })?)?;
@@ -3963,9 +3841,6 @@ impl Script {
                 count: 0,
                 obj_ids: Vec::new(),
                 since: 0,
-                acting: None,
-                inherit: None,
-                swaps_player: t.child("script").is_some_and(|s| swaps_player(&s.text)),
             };
             for e in t.children_named("event") {
                 let id = e.attr("eventid").unwrap_or("").trim().to_string();
@@ -4164,11 +4039,10 @@ impl Script {
             let raised: Vec<(String, String, u64)> = events.into_iter().map(|(ev, id, seq)| (ev, sh.world.get(id).map(|e| e.name.clone()).unwrap_or_default(), seq)).collect();
             // Кто где: машины в локациях (`GE_OBJECT_ENTERS_LOCATION` и соседние события).
             // Локации видят машины и платформу-босса (`m_targetClasses`: `Vehicle`, `Boss02`).
-            let remote_off = !sh.remote_triggers;
             // Машина скрипта (`CreateVehicleEx`) для локаций есть сразу, ещё до сборки боем (`Kind::Vehicle(None)` до `sync`):
             // окно делает за кадр несколько шагов и `sync` после них, и иначе первые кадры локаций (`m_numFramesPassed <= 2`)
             // проходили без неё — облёт главного меню начинался через 0,3–0,7 с (№149). Машины на прилавке (`holder`) — не в мире.
-            let movers: Vec<(i32, Vec3, i32, f32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(_)) && e.holder.is_none() && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).filter(|e| !(remote_off && sh.world.remote.contains(&e.id))).map(|e| (e.id, e.pos, e.belong, sh.world.intersection_radii.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(0.0))).collect();
+            let movers: Vec<(i32, Vec3, i32, f32)> = sh.world.entities.iter().filter(|e| e.alive && ((matches!(e.kind, Kind::Vehicle(_)) && e.holder.is_none() && !matches!(e.class.as_str(), "Boss03" | "Boss04" | "Boss04Station" | "Boss04Drone")) || e.class == "Boss02")).map(|e| (e.id, e.pos, e.belong, sh.world.intersection_radii.get(&e.prototype.to_ascii_lowercase()).copied().unwrap_or(0.0))).collect();
             let mut location_events: HashMap<i32, Vec<(&'static str, i32)>> = HashMap::new();
             // Неактивная локация (`Active`, свойство 53) никого не проверяет (`Location::Update`): ни событий, ни переезда.
             let mut locations: HashSet<i32> = sh.triggers.iter().flat_map(|t| t.events.iter()).filter(|(e, _)| e.contains("LOCATION")).filter_map(|(_, o)| sh.world.find(o)).filter(|l| !sh.world.inactive.contains(l)).collect();
@@ -4272,19 +4146,16 @@ impl Script {
                     let level = sh.world.level_name.clone();
                     sh.world.stats.zero_level(&level);
                     println!("Passing to map '{map}', location '{location}', angle = -1, immediate = 0");
-                    sh.passage = Some(Passage { map: map.to_string(), location: location.to_string(), angle: -1, immediate: false, fading: 0.0, initiator: None });
+                    sh.passage = Some(Passage { map: map.to_string(), location: location.to_string(), angle: -1, immediate: false, fading: 0.0 });
                 }
             }
             let sh = &mut *sh;
-            let personal = self.personal_rules(&sh.world.level_name);
             let passing = sh.passage.as_ref().is_some_and(|p| !p.immediate);
-            let net_passing = !sh.world.remote.is_empty() && passing;
             for t in sh.triggers.iter_mut() {
                 if t.state != State::Wait {
                     continue;
                 }
                 let mut fire: Option<String> = None;
-                let mut acting = None;
                 if t.period.is_some() && clock >= t.due {
                     t.due = clock + t.period.unwrap_or(0.0) as f64;
                     fire = Some(t.name.clone());
@@ -4307,9 +4178,6 @@ impl Script {
                             hit
                         },
                         // Бессмертная машина без здоровья — каждый шаг (бой); смертная его не шлёт, она гибнет.
-                        // Сеть: переезд уже идёт (сбор у выезда) — второй выезд не спрашивает: хост, подъехав к
-                        // начавшему переезд гостю, иначе получал своё «Выехать?», и окно останавливало мир.
-                        e if e.contains("LOCATION") && net_passing => false,
                         e if e.contains("LOCATION") && passing && sh.world.find(obj).is_some_and(|loc| sh.world.passages.contains_key(&loc)) => false,
                         e if e.contains("LOCATION") => {
                             let mut hit = false;
@@ -4331,30 +4199,17 @@ impl Script {
                         fire = Some(obj.clone());
                         t.call_event = event.clone();
                         t.call_obj_id = sh.world.find_present(obj).unwrap_or(-1);
-                        // Событие локации от машины другого игрока сети (а своей там нет) — скрипт от его лица.
-                        if event.contains("LOCATION") {
-                            let whos: Vec<i32> = sh.world.find(obj).and_then(|loc| location_events.get(&loc)).map(|l| l.iter().filter(|(k, _)| k == event).map(|(_, w)| *w).collect()).unwrap_or_default();
-                            if !whos.iter().any(|w| Some(*w) == player_vehicle) {
-                                acting = whos.into_iter().find(|w| sh.world.remote.contains(w));
-                            }
-                        }
                     }
-                }
-                // Личный триггер сети (№282) — только от своей машины: чужая в локации его не будит.
-                if fire.is_some() && acting.is_some() && personal.is_some_and(|p| p.triggers.contains(&t.name)) {
-                    t.obj_ids.retain(|w| !sh.world.remote.contains(w));
-                    continue;
                 }
                 if let Some(by) = fire {
                     t.state = State::Action;
                     t.call_obj = by;
-                    t.acting = acting.or(t.inherit);
                 }
             }
             for (i, t) in sh.triggers.iter_mut().enumerate() {
                 if t.state == State::Action && t.has_script {
                     t.state = State::Wait;
-                    due.push((i, t.name.clone(), t.entity, t.acting.take()));
+                    due.push((i, t.name.clone(), t.entity));
                 }
             }
         }
@@ -4444,181 +4299,28 @@ impl Script {
                 }
             }
         }
-        if !self.muted {
-            let due = self.forward_to_guests(due);
-            self.run_triggers(due);
-            return;
-        }
-        // Гость сети: свои — только личные триггеры (№282) и местные (присланные хостом, №346).
-        let level = self.shared.borrow().world.level_name.clone();
-        let personal = self.personal_rules(&level);
-        let local = self.shared.borrow().local_triggers.clone();
-        self.run_triggers(due.into_iter().filter(|d| personal.is_some_and(|p| p.triggers.contains(&d.1)) || local.contains(&(level.clone(), d.1.clone()))).collect());
-    }
-
-    /// Хост сети: триггер, пересаживающий игрока, от лица гостя не выполняется здесь, а уходит гостю (решение пользователя
-    /// 23.11.2026, №346, #123: «Взять уцелевший грузовик» мода nekto пересаживал хоста). Триггер по времени у хоста
-    /// гаснет — иначе уходил бы каждый период.
-    fn forward_to_guests(&self, due: Vec<(usize, String, i32, Option<i32>)>) -> Vec<(usize, String, i32, Option<i32>)> {
-        if !self.net {
-            return due;
-        }
-        let mut sh = self.shared.borrow_mut();
-        let mut keep = Vec::with_capacity(due.len());
-        for d in due {
-            let (i, acting) = (d.0, d.3);
-            match acting.filter(|_| sh.triggers.get(i).is_some_and(|t| t.swaps_player)) {
-                Some(vehicle) => {
-                    if sh.triggers[i].period.is_some() {
-                        sh.triggers[i].state = State::Off;
-                    }
-                    println!("сеть: триггер {} — гостю (машина {vehicle})", d.1);
-                    sh.forward.push((vehicle, d.1));
-                }
-                None => keep.push(d),
-            }
-        }
-        keep
-    }
-
-    /// Гость сети: выполнить у себя триггер, присланный хостом (`net::Op::RunTrigger`, №346); он и что он включит — местные.
-    pub fn run_forwarded(&mut self, name: &str) {
-        let (level, found) = {
-            let sh = self.shared.borrow();
-            (sh.world.level_name.clone(), sh.triggers.iter().position(|t| t.name == name && t.has_script).map(|i| (i, sh.triggers[i].entity)))
-        };
-        let Some((i, entity)) = found else { return };
-        println!("сеть: хост прислал триггер {name}");
-        self.shared.borrow_mut().local_triggers.insert((level, name.to_string()));
-        let before = self.shared.borrow().world.player_vehicle();
-        self.run_triggers(vec![(i, name.to_string(), entity, None)]);
-        // Прежняя машина — оставленная: видна гостю (мод даёт минуту забрать из неё груз), её части остаются объектами.
-        let mut sh = self.shared.borrow_mut();
-        if let Some(old) = before.filter(|&o| sh.world.player_vehicle() != Some(o)) {
-            sh.world.left_vehicles.insert(old);
-        }
-    }
-
-    /// Гость: идёт ли местный триггер (`local_run` и `__LocalRun` для `SetVar`).
-    fn set_local_run(&self, name: &str) {
-        let on = self.muted && {
-            let sh = self.shared.borrow();
-            sh.local_triggers.contains(&(sh.world.level_name.clone(), name.to_string()))
-        };
-        self.shared.borrow_mut().local_run = on;
-        let _ = self.lua.globals().set("__LocalRun", on);
-    }
-
-    /// Личные триггеры и переменные карты `level` в сетевой игре (`netpersonal`, №282); вне сети — нет.
-    pub fn personal_rules(&self, level: &str) -> Option<&'static crate::netpersonal::Rules> {
-        if !self.net {
-            return None;
-        }
-        crate::netpersonal::get(&self.root).map(level)
-    }
-
-    /// Гость сети: ход личных триггеров и значения личных переменных — до наложения итога хоста, чтобы вернуть их после.
-    pub fn personal_keep(&self) -> PersonalKept {
-        let level = self.shared.borrow().world.level_name.clone();
-        if !self.net {
-            return PersonalKept::default();
-        }
-        let p = self.personal_rules(&level);
-        let sh = self.shared.borrow();
-        // Местные триггеры гостя (№346) — как личные: и ход, и переменные, которые они писали (`__LocalVars`); и на
-        // карте, где личного списка нет.
-        let local = |name: &str| sh.local_triggers.contains(&(level.clone(), name.to_string()));
-        let triggers = sh.triggers.iter().filter(|t| p.is_some_and(|p| p.triggers.contains(&t.name)) || local(&t.name)).map(|t| (t.name.clone(), t.state, t.count, t.inherit)).collect();
-        let mut names: Vec<String> = p.map(|p| p.vars.iter().cloned().collect()).unwrap_or_default();
-        if let Ok(lv) = self.lua.globals().get::<Table>("__LocalVars") {
-            names.extend(lv.pairs::<String, Value>().filter_map(|kv| kv.ok().map(|(k, _)| k)));
-        }
-        let mut vars = Vec::new();
-        if let Ok(all) = self.lua.globals().get::<Table>("__TriggerVars") {
-            for t in sh.triggers.iter() {
-                let Ok(table) = all.get::<Table>(t.entity) else { continue };
-                for name in &names {
-                    if let Ok(v) = table.get::<Value>(name.as_str()) {
-                        if !v.is_nil() {
-                            vars.push((t.entity, name.clone(), v));
-                        }
-                    }
-                }
-            }
-        }
-        PersonalKept { triggers, vars }
-    }
-
-    fn cine_running(&self) -> bool {
-        self.shared.borrow().cine.mode == crate::cinematic::Mode::Cinematic
-    }
-
-    /// Выполнился личный триггер (`netpersonal`, №282): `personal_ran`, а начатая им катсцена — своя
-    /// (`Cinematic::personal`).
-    fn mark_personal_cine(&self, trigger: &str, was_cine: bool) {
-        let level = self.shared.borrow().world.level_name.clone();
-        if !self.personal_rules(&level).is_some_and(|p| p.triggers.contains(trigger)) {
-            return;
-        }
-        let started = !was_cine && self.cine_running();
-        let mut sh = self.shared.borrow_mut();
-        sh.personal_ran = true;
-        if started {
-            sh.cine.personal = true;
-        }
-    }
-
-    /// Вернуть личное, снятое `personal_keep`, после итога хоста.
-    pub fn personal_restore(&self, kept: PersonalKept) {
-        {
-            let mut sh = self.shared.borrow_mut();
-            for (name, state, count, inherit) in kept.triggers {
-                if let Some(t) = sh.triggers.iter_mut().find(|t| t.name == name) {
-                    (t.state, t.count, t.inherit) = (state, count, inherit);
-                }
-            }
-        }
-        let Ok(all) = self.lua.globals().get::<Table>("__TriggerVars") else { return };
-        for (entity, name, v) in kept.vars {
-            let table = match all.get::<Table>(entity) {
-                Ok(t) => t,
-                Err(_) => match self.lua.create_table() {
-                    Ok(t) => {
-                        let _ = all.set(entity, t.clone());
-                        t
-                    }
-                    Err(_) => continue,
-                },
-            };
-            let _ = table.set(name.as_str(), v);
-        }
+        self.run_triggers(due);
     }
 
     /// Вызвать функции сработавших триггеров по порядку. Каждая идёт сопрограммой: уступила (ждёт
     /// окна сообщения) — остальные ждут вместе с ней (`Script::answer`).
-    fn run_triggers(&mut self, mut due: Vec<(usize, String, i32, Option<i32>)>) {
+    fn run_triggers(&mut self, mut due: Vec<(usize, String, i32)>) {
         due.reverse();
-        while let Some((i, name, entity, acting)) = due.pop() {
+        while let Some((i, name, entity)) = due.pop() {
             *self.shared.borrow_mut().report.fired.entry(name.clone()).or_default() += 1;
             if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
                 println!("триггер {name} (время {:.2} с)", self.shared.borrow().world.clock);
             }
-            self.shared.borrow_mut().acting = acting;
-            self.set_local_run(&name);
-            let was_cine = self.cine_running();
             let result = self.lua.globals().get::<Function>(format!("trigger{name}")).and_then(|f| {
                 let this = self.lua.create_userdata(Handle::Entity(entity))?;
                 let thread = self.lua.create_thread(f)?;
                 thread.resume::<()>(this)?;
                 Ok(thread)
             });
-            self.shared.borrow_mut().acting = None;
-            self.set_local_run("");
-            self.mark_personal_cine(&name, was_cine);
             match result {
                 Ok(thread) if thread.status() == mlua::ThreadStatus::Resumable => {
                     due.reverse();
-                    self.waiting = Some((thread, i, name, acting, due));
+                    self.waiting = Some((thread, i, name, due));
                     return;
                 }
                 Ok(_) => {}
@@ -4644,26 +4346,15 @@ impl Script {
         self.waiting.is_some()
     }
 
-    /// Ждёт ли триггер ответа другого игрока сети (выполняется от его лица): мир хоста не стоит.
-    pub fn waiting_remote(&self) -> bool {
-        self.waiting.as_ref().is_some_and(|w| w.3.is_some())
-    }
-
     /// Ответ окна сообщения (номер кнопки: 1 — «Да»/«ОК», 2 — «Нет», 3 — «Отмена»): ждавший
     /// триггер продолжается, за ним — остальные триггеры того шага.
     pub fn answer(&mut self, r: i32) {
-        let Some((thread, i, name, acting, rest)) = self.waiting.take() else { return };
+        let Some((thread, i, name, rest)) = self.waiting.take() else { return };
         println!("окно сообщения: ответ {r}");
-        self.shared.borrow_mut().acting = acting;
-        self.set_local_run(&name);
-        let was_cine = self.cine_running();
         let result = thread.resume::<()>(r);
-        self.shared.borrow_mut().acting = None;
-        self.set_local_run("");
-        self.mark_personal_cine(&name, was_cine);
         match result {
             Ok(()) if thread.status() == mlua::ThreadStatus::Resumable => {
-                self.waiting = Some((thread, i, name, acting, rest));
+                self.waiting = Some((thread, i, name, rest));
                 return;
             }
             Ok(()) => {}
@@ -5201,101 +4892,6 @@ mod tests {
         (game, script)
     }
 
-    /// №282 (issue #114): итог сюжета хоста у гостя не затирает личное (`netpersonal`: переменная берега Пешта, ход
-    /// триггеров переезда), а общее — переменные, ход прочих триггеров, ворота городов (Пешт открывается по сюжету) —
-    /// доходит.
-    #[test]
-    fn guest_keeps_personal_triggers_under_host_world() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
-        let load = || {
-            let dir = game.root.join("data/maps/r1m3");
-            let world = World::load(&game, &dir, "r1m3", 8192.0);
-            Script::new(&game.root, world, &dir).expect("скрипты")
-        };
-        let mut host = load();
-        host.net = true;
-        let mut guest = load();
-        (guest.net, guest.muted) = (true, true);
-        host.exec(r#"SetVar("globalEnterToPesht", 1) SetVar("exmShared", 5) TActivate("tr_RolikAndPosLeavePesht") TActivate("tr_OpenTownAndShowButtonInPesht") GetEntityByName("Pesht"):SetOpenGateToPlayer(false)"#);
-        guest.exec(r#"SetVar("globalEnterToPesht", -1) SetVar("exmShared", 0)"#);
-        let doc = crate::worldsync::collect(&game, &host);
-        crate::worldsync::apply(&game, &guest, &doc, 0.0);
-        let int = |code: &str| guest.lua.load(code).eval::<i64>().expect(code);
-        assert_eq!(int(r#"return GetVar("globalEnterToPesht").AsInt"#), -1, "личная переменная гостя");
-        assert_eq!(int(r#"return GetVar("exmShared").AsInt"#), 5, "общая переменная — хоста");
-        let on = |name: &str| guest.shared.borrow().triggers.iter().find(|t| t.name == name).map(|t| t.state != State::Off).expect(name);
-        assert!(!on("tr_RolikAndPosLeavePesht"), "личный триггер хост не включает");
-        assert!(on("tr_OpenTownAndShowButtonInPesht"), "общий триггер — как у хоста");
-        let sh = guest.shared.borrow();
-        let pesht = sh.world.find("Pesht").expect("Пешт");
-        assert!(sh.world.closed_gates.contains(&pesht), "ворота Пешта — как у хоста");
-    }
-
-    /// №346 (#123, решение пользователя 23.11.2026): триггер, пересаживающий игрока, от лица гостя хост не выполняет, а
-    /// отдаёт гостю; гость выполняет его у себя (пересел, машина — в `took`), включённое им — местное, и итог хоста не
-    /// затирает ни его ход, ни записанную им переменную.
-    #[test]
-    fn swap_trigger_runs_at_acting_guest() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
-        let dir = game.root.join("data/maps/r1m1");
-        let file = std::env::temp_dir().join(format!("exm_346_{}.xml", std::process::id()));
-        std::fs::write(&file, r#"<triggers>
-<trigger Name="exmSwap" active="0"><event timeout="0.001" eventid="GE_TIME_PERIOD"/><script>
-  local v = CreateNewObject{ prototypeName = "Bug01", objName = "exmVan", belong = 1100 }
-  -- g_Player:AddChild(закомментировано)
-  CapturePlayerVehicle(0, "garage")
-  g_Player:AddChild(getObj("exmVan"))
-  SetVar("exmOld", 7)
-  TActivate("exmAfter")
-  trigger:Deactivate()
-</script></trigger>
-<trigger Name="exmAfter" active="0"><event timeout="60" eventid="GE_TIME_PERIOD"/><script>trigger:Deactivate()</script></trigger>
-<trigger Name="exmPlain" active="0"><event timeout="0.001" eventid="GE_TIME_PERIOD"/><script>SetVar("exmPlain", 1) trigger:Deactivate()</script></trigger>
-</triggers>"#).unwrap();
-        let load = || {
-            let world = World::load(&game, &dir, "r1m1", 8192.0);
-            let mut s = Script::new(&game.root, world, &dir).expect("скрипты");
-            s.load_triggers(&file);
-            s
-        };
-        let (mut host, mut guest) = (load(), load());
-        host.net = true;
-        (guest.net, guest.muted) = (true, true);
-        let mut inside = HashSet::new();
-        let guest_car = 424_242;
-        {
-            let mut sh = host.shared.borrow_mut();
-            for t in sh.triggers.iter_mut().filter(|t| t.name == "exmSwap" || t.name == "exmPlain") {
-                t.state = State::Wait;
-                t.inherit = Some(guest_car);
-            }
-        }
-        let before = host.shared.borrow().world.player_vehicle();
-        host.update(0.1, &[], &mut inside);
-        {
-            let sh = host.shared.borrow();
-            assert_eq!(sh.forward, vec![(guest_car, "exmSwap".to_string())]);
-            assert_eq!(sh.world.player_vehicle(), before, "хост не пересел");
-            assert!(sh.report.fired.contains_key("exmPlain"), "обычный триггер от лица гостя — у хоста");
-            assert!(sh.triggers.iter().any(|t| t.name == "exmSwap" && t.state == State::Off), "по времени — гаснет у хоста");
-        }
-        let old = guest.shared.borrow().world.player_vehicle();
-        guest.run_forwarded("exmSwap");
-        let van = guest.shared.borrow().world.find("exmVan").expect("машина создана");
-        {
-            let sh = guest.shared.borrow();
-            assert_eq!(sh.world.player_vehicle(), Some(van), "гость пересел; ошибки {:?}", sh.report.errors);
-            assert_eq!(sh.took, vec![van]);
-            assert!(old.is_some_and(|o| sh.world.left_vehicles.contains(&o)));
-            assert!(sh.local_triggers.contains(&("r1m1".to_string(), "exmAfter".to_string())));
-        }
-        let doc = crate::worldsync::collect(&game, &host);
-        crate::worldsync::apply(&game, &guest, &doc, 0.0);
-        assert_eq!(guest.lua.load(r#"return GetVar("exmOld").AsInt"#).eval::<i64>().unwrap(), 7);
-        assert!(guest.shared.borrow().triggers.iter().any(|t| t.name == "exmAfter" && t.state != State::Off), "местный триггер гостя ждёт");
-        let _ = std::fs::remove_file(&file);
-    }
-
     /// Настоящие скрипты r4m1: выезд из Кефа создаёт нефтевоз, конец пути запускает ролик,
     /// его завершение пересаживает игрока; второй ролик возвращает личную машину.
     #[test]
@@ -5621,7 +5217,7 @@ mod tests {
     fn msgbox_waits_in_trigger() {
         let (_game, mut script) = r1m1();
         script.exec("function triggerTestAsk(trigger) __answered = SpawnMessageBox(\"8801\") end");
-        script.run_triggers(vec![(usize::MAX, "TestAsk".into(), -1, None)]);
+        script.run_triggers(vec![(usize::MAX, "TestAsk".into(), -1)]);
         assert!(script.waiting(), "триггер ждёт ответа");
         let ask = script.shared.borrow_mut().ask.take().expect("просьба окна");
         assert_eq!(ask.buttons, 2);
@@ -5659,7 +5255,7 @@ mod tests {
             (i, t.entity)
         };
         let errors = script.shared.borrow().report.errors.len();
-        script.run_triggers(vec![(i, "trExitFromMap32".into(), entity, None)]);
+        script.run_triggers(vec![(i, "trExitFromMap32".into(), entity)]);
         assert!(script.waiting(), "окно предложения переезда ждёт ответа");
         script.shared.borrow_mut().ask.take();
         script.answer(1);

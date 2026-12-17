@@ -17,8 +17,6 @@ pub const FROM_MENU: u8 = 1;
 
 pub struct Audio {
     pub sound: Sound,
-    /// Узлы гудков призраков (`ghost_horns`), что звучат сейчас.
-    ghost_horn_keys: Vec<u64>,
     pub music: Music,
     /// Звуки схемы интерфейса (`GfxServer::LoadSoundsFromXml`: `SoundInfo` — имя, файл, петля).
     controls: HashMap<String, (PathBuf, bool)>,
@@ -98,7 +96,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), ghost_horn_keys: Vec::new(), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -448,20 +446,6 @@ impl Audio {
         self.horn_keyed(HORN_KEY, horn);
     }
 
-    /// Гудки призраков машин других игроков (issue #34): у каждого места свой узел; умолкшие и пропавшие — стихают.
-    pub fn ghost_horns(&mut self, list: Vec<(usize, String, Vec3)>) {
-        let keys: Vec<u64> = list.iter().map(|(slot, _, _)| HORN_KEY - 1 - *slot as u64).collect();
-        for k in std::mem::take(&mut self.ghost_horn_keys) {
-            if !keys.contains(&k) {
-                self.horn_keyed(k, None);
-            }
-        }
-        for ((_, effect, at), k) in list.into_iter().zip(keys) {
-            self.horn_keyed(k, Some((effect, at)));
-            self.ghost_horn_keys.push(k);
-        }
-    }
-
     fn horn_keyed(&mut self, key: u64, horn: Option<(String, Vec3)>) {
         match horn {
             Some((effect, at)) => {
@@ -508,10 +492,11 @@ impl Audio {
         }
     }
 
-    /// `Vehicle::PlaySoundOnRechargeWeapon`: `S_RECHARGE_WEAPON` двумерно, если прежний уже отзвучал.
+    /// В отличие от Vehicle::PlaySoundOnRechargeWeapon, перезапускаем звук даже до конца
+    /// предыдущего (решение пользователя 17.12.2026, №494): у storm02 перезарядка короче звука.
     pub fn recharge(&mut self) {
-        if self.recharge.is_some_and(|c| self.sound.is_playing(c)) {
-            return;
+        if let Some(ch) = self.recharge.take() {
+            self.sound.stop(ch);
         }
         self.recharge = self.sound.play("S_RECHARGE_WEAPON", 0, None, false);
     }
@@ -654,6 +639,20 @@ mod tests {
         assert!(audio.children.is_empty());
         assert!(audio.nodes[&2].parent.is_none());
         assert_eq!(audio.nodes[&2].at, Vec3::Z + Vec3::Y);
+    }
+
+    #[test]
+    fn recharge_restarts_unfinished_sound() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut a = Audio::new(&game, &Settings::load(&game));
+        a.sound = Sound::with_test_mixer(&game);
+        a.recharge();
+        let first = a.recharge.unwrap();
+        assert!(a.sound.is_playing(first));
+        a.recharge();
+        assert!(!a.sound.is_playing(first));
+        assert!(a.sound.is_playing(a.recharge.unwrap()));
+        assert_eq!(a.sound.voice_count(), 1);
     }
 
     /// Окна, едущие разом, не складывают свои звуки движения: десять просьб одной петли — один голос; он звучит, пока

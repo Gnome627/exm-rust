@@ -27,12 +27,12 @@ mod tests {
         p.refresh_queries(true);
         p.set_body_updating(car.body, false);
         car.pilot = Some(Input { throttle: 1.0, ..Default::default() });
-        for _ in 0..360 { p.step(&mut [], &mut [&mut car]); }
+        for _ in 0..360 { p.step(None, &mut [&mut car]); }
         let stopped = p.car_transform(&car).w_axis.truncate();
         assert!((103.0..110.2).contains(&stopped.z) && stopped.y < 1.2, "{stopped}");
         assert!(p.car_velocity(&car).length() < 0.2);
         car.pilot = Some(Input { throttle: -1.0, ..Default::default() });
-        for _ in 0..90 { p.step(&mut [], &mut [&mut car]); }
+        for _ in 0..90 { p.step(None, &mut [&mut car]); }
         assert!(p.car_transform(&car).w_axis.z < stopped.z - 1.0);
     }
 
@@ -50,7 +50,7 @@ mod tests {
         assert!(p.bodies[car.body].is_kinematic());
         assert!(wheels.iter().all(|&w| p.bodies[w].is_kinematic() && p.bodies[w].is_enabled()));
         car.pilot = Some(Input { throttle: 1.0, ..Default::default() });
-        for _ in 0..180 { p.step(&mut [],&mut [&mut car]); }
+        for _ in 0..180 { p.step(None,&mut [&mut car]); }
         let at = p.car_transform(&car).w_axis.truncate();
         assert!(at.z > 101.0,"дальняя машина не едет: {at}");
         let speed = p.car_velocity(&car).length();
@@ -64,13 +64,13 @@ mod tests {
         p.remove_car(&replacement);
         assert!(!p.own_updates.contains_key(&replacement.body));
         car.pilot = Some(Input { handbrake: true, ..Default::default() });
-        for _ in 0..180 { p.step(&mut [],&mut [&mut car]); }
+        for _ in 0..180 { p.step(None,&mut [&mut car]); }
         assert!(p.car_velocity(&car).length() < speed,"ручник не тормозит");
         p.set_body_updating(car.body,true);
         assert!(!p.own_active(car.body));
         assert!(wheels.iter().all(|&w| p.bodies[w].is_dynamic()));
         assert_eq!(p.car_velocity(&car),Vec3::ZERO);
-        for _ in 0..60 { p.step(&mut [],&mut [&mut car]); }
+        for _ in 0..60 { p.step(None,&mut [&mut car]); }
         assert!(p.car_transform(&car).is_finite());
         assert!(p.car_transform(&car).w_axis.y > -1.0);
     }
@@ -84,7 +84,7 @@ mod tests {
         let surface = p.water_surface.as_ref().unwrap().level_at(100.0,100.0);
         let mut car = p.add_car(&crate::vehicle::build(&game,"Sml301").unwrap(),Vec3::new(100.0,2.0,100.0),Quat::IDENTITY);
         p.refresh_queries(true); p.set_body_updating(car.body,false);
-        p.step(&mut [],&mut [&mut car]);
+        p.step(None,&mut [&mut car]);
         assert!((p.car_transform(&car).w_axis.y-surface-car.hover_height().unwrap()).abs()<0.01);
     }
 
@@ -107,7 +107,7 @@ mod tests {
         p.set_body_updating(car.body, false);
         car.pilot = Some(Input { throttle: 0.5, ..Default::default() });
         for _ in 0..60 {
-            p.step(&mut [], &mut [&mut car]);
+            p.step(None, &mut [&mut car]);
         }
         let at = p.car_transform(&car).w_axis.truncate();
         assert!(at.z > 90.3 && (at.y - 4.0 - hover).abs() < 0.01, "{at}");
@@ -128,7 +128,7 @@ mod tests {
         for tick in 0..600 {
             let goal = crate::pilot::Target { point: target, path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise };
             car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1, None));
-            p.step(&mut [],&mut [&mut car]);
+            p.step(None,&mut [&mut car]);
         }
         let at = p.car_transform(&car).w_axis.truncate();
         assert!(at.x > 210.0 && at.distance(target)<130.0,"машина не поворачивает к цели: {at}; оси {} / {}",car.wheels.first().unwrap().0.w_axis.z,car.wheels.last().unwrap().0.w_axis.z);
@@ -153,7 +153,7 @@ mod tests {
                     point: Vec3::new(256.0, 0.0, 1600.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise,
                 };
                 car.pilot = Some(pilot.drive(&p, &level, &car, spec.size(), goal, tick, 1, None));
-                p.step(&mut [], &mut [&mut car]);
+                p.step(None, &mut [&mut car]);
             }
             let speed = p.car_velocity(&car).length();
             assert!((cruise - 0.8..=cruise + 0.8).contains(&speed), "{speed:.2} м/с при цели {cruise:.2}");
@@ -172,7 +172,7 @@ mod tests {
             p.set_body_updating(car.body, false);
             car.pilot = Some(Input { throttle, steer: 0.5, ..Default::default() });
             for _ in 0..60 {
-                p.step(&mut [], &mut [&mut car]);
+                p.step(None, &mut [&mut car]);
             }
             let nose = p.car_transform(&car).z_axis.truncate();
             assert!(nose.x * throttle > 0.02, "ход {throttle}: нос повернул в неверную сторону: {nose}");
@@ -193,7 +193,7 @@ mod tests {
         assert!(p.own_active(tractor.body) && p.own_active(trailer.body));
         tractor.pilot = Some(Input { throttle: 1.0, ..Default::default() });
         let relative = p.body_transform(tractor.body).inverse()*p.body_transform(trailer.body);
-        for _ in 0..180 { p.step(&mut [],&mut [&mut tractor,&mut trailer]); }
+        for _ in 0..180 { p.step(None,&mut [&mut tractor,&mut trailer]); }
         assert!(p.car_transform(&tractor).w_axis.z > 201.0);
         let now = p.body_transform(tractor.body).inverse()*p.body_transform(trailer.body);
         assert!(now.w_axis.distance(relative.w_axis)<0.01,"сцепка разорвалась");
@@ -213,7 +213,6 @@ impl Physics {
     /// Проверка перемещения тягача и прицепа без контактного решателя (решение пользователя 09.12.2026).
     fn point_vehicle_blocked(&self, body: RigidBodyHandle, next: Isometry3<f32>, hover: f32) -> bool {
         let trailer = self.tows.get(&body).copied();
-        let passable = self.passable.contains(&body);
         let solid = |h: ColliderHandle, c: &Collider| {
             self.terrain != Some(h) && !self.roads.contains(&h) && !c.is_sensor()
                 && c.collision_groups().filter != Group::NONE
@@ -222,7 +221,6 @@ impl Physics {
                     let root = self.spaces.get(&other).copied().unwrap_or(other);
                     root != body && Some(root) != trailer && Some(other) != self.pass_body
                         && !self.flyers.contains(&root)
-                        && (self.bodies[other].is_fixed() || !(passable || self.passable.contains(&other)))
                 })
         };
         let options = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, ..Default::default() };

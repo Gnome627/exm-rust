@@ -30,9 +30,8 @@ const MAX: f32 = 1.0;
 fn size(wheel_type: &str) -> f32 {
     if wheel_type.starts_with("BIG") { 2.8 } else { 5.5 }
 }
-/// Множитель альфы и жизни частиц (жизнь в данных 1–2 с).
+/// Множитель альфы частиц.
 const ALPHA: f32 = 0.5;
-const LIFE: f32 = 1.6;
 /// Сколько секунд узел ждёт своё колесо, прежде чем уйти доигрывать.
 const HOLD: f32 = 1.0;
 
@@ -131,7 +130,7 @@ impl Dust {
                 }
                 None if n.density > 0.0 => {
                     let key = *n.key.insert(renderer.start_dust(game, &n.effect, at));
-                    renderer.particles.set_scale(key, n.size, ALPHA, LIFE);
+                    renderer.particles.set_wheel_dust(key, n.size, ALPHA);
                     key
                 }
                 None => continue,

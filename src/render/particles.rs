@@ -79,7 +79,13 @@ mod tests {
             wgpu::BindGroupLayoutEntry { binding: 13, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             super::super::terrainshadow::layout_entry(),
-        ].into_iter().chain(super::super::lights::layout_entries().map(|mut e| {
+            wgpu::BindGroupLayoutEntry { binding: 27, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+        ].into_iter().chain([1, 10].map(|binding| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        })).chain(super::super::lights::layout_entries().map(|mut e| {
             e.visibility |= wgpu::ShaderStages::VERTEX;
             e
         })).collect::<Vec<_>>() });
@@ -111,9 +117,14 @@ mod tests {
         let projectors = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureViewDimension::D2Array);
         let cascades = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Depth32Float, wgpu::TextureViewDimension::D2Array);
         let flat = texture(wgpu::TextureDimension::D2, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureViewDimension::D2);
+        let vehicle_sky = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: std::mem::size_of::<[super::super::vehicle_sky::Projection; 3]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
+        });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&flat) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&fog_sampler) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&fog) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&compare) },
@@ -121,11 +132,13 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 7, resource: storage.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&projectors) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&flat) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&cascades) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&flat) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&flat) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&fog_sampler) },
                 wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(&flat) },
+                wgpu::BindGroupEntry { binding: 27, resource: vehicle_sky.as_entire_binding() },
             ] });
         let mut particles = ParticlePass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &layout, 1);
         for (name, color) in [("red", [220, 40, 15, 160]), ("green", [10, 190, 80, 200])] {

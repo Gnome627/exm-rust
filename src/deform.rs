@@ -62,7 +62,7 @@ pub struct Dent {
     pub crush_up: Vec3,
 }
 
-/// Ограничение для округлённых данных из сейва и сети.
+/// Ограничение для округлённых данных из сейва.
 pub fn bounded_stretch(value: Vec3) -> Vec3 {
     if value.is_finite() { value.clamp_length_max(MAX_STRETCH) } else { Vec3::ZERO }
 }

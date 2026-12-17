@@ -43,13 +43,8 @@ pub struct SaveInfo {
     pub own: bool,
 }
 
-/// Папка сейвов профиля (`m_saveFolderName` в папке профиля); `net` — сохранения хоста в сетевой игре
-/// (`exm_net/saves`, решение пользователя 27.10.2026: отдельный список, в одиночной игре их не видно, а в сетевой не
-/// видно одиночных).
-pub fn own_dir(root: &Path, profile: &str, net: bool) -> PathBuf {
-    if net {
-        return crate::netsave::saves_dir(root);
-    }
+/// Папка сейвов профиля (`m_saveFolderName` в папке профиля).
+pub fn own_dir(root: &Path, profile: &str) -> PathBuf {
     crate::settings::profile_dir(root, profile).join("saves")
 }
 
@@ -70,10 +65,10 @@ fn read_info(dir: &Path, own: bool) -> Option<SaveInfo> {
     })
 }
 
-/// Сейвы профиля (`LoadInfos`), новые сверху; `net` — только сетевые сохранения хоста.
-pub fn list(_game: &Game, root: &Path, profile: &str, net: bool) -> Vec<SaveInfo> {
+/// Сейвы профиля (`LoadInfos`), новые сверху.
+pub fn list(_game: &Game, root: &Path, profile: &str) -> Vec<SaveInfo> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(own_dir(root, profile, net)).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(own_dir(root, profile)).into_iter().flatten().flatten() {
         if let Some(si) = read_info(&e.path(), true) {
             out.push(si);
         }
@@ -83,15 +78,15 @@ pub fn list(_game: &Game, root: &Path, profile: &str, net: bool) -> Vec<SaveInfo
 }
 
 /// Новая папка сейва (`GetNewSaveFolderName`): восемь цифр, первое свободное число.
-pub fn new_folder(root: &Path, profile: &str, net: bool) -> String {
-    let dir = own_dir(root, profile, net);
+pub fn new_folder(root: &Path, profile: &str) -> String {
+    let dir = own_dir(root, profile);
     (0u32..).map(|i| format!("{i:08}")).find(|n| !dir.join(n).exists()).unwrap()
 }
 
 /// Папка быстрого (`quick_`, до 5) или автосохранения (`auto_`, одно): первое свободное место, а нет —
 /// самое старое (`GetNewQuickSaveFolderName`, `GetNewAutoSaveFolderName`).
-pub fn slot_folder(root: &Path, profile: &str, prefix: &str, max: u32, net: bool) -> String {
-    let dir = own_dir(root, profile, net);
+pub fn slot_folder(root: &Path, profile: &str, prefix: &str, max: u32) -> String {
+    let dir = own_dir(root, profile);
     let names: Vec<String> = (0..max).map(|i| format!("{prefix}{i:08}")).collect();
     if let Some(free) = names.iter().find(|n| !dir.join(n).join("maps").join("currentmap.xml").is_file()) {
         return free.clone();
@@ -143,7 +138,7 @@ pub struct TriggerState {
 /// Узел объекта без детей-объектов и хода — то, что движок хранит у объекта (`World::src`).
 pub fn strip(obj: &Element) -> Element {
     let mut n = obj.clone();
-    n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY") && k != crate::netsave::FRESH_START);
+    n.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("ObjectId") && !k.eq_ignore_ascii_case("present") && !k.eq_ignore_ascii_case("PosX") && !k.eq_ignore_ascii_case("PosY"));
     const DROP: [&str; 13] = ["Object", "Runtime", "Parts", "Repository", "Variable", "QuestItems", "Prefix", "Suffix", "Trailer", "AI", "Path", "Formation", "Wanderers"];
     n.children.retain(|c| !DROP.iter().any(|d| c.name.eq_ignore_ascii_case(d)));
     n
@@ -539,6 +534,10 @@ fn object_node(w: &World, id: i32, s: &Snapshot) -> Element {
     }
     if w.ruined.contains(&id) {
         n.set("IsRuined", 1);
+    } else if e.class == "Town" {
+        // `Town::SaveToXML` пишет флаг только разрушенным городам. Восстановленный
+        // город мог получить IsRuined из исходного узла прежнего сейва.
+        n.attrs.retain(|(k, _)| k != "IsRuined");
     }
     if let Some(npc) = w.npcs.get(&id) {
         n.set("SpokenCount", npc.spoken);
@@ -1044,8 +1043,7 @@ fn scene_node(w: &World, s: &Snapshot, last_id: usize) -> Element {
     d.children.push(w.relations.borrow().save_xml());
     // Имена целей поручений «уничтожить» (`DynamicQuestDestroy::SaveNamesForTargetsToXml`): читались, но не писались.
     d.add(Element::new("TargetNamesForDestroy")).set("Names", w.dynamic.names.join(" "));
-    // Поручения гостей (№220) — не хоста: в его сейв не идут.
-    for e in w.entities.iter().filter(|e| stays_in_scene(w, e) && e.parent.is_none() && e.holder.is_none() && !w.remote.contains(&e.id) && !w.dynamic.is_foreign(e.id)) {
+    for e in w.entities.iter().filter(|e| stays_in_scene(w, e) && e.parent.is_none() && e.holder.is_none()) {
         // Прилавки — внутри зданий.
         if e.prototype.is_empty() && e.class == "GeomRepository" {
             continue;
@@ -1135,10 +1133,6 @@ fn gui_node(s: &Snapshot) -> Element {
     let j = s.journal;
     // Группы оружия (`WeaponGroupManager::SaveToXml`): после сведений о картах.
     g.children.push(s.world.weapon_groups.save_xml());
-    // Гость сети: свои личные отклонения отношений (#115; у оригинала узла нет).
-    if !s.world.net_relations.is_empty() {
-        g.children.push(crate::world::net_relations_node(&s.world.net_relations));
-    }
     let np = g.add(Element::new("NavPointManager"));
     for p in j.points.values() {
         np.add(Element::new("NavPoint")).set("NavPointType", p.kind.name()).set("ObjectType", "OT_POINT").set("ObjectId", p.quest.unwrap_or(-1)).set("LevelName", &p.level).set("Coordinate", fmt_vec(p.point));
@@ -1293,7 +1287,7 @@ mod tests {
     fn reads_original_save() {
         let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
         let Some(profile) = crate::settings::current_profile(&game) else { return };
-        let Some(si) = list(&game, &game.root, &profile, false).into_iter().find(|s| !s.folder.starts_with("quick_") && !s.folder.starts_with("auto_")) else { return };
+        let Some(si) = list(&game, &game.root, &profile).into_iter().find(|s| !s.folder.starts_with("quick_") && !s.folder.starts_with("auto_")) else { return };
         let l = read(&si.dir).expect("сейв");
         assert_eq!(l.map, si.level);
         assert!(l.scene.children_named("Object").count() > 100);

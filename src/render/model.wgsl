@@ -70,7 +70,7 @@ struct VsOut {
     // Третий набор UV — деталь `lightmap_detail` (№320).
     @location(7) @interpolate(perspective, centroid) uv2: vec2<f32>,
     // Метровые координаты и направление взгляда в осях модели: кольцо едет вместе с кузовом.
-    @location(8) @interpolate(perspective, centroid) rain_pos: vec2<f32>,
+    @location(8) @interpolate(perspective, centroid) rain_pos: vec3<f32>,
     @location(9) @interpolate(perspective, centroid) rain_view: vec3<f32>,
 };
 
@@ -110,7 +110,27 @@ fn tree_bend(p: vec3<f32>) -> vec3<f32> {
 fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at: vec3<f32>, pressed: f32) -> vec3<f32> {
     let draw = g.wind.w;
     let d = distance(at, g.camera.xyz);
-    if (uv.y > 0.3 || d > 0.75 * draw || draw <= 0.0) {
+    if (draw <= 0.0) {
+        return world;
+    }
+    if (g.wind.z < 0.0) {
+        let speed = length(g.airflow.xy);
+        let direction = g.airflow.xy / max(speed, 0.001);
+        let crosswind = vec2<f32>(-direction.y, direction.x);
+        let p = at.xz - g.airflow.zw;
+        // Те же две волны по координатам мира, что и у пыли (`Airflow::gust_at`).
+        let gust = 0.5 + 0.30 * sin(dot(p, vec2<f32>(0.086, 0.061)))
+                       + 0.20 * sin(dot(p, vec2<f32>(0.048, -0.095)) + 1.7);
+        let flutter = sin(dot(at.xz, vec2<f32>(1.4, 0.76)) - g.wind.z * 1.3);
+        let exposure = speed / (4.0 + speed);
+        let tip = 1.0 - smoothstep(0.15, 0.91, uv.y);
+        let bend = tip * (1.0 - pressed) * (1.0 - smoothstep(0.67 * draw, draw, d));
+        let shift = (direction * (0.13 + 0.81 * gust) + crosswind * (0.09 * flutter))
+            * exposure * bend;
+        let height = max(pos.y, 0.0) * length(m1);
+        return world + vec3<f32>(shift.x, -0.45 * dot(shift, shift), shift.y) * height;
+    }
+    if (uv.y > 0.3 || d > 0.75 * draw) {
         return world;
     }
     let k = 1.0 - min(d, draw) / draw;
@@ -122,10 +142,18 @@ fn grass_sway(world: vec3<f32>, pos: vec3<f32>, uv: vec2<f32>, m1: vec3<f32>, at
 @vertex
 fn vs(in: VsIn) -> VsOut {
     var out: VsOut;
-    // Путь без сортировки травы отправляет на GPU целые клетки.
-    if (!FOLIAGE_ONLY && material.extra.x > 0.0 && distance(in.m3.xyz, g.camera.xyz) > material.extra.x) {
-        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        return out;
+    let is_grass = !FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5);
+    var leaf_fade = 0.0;
+    if (is_grass) {
+        let d = distance(in.m3.xyz, g.camera.xyz);
+        // Путь без сортировки травы отправляет на GPU целые клетки.
+        if (d > g.grass_quality.x) {
+            out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+            return out;
+        }
+        if (g.grass_quality.z > 0.0 && in.color.a < 0.5) {
+            leaf_fade = smoothstep(g.grass_quality.y, g.grass_quality.z, d);
+        }
     }
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var pos = in.pos;
@@ -133,7 +161,7 @@ fn vs(in: VsIn) -> VsOut {
         pos = tree_bend(pos);
     }
     var world = m * vec4<f32>(pos, 1.0);
-    if (!FOLIAGE_ONLY && (GRASS_ONLY || material.flags.z > 1.5)) {
+    if (is_grass) {
         let pressure = grass_pressure_leaf(world.xyz - in.m1.xyz * in.pos.y, in.m0.xyz * in.uv1.x + in.m2.xyz * in.uv1.y, in.pos.y);
         let bent = grass_bend(world.xyz, in.pos.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
         world = vec4<f32>(grass_sway(bent, in.pos, in.uv, in.m1.xyz, in.m3.xyz, pressure.z), 1.0);
@@ -144,17 +172,20 @@ fn vs(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
-    out.rain_pos = world.xz;
+    out.rain_pos = world.xyz;
     out.rain_view = g.camera.xyz - world.xyz;
     if (!GRASS_ONLY && !FOLIAGE_ONLY && g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
         material.flags.x < 0.5 && material.flags.z < 0.5) {
         let scale = vec3<f32>(length(in.m0.xyz), length(in.m1.xyz), length(in.m2.xyz));
         let view = out.rain_view;
-        out.rain_pos = pos.xz * scale.xz;
+        out.rain_pos = pos * scale;
         out.rain_view = vec3<f32>(dot(view, in.m0.xyz), dot(view, in.m1.xyz), dot(view, in.m2.xyz)) /
             max(scale, vec3<f32>(1e-5));
     }
     out.color = in.color;
+    if (is_grass) {
+        out.color.a = leaf_fade;
+    }
     out.grass = vec3<f32>(1.0, 0.0, 0.0);
     out.plant_tint = vec3<f32>(0.0);
     if (FOLIAGE_ONLY) {
@@ -209,7 +240,7 @@ fn grass_tex(in: VsOut) -> vec4<f32> {
 
 // Порог альфа-теста: к границе дальности кустики редеют, а не обрываются стеной.
 fn grass_threshold(in: VsOut) -> f32 {
-    let d = distance(in.world, g.camera.xyz) / material.extra.x;
+    let d = distance(in.world, g.camera.xyz) / g.grass_quality.x;
     return mix(0.39, 1.01, smoothstep(0.7, 1.0, d));
 }
 
@@ -267,18 +298,19 @@ fn grass_lit(in: VsOut, front: bool, tex: vec4<f32>, ground: vec3<f32>, out_a: f
 fn grass_color(in: VsOut, front: bool) -> vec4<f32> {
     let tex = grass_tex(in);
     let threshold = grass_threshold(in);
-    let cover = grass_cover(tex.a, threshold);
+    let alpha = tex.a * (1.0 - in.color.a);
+    let cover = grass_cover(alpha, threshold);
     let uv = vec2<f32>(in.world.x / g.params.x, 1.0 - in.world.z / g.params.x);
     let dx = dpdxCoarse(uv);
     let dy = dpdyCoarse(uv);
-    if (grass_cut(tex.a, threshold, cover)) {
+    if (grass_cut(alpha, threshold, cover)) {
         discard;
     }
     var ground = textureSampleGrad(lightmap, lightmap_sampler, uv, dx, dy).rgb;
     if (g.blend.x < 1.0) {
         ground = mix(textureSampleGrad(lightmap_prev, lightmap_sampler, uv, dx, dy).rgb, ground, g.blend.x);
     }
-    return grass_lit(in, front, tex, ground * 2.0, grass_alpha(tex.a, cover));
+    return grass_lit(in, front, tex, ground * 2.0, grass_alpha(alpha, cover));
 }
 
 fn fresnel_grazing(cos_angle: f32) -> f32 {
@@ -418,13 +450,22 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     }
     var n = vn;
     if (material.shade.w > 0.5) {
-        // Усиливаем тангенциальные компоненты: мелкий рельеф старых карт читается и вне блика.
-        n = perturb(vn, in.world, in.uv, bump.rgb, select(1.0, 1.75, high_material));
+        // В окнах машины и портреты видны крупным планом. Приглушаем мелкий рельеф,
+        // чтобы поверхность читалась по форме модели даже в направленном свете.
+        let scene_strength = select(1.0, 1.75, high_material);
+        let normal_strength = select(scene_strength, 0.55, g.weather.w > 0.5);
+        n = perturb(vn, in.world, in.uv, bump.rgb, normal_strength);
     }
     let to_view = normalize(g.camera.xyz - in.world);
     // Перепад глубины вдоль взгляда на точку кадра — допуск сверки с картой затенения (№307) на крутых гранях. До
     // отбрасывания пикселя: производные — в общем порядке.
     let depth_slope = fwidth(dot(in.world - g.camera.xyz, g.forward.xyz));
+    var rain_plane = vec3<f32>(0.0, 1.0, 0.0);
+    if (g.puddles.y > 0.0 && g.weather.w < 0.5 && material.flags.w < 0.5 &&
+        material.flags.x < 0.5 && material.flags.z < 0.5) {
+        // Плоскость треугольника в тех же осях, что и сетка капель. Нормали освещения сглажены.
+        rain_plane = cross(dpdx(in.rain_pos), dpdy(in.rain_pos));
+    }
     if (material.extra.y > 0.5) {
         // Шейдер Skinned: краска видна там, где её пускает альфа карты деталей.
         tex = vec4<f32>(mix(mask.rgb, tex.rgb, mask.a), 1.0);
@@ -537,6 +578,12 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         // по красному) свет упирался в 1 уже при `cosN > 0,36` — все грани к солнцу одной яркости, машины плоские.
         // Обрезает цель кадра — уже цвет, а не свет.
         light = max(ambient_light + sun_light * lum, vec3<f32>(0.0));
+        if (g.weather.w > 0.5) {
+            // Источник за моделью справа. Геометрическая нормаль даёт широкую полосу
+            // по краю, без мелких бликов от карты нормалей на теневой стороне.
+            let rim = max(dot(vn, normalize(vec3<f32>(0.82, 0.29, 0.49))), 0.0);
+            light += g.preview_rim.rgb * rim * rim;
+        }
     } else {
         // Деревья и кусты без освещения: текстура × цвет растений погоды (`tree_nolights.fx`: `LIGHT_PLANT`), ночью
         // темнеют вместе с миром; в окне модели интерфейса погоды нет.
@@ -621,7 +668,11 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
         // Капли читаются на верхних гранях. Качающаяся листва и материалы с вырезами не держат сплошную плёнку.
         var impact = 0.0;
         if (g.puddles.y > 0.0 && (road || (material.flags.x < 0.5 && material.flags.z < 0.5))) {
-            impact = rain_impact(in.rain_pos, in.rain_view, vn.y, true, road);
+            if (road) {
+                impact = rain_impact(in.rain_pos.xz, in.rain_view, vn.y, true);
+            } else {
+                impact = model_rain_impact(in.rain_pos.xz, in.rain_view, vn.y, rain_plane);
+            }
         }
         if (road && g.puddles.x > 0.0) {
             color = wet_ground(color, in.world, puddle_road_area(in.world, g.puddles.x), visibility, impact);
