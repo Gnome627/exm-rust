@@ -224,6 +224,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn column_tracks_each_bend_and_keeps_moving_with_a_stalled_tail() {
+        let mut f = super::Formation::new(vec![]);
+        f.set_path(Some(vec![Vec2::ZERO, Vec2::X * 100.0, Vec2::splat(100.0)]));
+        let cars = f.column(&[1, 2, 3], |id| {
+            let pos = match id {
+                1 => glam::Vec3::new(100.0, 0.0, 40.0),
+                2 => glam::Vec3::X * 90.0,
+                _ => glam::Vec3::X * 20.0,
+            };
+            (pos, 12.0)
+        });
+        assert_eq!(cars[0].goal, glam::Vec3::new(100.0, 0.0, 70.0));
+        assert_eq!(cars[1].goal, glam::Vec3::new(100.0, 0.0, 20.0));
+        assert_eq!(cars[2].goal, glam::Vec3::X * 50.0);
+        assert!(cars[0].cruise > 6.0 && cars[0].cruise < cars[2].cruise);
+        assert!(f.column(&[1], |_| unreachable!()).is_empty());
+        assert!(!f.in_column());
+    }
+
+    #[test]
     fn convoy_uses_reachable_point_in_arrival_area() {
         let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25] };
         let from = Vec2::new(8.0, 40.0);
@@ -258,22 +278,112 @@ pub struct Formation {
     pub path: Option<Vec<Vec2>>,
     pub point: i32,
     slots: Vec<Vec2>,
+    column: Vec<ColumnCar>,
+    lengths: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct ColumnCar {
+    pub id: i32,
+    pub dir: Vec3,
+    pub moving: bool,
+    pub goal: Vec3,
+    pub cruise: f32,
+    segment: usize,
+    progress: f32,
 }
 
 impl Formation {
     /// Строй по прототипу (`caravanFormation` у команды по умолчанию): поворот 0,5 рад/с, расстояние
     /// между машинами 30 м (`Team::_CreateFormation`).
     pub fn new(polyline: Vec<Vec2>) -> Self {
-        Formation { polyline, dist: 30.0, pos: Vec3::ZERO, dir: Vec3::Z, linear_velocity: 100.0, angular_velocity: 0.5, path: None, point: -1, slots: Vec::new() }
+        Formation { polyline, dist: 30.0, pos: Vec3::ZERO, dir: Vec3::Z, linear_velocity: 100.0, angular_velocity: 0.5, path: None, point: -1, slots: Vec::new(), column: Vec::new(), lengths: Vec::new() }
     }
 
     pub fn set_path(&mut self, path: Option<Vec<Vec2>>) {
+        self.column.clear();
+        self.lengths.clear();
         self.point = if path.as_ref().is_some_and(|p| p.len() > 1) { 1 } else { -1 };
         self.path = path;
     }
 
     pub fn moving(&self) -> bool {
         self.path.as_ref().is_some_and(|p| self.point > 0 && (self.point as usize) < p.len())
+    }
+
+    pub fn in_column(&self) -> bool {
+        !self.column.is_empty()
+    }
+
+    pub fn column_speed(&self, id: i32) -> Option<f32> {
+        self.column.iter().find(|c| c.id == id).map(|c| c.cruise)
+    }
+
+    /// Караван (решение пользователя 18.12.2026). Вместо клина на склонах каждый
+    /// водитель смотрит вперёд по своей части общего пути. Вызывается на такте
+    /// команды. Полный поиск отрезка нужен только новичку и после загрузки.
+    pub fn column(&mut self, ids: &[i32], vehicle: impl Fn(i32) -> (Vec3, f32)) -> &[ColumnCar] {
+        let path = self.path.as_deref().unwrap_or_default();
+        if ids.len() < 2 || path.len() < 2 {
+            self.column.clear();
+            return &self.column;
+        }
+        let lengths = &mut self.lengths;
+        if lengths.is_empty() {
+            lengths.push(0.0);
+            for pair in path.windows(2) {
+                lengths.push(lengths.last().unwrap() + pair[0].distance(pair[1]));
+            }
+        }
+        let end = path.len() - 1;
+        let project = |p: Vec2, i: usize| {
+            let d = path[i] - path[i - 1];
+            let t = ((p - path[i - 1]).dot(d) / d.length_squared().max(0.0001)).clamp(0.0, 1.0);
+            (p.distance_squared(path[i - 1] + d * t), lengths[i - 1] + d.length() * t)
+        };
+        self.column.retain(|c| ids.contains(&c.id));
+        let mut slowest = f32::MAX;
+        for &id in ids {
+            let (pos, speed) = vehicle(id);
+            slowest = slowest.min(speed);
+            let p = Vec2::new(pos.x, pos.z);
+            let car = if let Some(c) = self.column.iter_mut().find(|c| c.id == id) {
+                c
+            } else {
+                self.column.push(ColumnCar { id, segment: 0, progress: 0.0, goal: pos, cruise: speed, dir: Vec3::ZERO, moving: true });
+                self.column.last_mut().unwrap()
+            };
+            let range = if car.segment == 0 { 1..=end } else { car.segment..=(car.segment + 2).min(end) };
+            let (i, (_, progress)) = range.map(|i| (i, project(p, i)))
+                .min_by(|a, b| a.1.0.total_cmp(&b.1.0)).unwrap();
+            car.segment = i;
+            car.progress = progress;
+            car.cruise = speed;
+        }
+        self.column.sort_by(|a, b| b.progress.total_cmp(&a.progress));
+        let lead = self.column[0].progress;
+        // Интервал в полстроя. Оставляем запас скорости для догоняющих,
+        // при разрыве сбавляем ход, но не ждём застрявшего бесконечно.
+        let spacing = self.dist * 0.5;
+        let lag = lead - self.column.last().unwrap().progress - spacing * (ids.len() - 1) as f32;
+        let pace = slowest * (0.9 - lag.max(0.0) / (self.dist * 4.0)).max(0.55);
+        for (rank, car) in self.column.iter_mut().enumerate() {
+            let offset = spacing * rank as f32;
+            car.cruise = car.cruise.min((pace + (lead - offset - car.progress) * 0.3).max(slowest * 0.5));
+            let goal = (car.progress + self.dist).min((lengths[end] - offset).max(car.progress));
+            let i = lengths.partition_point(|&l| l <= goal).min(end);
+            let dir = (path[i] - path[i - 1]).normalize_or_zero();
+            let p = path[i - 1] + dir * (goal - lengths[i - 1]);
+            car.goal = Vec3::new(p.x, 0.0, p.y);
+            car.dir = Vec3::new(dir.x, 0.0, dir.y);
+            car.moving = goal < lengths[end] - offset;
+            if rank == 0 {
+                self.pos = car.goal;
+                self.dir = Vec3::new(dir.x, 0.0, dir.y);
+                self.point = if goal >= lengths[end] { path.len() } else { i } as i32;
+            }
+        }
+        &self.column
     }
 
     fn angle(&self) -> f32 {

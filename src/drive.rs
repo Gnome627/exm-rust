@@ -6770,6 +6770,7 @@ impl Drive {
                     unit.car.pilot = None;
                     continue;
                 }
+                let parent = e.parent;
                 let attacking = sh.fighters.get(&id).is_some_and(|f| f.attacking);
                 let bias = if attacking {
                     sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)).copied().unwrap_or_default()
@@ -6780,6 +6781,10 @@ impl Drive {
                 // догнать цель на пределе шасси, а движущийся строй держит свою скорость.
                 let assigned = sh.world.speeds.get(&id).is_some_and(|s| s.cruising.is_some());
                 let cruise = if attacking && !assigned { unit.max_speed } else { unit.cruising };
+                let cruise = if attacking { cruise } else {
+                    parent.and_then(|t| sh.teams.get(&t))
+                        .and_then(|t| t.formation.column_speed(id)).map_or(cruise, |limit| cruise.min(limit))
+                };
                 let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
                 let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n, Some(recovery));
