@@ -343,6 +343,42 @@ mod tests {
     }
 
     #[test]
+    fn pilots_pass_oncoming_cars_early() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        level.water.levels.fill(0);
+        let mut world = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut a = world.add_car(&spec, Vec3::new(200.0, 1.2, 140.0), Quat::IDENTITY);
+        let mut b = world.add_car(&spec, Vec3::new(200.0, 1.2, 280.0), Quat::from_rotation_y(std::f32::consts::PI));
+        world.refresh_queries(true);
+        let mut pilots = [crate::pilot::Pilot::default(), crate::pilot::Pilot::default()];
+        for car in [&mut a, &mut b] {
+            world.set_car_velocity(car.body, 13.0);
+            car.cruise = 16.0;
+        }
+        for tick in 0..480 {
+            for (i, (car, z)) in [(&mut a, 400.0), (&mut b, 20.0)].into_iter().enumerate() {
+                let goal = crate::pilot::Target {
+                    point: Vec3::new(200.0, 0.0, z), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise,
+                };
+                car.pilot = Some(pilots[i].drive(&world, &level, car, spec.size(), goal, tick, i + 1, None));
+            }
+            world.step(None, &mut [&mut a, &mut b]);
+            assert!(world.impacts.iter().all(|hit| !matches!(hit.obstacle, Obstacle::Car(_))), "удар на шаге {tick}");
+            let p = world.car_transform(&a).w_axis;
+            let q = world.car_transform(&b).w_axis;
+            if tick == 90 {
+                assert!((p.x - q.x).abs() > 0.2, "не начали расходиться: {p} {q}");
+            }
+            if tick == 479 {
+                assert!(p.z > 225.0 && q.z < 195.0, "не разъехались: {p} {q}");
+            }
+        }
+    }
+
+    #[test]
     fn pilot_passes_crosswise_truck_without_hull_contact() {
         let game = Game::open(Game::locate(None).unwrap()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();

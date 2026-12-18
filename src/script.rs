@@ -710,6 +710,7 @@ impl WorldActions<'_> {
                 let area = arrival.map(|_| &in_arrival_area as &dyn Fn(glam::Vec2) -> bool);
                 let found = sh.passmap.as_ref().map(|m| m.find_path(
                     glam::Vec2::new(middle.x, middle.z), glam::Vec2::new(to.x, to.z), 10.0, 0xFA, area,
+                    sh.world.get(id).is_some_and(|e| e.class == "CaravanTeam"),
                 ));
                 let team = sh.teams.get_mut(&id).expect("команда");
                 team.formation.pos = Vec3::new(middle.x, 0.0, middle.z);
@@ -736,6 +737,21 @@ impl WorldActions<'_> {
                 }
                 let (moving, dir) = (team.formation.moving(), team.formation.dir);
                 let total = vehicles.len();
+                if sh.world.get(id).is_some_and(|e| e.class == "CaravanTeam") {
+                    let column = team.formation.column(&vehicles, |v| {
+                        let pos = sh.world.get(v).map_or(Vec3::ZERO, |e| e.pos);
+                        (pos, sh.world.speed_now.get(&v).map_or(TEAM_SPEED, |s| s.1))
+                    });
+                    if !column.is_empty() {
+                        for car in column {
+                            if let Some(e) = sh.world.get_mut(car.id) {
+                                e.destination = Some((car.goal, car.dir, car.moving));
+                                e.moving = true;
+                            }
+                        }
+                        return Param::Id(0);
+                    }
+                }
                 let slots: Vec<Vec3> = (0..total).map(|i| team.formation.slot(i, total)).collect();
                 for (&v, slot) in vehicles.iter().zip(slots) {
                     if let Some(e) = sh.world.get_mut(v) {
@@ -1430,7 +1446,8 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                                 t.count = 0;
                                 Value::Nil
                             }
-                            "IsActivated" => Value::Boolean(t.state != State::Off),
+                            // Trigger::IsActivated возвращает int. В Lua true ~= 1 и false ~= 0.
+                            "IsActivated" => Value::Integer(i64::from(t.state != State::Off)),
                             "IncCount" => {
                                 t.count += 1;
                                 Value::Integer(t.count as i64)
@@ -4293,6 +4310,9 @@ impl Script {
             // Строй идёт по пути каждый шаг (`Formation::Update`).
             let teams: Vec<i32> = sh.teams.keys().copied().collect();
             for id in teams {
+                if sh.teams[&id].formation.in_column() {
+                    continue;
+                }
                 let vehicles: Vec<(Vec3, f32)> = sh.team_vehicles(id).iter().filter_map(|&v| sh.world.get(v)).map(|e| (e.pos, sh.world.speed_now.get(&e.id).map_or(TEAM_SPEED, |s| s.1))).collect();
                 if let Some(team) = sh.teams.get_mut(&id) {
                     team.formation.update(dt, &vehicles);
@@ -4542,6 +4562,10 @@ mod tests {
         script.globals().set("tested_workshop", object(&script.lua, Some(workshop)).unwrap()).unwrap();
         script.lua.load(r#"
             local t = tested_trigger
+            t:Deactivate()
+            assert(t:IsActivated() == 0)
+            t:Activate()
+            assert(t:IsActivated() == 1)
             t:AddEvent('GE_OBJECT_DIE', 'First')
             t:AddEvent('GE_OBJECT_DIE', 'Second')
             t:DelEventObj('GE_OBJECT_DIE', 'First')

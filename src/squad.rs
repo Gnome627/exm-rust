@@ -15,6 +15,8 @@ pub struct PassMap {
     pub side: usize,
     pub cell: f32,
     cells: Vec<u8>,
+    // Ближайшая точка на оси и боковой отступ полосы для встречного разъезда.
+    road: Vec<(Vec2, f32)>,
 }
 
 /// За краем карты — стена (`OUT_OF_BOUNDS_VALUE`).
@@ -34,7 +36,48 @@ impl PassMap {
         let mut cells = vec![0; side * side];
         let n = cells.len().min(bytes.len());
         cells[..n].copy_from_slice(&bytes[..n]);
-        Some(PassMap { side, cell, cells })
+        Some(PassMap { side, cell, cells, road: Vec::new() })
+    }
+
+    /// Один раз при загрузке. Для каждой пересечённой ячейки сохраняем точку
+    /// оси полотна, ближайшую к центру. В пределах ячейки маршрут остаётся
+    /// на той же стороне стен passmap, даже если за ними проходит шоссе.
+    pub fn index_roads(&mut self, axes: &[([Vec3; 2], f32)]) {
+        self.road.clear();
+        if axes.is_empty() || self.side == 0 {
+            return;
+        }
+        self.road.resize(self.cells.len(), (Vec2::NAN, 0.0));
+        let last = self.side as i32 - 1;
+        for &([a, b], half_width) in axes {
+            let lane = (half_width * 0.45).min(3.5);
+            let a = Vec2::new(a.x, a.z);
+            let d = Vec2::new(b.x, b.z) - a;
+            let len2 = d.length_squared();
+            if len2 < 0.001 {
+                continue;
+            }
+            // Короткие отрезки даже для длинной диагонали через всю карту.
+            let steps = (d.length() / self.cell).ceil() as usize;
+            for k in 0..steps {
+                let p = a + d * (k as f32 / steps as f32);
+                let q = a + d * ((k + 1) as f32 / steps as f32);
+                let lo = self.index(p.min(q));
+                let hi = self.index(p.max(q));
+                for y in lo.1.max(0)..=hi.1.min(last) {
+                    for x in lo.0.max(0)..=hi.0.min(last) {
+                        let center = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * self.cell;
+                        let point = a + d * ((center - a).dot(d) / len2).clamp(0.0, 1.0);
+                        let slot = &mut self.road[y as usize * self.side + x as usize];
+                        if (point - center).abs().max_element() <= self.cell * 0.5
+                            && (!slot.0.is_finite() || point.distance_squared(center) < slot.0.distance_squared(center))
+                        {
+                            *slot = (point, lane);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn value(&self, x: i32, y: i32) -> u8 {
@@ -96,7 +139,8 @@ impl PassMap {
     /// Для поручения бармена допускается ближайшая достижимая точка внутри зоны прибытия,
     /// если путь к её центру не нашёлся (решение пользователя 07.12.2026).
     /// В оригинале поиск растянут на кадры; здесь он идёт целиком — карта 256×256 считается быстро.
-    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8, arrival_area: Option<&dyn Fn(Vec2) -> bool>) -> (Vec<Vec2>, bool) {
+    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8, arrival_area: Option<&dyn Fn(Vec2) -> bool>, caravan: bool) -> (Vec<Vec2>, bool) {
+        let prefer_roads = caravan && !self.road.is_empty();
         let side = self.side as i32;
         let (s, e) = (self.index(from), self.index(to));
         let inside = |p: (i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 < side && p.1 < side;
@@ -154,7 +198,16 @@ impl PassMap {
                     continue;
                 }
                 let u = id(nx, ny);
-                let nd = d + w + self.value(nx, ny) as u32;
+                // Решение пользователя 18.12.2026. Каравану выгоден крюк по дороге.
+                // Стены и диагональные проходы проверены выше без скидок.
+                let cost = self.cells[u] as u32;
+                let nd = d + w + if !prefer_roads {
+                    cost
+                } else if self.road[u].0.is_finite() {
+                    cost / 3
+                } else {
+                    cost + 24
+                };
                 if nd < dist[u] {
                     dist[u] = nd;
                     parent[u] = v;
@@ -167,9 +220,27 @@ impl PassMap {
             return alternative.map_or_else(|| (Vec::new(), false), |v| (vec![from, center(v)], true));
         }
         let mut path = Vec::new();
+        let mut on_road = false;
+        let mut next = end;
         let mut v = end;
         while v != usize::MAX {
-            path.push(center(v));
+            if prefer_roads && v != start && v != end && self.road[v].0.is_finite() {
+                // Путь собирается с конца. Касательная между соседями меняет
+                // знак при обратной поездке, встречные получают разные полосы.
+                let axis = |i: usize| if self.road[i].0.is_finite() { self.road[i].0 } else { center(i) };
+                let (point, lane) = self.road[v];
+                let dir = (axis(next) - axis(parent[v])).normalize_or_zero();
+                let shifted = point + Vec2::new(dir.y, -dir.x) * lane;
+                let (x, y) = self.index(shifted);
+                let cell = ((v % self.side) as i32, (v / self.side) as i32);
+                let clear = inside((x, y)) && self.value(x, y) < blocked
+                    && self.value(cell.0, y) < blocked && self.value(x, cell.1) < blocked;
+                path.push(if clear { shifted } else { point });
+                on_road = true;
+            } else {
+                path.push(center(v));
+            }
+            next = v;
             v = parent[v];
         }
         path.reverse();
@@ -177,7 +248,12 @@ impl PassMap {
         if reached {
             *path.last_mut().expect("путь") = to;
         }
-        self.straighten(&mut path, (radius / self.cell) as i32);
+        if on_road {
+            // Обычное выпрямление срезало бы поворот через обочину.
+            path.dedup();
+        } else {
+            self.straighten(&mut path, (radius / self.cell) as i32);
+        }
         (path, reached || alternative.is_some())
     }
 
@@ -224,12 +300,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn column_tracks_each_bend_and_keeps_moving_with_a_stalled_tail() {
+        let mut f = super::Formation::new(vec![]);
+        f.set_path(Some(vec![Vec2::ZERO, Vec2::X * 100.0, Vec2::splat(100.0)]));
+        let cars = f.column(&[1, 2, 3], |id| {
+            let pos = match id {
+                1 => glam::Vec3::new(100.0, 0.0, 40.0),
+                2 => glam::Vec3::X * 90.0,
+                _ => glam::Vec3::X * 20.0,
+            };
+            (pos, 12.0)
+        });
+        assert_eq!(cars[0].goal, glam::Vec3::new(100.0, 0.0, 70.0));
+        assert_eq!(cars[1].goal, glam::Vec3::new(100.0, 0.0, 20.0));
+        assert_eq!(cars[2].goal, glam::Vec3::X * 50.0);
+        assert!(cars[0].cruise > 6.0 && cars[0].cruise < cars[2].cruise);
+        assert!(f.column(&[1], |_| unreachable!()).is_empty());
+        assert!(!f.in_column());
+    }
+
+    #[test]
+    fn caravan_prefers_road_fifty_metres_away_without_crossing_walls() {
+        let mut map = PassMap { side: 32, cell: 16.0, cells: vec![0; 32 * 32], road: Vec::new() };
+        let from = Vec2::new(24.0, 120.0);
+        let to = Vec2::new(488.0, 120.0);
+        let route = |m: &PassMap, caravan| m.find_path(from, to, 10.0, 250, None, caravan);
+        let direct = route(&map, true);
+        map.index_roads(&[([Vec3::new(24.0, 0.0, 70.0), Vec3::new(488.0, 0.0, 70.0)], 10.0)]);
+        assert_eq!(route(&map, false), direct);
+        let (path, reached) = route(&map, true);
+        assert!(reached && path.iter().filter(|p| p.y == 66.5).count() > 20);
+        let (back, _) = map.find_path(to, from, 10.0, 250, None, true);
+        assert!(back.iter().filter(|p| p.y == 73.5).count() > 20);
+        assert_eq!(path.first(), Some(&from));
+        assert_eq!(path.last(), Some(&to));
+        map.cells[4 * 32 + 15] = 255;
+        let (detour, reached) = route(&map, true);
+        assert!(reached && detour.iter().all(|&p| map.index(p) != (15, 4)));
+        assert!(detour.iter().any(|&p| map.index(p).0 == 15));
+    }
+
+    #[test]
     fn convoy_uses_reachable_point_in_arrival_area() {
-        let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25] };
+        let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25], road: Vec::new() };
         let from = Vec2::new(8.0, 40.0);
         let to = Vec2::new(58.0, 40.0);
         let inside = |p: Vec2| p.distance(to) <= 20.0;
-        let find = |map: &PassMap, area: Option<&dyn Fn(Vec2) -> bool>| map.find_path(from, to, 10.0, 0xFA, area);
+        let find = |map: &PassMap, area: Option<&dyn Fn(Vec2) -> bool>| map.find_path(from, to, 10.0, 0xFA, area, true);
         assert_eq!(find(&map, Some(&inside)).0.last(), Some(&to));
 
         map.cells[13] = OUT_OF_BOUNDS;
@@ -258,22 +375,112 @@ pub struct Formation {
     pub path: Option<Vec<Vec2>>,
     pub point: i32,
     slots: Vec<Vec2>,
+    column: Vec<ColumnCar>,
+    lengths: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct ColumnCar {
+    pub id: i32,
+    pub dir: Vec3,
+    pub moving: bool,
+    pub goal: Vec3,
+    pub cruise: f32,
+    segment: usize,
+    progress: f32,
 }
 
 impl Formation {
     /// Строй по прототипу (`caravanFormation` у команды по умолчанию): поворот 0,5 рад/с, расстояние
     /// между машинами 30 м (`Team::_CreateFormation`).
     pub fn new(polyline: Vec<Vec2>) -> Self {
-        Formation { polyline, dist: 30.0, pos: Vec3::ZERO, dir: Vec3::Z, linear_velocity: 100.0, angular_velocity: 0.5, path: None, point: -1, slots: Vec::new() }
+        Formation { polyline, dist: 30.0, pos: Vec3::ZERO, dir: Vec3::Z, linear_velocity: 100.0, angular_velocity: 0.5, path: None, point: -1, slots: Vec::new(), column: Vec::new(), lengths: Vec::new() }
     }
 
     pub fn set_path(&mut self, path: Option<Vec<Vec2>>) {
+        self.column.clear();
+        self.lengths.clear();
         self.point = if path.as_ref().is_some_and(|p| p.len() > 1) { 1 } else { -1 };
         self.path = path;
     }
 
     pub fn moving(&self) -> bool {
         self.path.as_ref().is_some_and(|p| self.point > 0 && (self.point as usize) < p.len())
+    }
+
+    pub fn in_column(&self) -> bool {
+        !self.column.is_empty()
+    }
+
+    pub fn column_speed(&self, id: i32) -> Option<f32> {
+        self.column.iter().find(|c| c.id == id).map(|c| c.cruise)
+    }
+
+    /// Караван (решение пользователя 18.12.2026). Вместо клина на склонах каждый
+    /// водитель смотрит вперёд по своей части общего пути. Вызывается на такте
+    /// команды. Полный поиск отрезка нужен только новичку и после загрузки.
+    pub fn column(&mut self, ids: &[i32], vehicle: impl Fn(i32) -> (Vec3, f32)) -> &[ColumnCar] {
+        let path = self.path.as_deref().unwrap_or_default();
+        if ids.len() < 2 || path.len() < 2 {
+            self.column.clear();
+            return &self.column;
+        }
+        let lengths = &mut self.lengths;
+        if lengths.is_empty() {
+            lengths.push(0.0);
+            for pair in path.windows(2) {
+                lengths.push(lengths.last().unwrap() + pair[0].distance(pair[1]));
+            }
+        }
+        let end = path.len() - 1;
+        let project = |p: Vec2, i: usize| {
+            let d = path[i] - path[i - 1];
+            let t = ((p - path[i - 1]).dot(d) / d.length_squared().max(0.0001)).clamp(0.0, 1.0);
+            (p.distance_squared(path[i - 1] + d * t), lengths[i - 1] + d.length() * t)
+        };
+        self.column.retain(|c| ids.contains(&c.id));
+        let mut slowest = f32::MAX;
+        for &id in ids {
+            let (pos, speed) = vehicle(id);
+            slowest = slowest.min(speed);
+            let p = Vec2::new(pos.x, pos.z);
+            let car = if let Some(c) = self.column.iter_mut().find(|c| c.id == id) {
+                c
+            } else {
+                self.column.push(ColumnCar { id, segment: 0, progress: 0.0, goal: pos, cruise: speed, dir: Vec3::ZERO, moving: true });
+                self.column.last_mut().unwrap()
+            };
+            let range = if car.segment == 0 { 1..=end } else { car.segment..=(car.segment + 2).min(end) };
+            let (i, (_, progress)) = range.map(|i| (i, project(p, i)))
+                .min_by(|a, b| a.1.0.total_cmp(&b.1.0)).unwrap();
+            car.segment = i;
+            car.progress = progress;
+            car.cruise = speed;
+        }
+        self.column.sort_by(|a, b| b.progress.total_cmp(&a.progress));
+        let lead = self.column[0].progress;
+        // Интервал в полстроя. Оставляем запас скорости для догоняющих,
+        // при разрыве сбавляем ход, но не ждём застрявшего бесконечно.
+        let spacing = self.dist * 0.5;
+        let lag = lead - self.column.last().unwrap().progress - spacing * (ids.len() - 1) as f32;
+        let pace = slowest * (0.9 - lag.max(0.0) / (self.dist * 4.0)).max(0.55);
+        for (rank, car) in self.column.iter_mut().enumerate() {
+            let offset = spacing * rank as f32;
+            car.cruise = car.cruise.min((pace + (lead - offset - car.progress) * 0.3).max(slowest * 0.5));
+            let goal = (car.progress + self.dist).min((lengths[end] - offset).max(car.progress));
+            let i = lengths.partition_point(|&l| l <= goal).min(end);
+            let dir = (path[i] - path[i - 1]).normalize_or_zero();
+            let p = path[i - 1] + dir * (goal - lengths[i - 1]);
+            car.goal = Vec3::new(p.x, 0.0, p.y);
+            car.dir = Vec3::new(dir.x, 0.0, dir.y);
+            car.moving = goal < lengths[end] - offset;
+            if rank == 0 {
+                self.pos = car.goal;
+                self.dir = Vec3::new(dir.x, 0.0, dir.y);
+                self.point = if goal >= lengths[end] { path.len() } else { i } as i32;
+            }
+        }
+        &self.column
     }
 
     fn angle(&self) -> f32 {

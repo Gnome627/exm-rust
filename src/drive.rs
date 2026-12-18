@@ -6244,6 +6244,9 @@ impl Drive {
                     self.gate_colliders.insert(i, colliders);
                 }
                 script.shared.borrow_mut().terrain = Some(std::rc::Rc::new(level.terrain.clone()));
+                if let Some(map) = script.shared.borrow_mut().passmap.as_mut() {
+                    map.index_roads(&level.road_axes);
+                }
                 self.script = Some(script);
                 if let Some(s) = self.script.as_ref() {
                     s.enc_start();
@@ -6548,7 +6551,7 @@ impl Drive {
             let Some(unit) = (if n == 0 { Some(&mut self.player) } else { self.others.get_mut(n - 1) }) else { continue };
             sh.world.skin_cache.remember(game, id, &unit.part_models());
             let Some(e) = sh.world.get_mut(id) else { continue };
-            if std::mem::take(&mut unit.skin_applied) {
+            if std::mem::take(&mut unit.skin_applied) && (unit.dead || unit.skin_seen == Some(e.skin)) {
                 e.skin = unit.skin;
                 unit.skin_seen = Some(unit.skin);
             } else if !unit.dead && unit.skin_seen != Some(e.skin) {
@@ -6770,6 +6773,7 @@ impl Drive {
                     unit.car.pilot = None;
                     continue;
                 }
+                let parent = e.parent;
                 let attacking = sh.fighters.get(&id).is_some_and(|f| f.attacking);
                 let bias = if attacking {
                     sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)).copied().unwrap_or_default()
@@ -6780,6 +6784,10 @@ impl Drive {
                 // догнать цель на пределе шасси, а движущийся строй держит свою скорость.
                 let assigned = sh.world.speeds.get(&id).is_some_and(|s| s.cruising.is_some());
                 let cruise = if attacking && !assigned { unit.max_speed } else { unit.cruising };
+                let cruise = if attacking { cruise } else {
+                    parent.and_then(|t| sh.teams.get(&t))
+                        .and_then(|t| t.formation.column_speed(id)).map_or(cruise, |limit| cruise.min(limit))
+                };
                 let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
                 let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n, Some(recovery));
@@ -8867,6 +8875,14 @@ impl Drive {
         self.sync_dummy_anims(game, renderer);
         if let Some(script) = &self.script {
             let mut sh = script.shared.borrow_mut();
+            // №496: триггер мог вызвать SetSkin после sync_skins, в том числе на нулевом шаге
+            // вступления. Перед отрисовкой берём последнее назначение Lua уже созданной машине.
+            for (id, unit) in self.entities.iter().zip(std::iter::once(&mut self.player).chain(&mut self.others)) {
+                let Some(e) = id.and_then(|id| sh.world.get(id)) else { continue };
+                if !unit.dead {
+                    crate::skins::refresh_pending(&mut unit.skin_seen, &mut unit.skin_pending, e.skin);
+                }
+            }
             for id in std::mem::take(&mut sh.world.model_skin_changes) {
                 if let (Some(&handle), Some(e)) = (self.placed_models.get(&id), sh.world.get(id)) {
                     renderer.set_dynamic_skin(game, handle, e.skin.max(0) as usize);

@@ -1827,7 +1827,8 @@ impl Menu {
             }
             3 => {
                 let names = self.level_names.clone();
-                self.set_combo(self.page_child(3, "cbGameDifficulty"), names, s.difficulty);
+                let difficulty = s.difficulty.min(names.len().saturating_sub(1));
+                self.set_combo(self.page_child(3, "cbGameDifficulty"), names, difficulty);
                 let gravity = vec!["ComRem".into(), tr("game.gravity_original").into()];
                 self.set_combo(self.page_child(3, "cbGravity"), gravity, usize::from(s.gravity == crate::physics::Gravity::Original));
                 self.set_slider(self.page_child(3, "sliderNumReplies"), 0, 100, (s.replies * 100.0).round() as i32);
@@ -3758,6 +3759,19 @@ mod tests {
 
     fn find(m: &Menu, top: Top, name: &str) -> usize {
         m.ui.find(m.wnd_of(top).expect("окно"), name).unwrap_or_else(|| panic!("нет {name}"))
+    }
+
+    #[test]
+    fn single_difficulty_selected_in_options() {
+        let (mut game, mut m) = menu();
+        game.difficulty.levels.truncate(1);
+        m.ui.strings.insert(game.difficulty.levels[0].name.clone(), "@ffabafb3Мания преследования".into());
+        m.level_names = m.names_of_levels(&game);
+        m.settings.difficulty = 1;
+        m.update_page(3);
+        let cb = m.page_child(3, "cbGameDifficulty").unwrap();
+        let Kind::Combo(c) = &m.widgets[&cb].kind else { unreachable!() };
+        assert_eq!(c.selected().unwrap().2, "@ffabafb3Мания преследования");
     }
 
     #[test]

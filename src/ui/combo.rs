@@ -163,13 +163,32 @@ impl Combo {
         ui.paint_pane_state(pane, 7, state, &rel(&btn), if disabled { 0xFF8F_8F8F } else { 0xFFFF_FFFF }, original, clipped, out);
         let font = w.font.max(0) as usize;
         let text_color = if disabled { 0xFF8F_8F8F } else { ui.resolve(w.text_color) };
+        let draw_caption = |f: &text::Font, line: &text::Line, clip: &Rect, out: &mut Vec<Sprite>| {
+            // У сложности цвет из строки мода может совпасть с фоном поля.
+            // Обводим глифы, оставляя авторскую разметку и цвет текста без изменений.
+            let first = out.len();
+            text::draw_line(f, line, text::TF_LEFT, clip, out);
+            if matches!(w.name.as_str(), "cbDifficultyLevels" | "cbGameDifficulty") && line.text.starts_with('@') {
+                let glyphs = out.split_off(first);
+                for (dx, dy) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.)] {
+                    for glyph in &glyphs {
+                        let mut edge = glyph.clone();
+                        edge.rect.x += dx;
+                        edge.rect.y += dy;
+                        edge.color &= 0xFF00_0000;
+                        out.push(edge);
+                    }
+                }
+                out.extend(glyphs);
+            }
+        };
         if let (Some((_, _, caption)), Some(f)) = (self.selected(), ui.fonts.get(font)) {
             // Окно выбранного текста (`m_wndSelText`): клиент — внутри рамки панели (`GetClientBounds`) и ещё на `m_space`.
             let left = ui.pane_bar_used(&w.pane, 0) + COMBO_SPACE;
             let clip = clipped.intersect(&Rect::new(text_r.x + left, text_r.y, btn.x - text_r.x - left, text_r.h));
             let th = text::extent(f, caption).1;
-            let line = text::Line { x: text_r.x + left, y: text_r.y + (text_r.h - th) * 0.5, text: format!("@{text_color:08x}{caption}"), color: 0xFFFF_FFFF };
-            text::draw_line(f, &line, text::TF_LEFT, &clip, out);
+            let line = text::Line { x: text_r.x + left, y: text_r.y + (text_r.h - th) * 0.5, text: caption.clone(), color: text_color };
+            draw_caption(f, &line, &clip, out);
         }
         if self.open {
             ui.paint_pane(&w.pane, w.pane_flags, &rel(&list_r), color, original, clipped, out);
@@ -180,8 +199,8 @@ impl Combo {
                     let y = list_r.y + bar + (i - self.top) as f32 * item_h;
                     let row = Rect::new(list_r.x, y, list_r.w, item_h);
                     let c = if inside(&row, mouse.0, mouse.1) || i == self.sel { 0xFF23_781B } else { text_color };
-                    let line = text::Line { x: list_r.x + bar + COMBO_SPACE, y, text: format!("@{c:08x}{caption}"), color: 0xFFFF_FFFF };
-                    text::draw_line(f, &line, text::TF_LEFT, &clip, out);
+                    let line = text::Line { x: list_r.x + bar + COMBO_SPACE, y, text: caption.clone(), color: c };
+                    draw_caption(f, &line, &clip, out);
                 }
             }
         }

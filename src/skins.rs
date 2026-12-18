@@ -110,6 +110,14 @@ pub fn count<I: Info + ?Sized>(game: &I, parts: &PartModels) -> usize {
     parts.iter().map(|(_, m)| game.skin_count(m)).max().unwrap_or(0)
 }
 
+/// Сохраняем результат первого CheckSkin, пока скрипт не назначил другой номер.
+pub fn refresh_pending(seen: &mut Option<i32>, pending: &mut Option<i32>, current: i32) {
+    if seen.is_some_and(|previous| previous != current) {
+        *seen = Some(current);
+        *pending = Some(current);
+    }
+}
+
 /// Номер объекта после `SetSkin(skin)`: остов — номер остова объекта.
 pub fn set<I: Info + ?Sized>(game: &I, parts: &PartModels, skin: i32) -> i32 {
     let wreck = wreck_number(game, parts);
@@ -192,6 +200,28 @@ pub fn step<I: Info + ?Sized>(info: &I, skins_to_load: &HashMap<String, Vec<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intro_set_skin_before_first_render() {
+        let (mut seen, mut pending) = (Some(0), Some(0));
+        refresh_pending(&mut seen, &mut pending, 3);
+        assert_eq!(pending.take(), Some(3));
+        refresh_pending(&mut seen, &mut pending, 3);
+        assert_eq!(pending, None);
+        refresh_pending(&mut seen, &mut pending, 0);
+        assert_eq!(pending, Some(0));
+    }
+
+    #[test]
+    fn preserve_first_check_skin() {
+        let (mut seen, mut pending) = (None, None);
+        refresh_pending(&mut seen, &mut pending, 6);
+        assert_eq!((seen, pending), (None, None));
+        seen = Some(6);
+        pending = Some(2);
+        refresh_pending(&mut seen, &mut pending, 6);
+        assert_eq!(pending, Some(2));
+    }
 
     /// Кабина с 16 скинами, орудие с 8, колесо с 2: остов — последний у каждой, раскраска не надевает чужой остов.
     #[test]
