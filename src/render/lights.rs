@@ -685,11 +685,8 @@ impl LightPass {
                     let d = self.points[i];
                     l.color = (d.color * s.dim).extend(0.0).into();
                     if let Some(&slot) = slot_of.get(&s.key) {
-                        // Фонарь переехал (узел эффекта двигают) — карта рисуется заново.
-                        if let Some(sl) = self.slots[slot].as_mut().filter(|sl| sl.at != pos) {
-                            sl.at = pos;
-                            sl.built = 0;
-                        }
+                        // Готовую карту при движении обновим целиком перед освещением кадра.
+                        // Сброс здесь гасил тень на несколько кадров при каждом толчке ящика.
                         let base = slot * 6;
                         let proj = Mat4::perspective_lh(std::f32::consts::FRAC_PI_2, 1.0, POINT_NEAR, d.radius);
                         // Грани: +X, −X, +Y, −Y, +Z, −Z — так же их выбирает шейдер по главной оси.
@@ -877,8 +874,9 @@ impl LightPass {
             let s = self.slots[slot].expect("место фонаря выдано в prepare");
             // Рядом сдвинулась статика (сбит объект) — кэш готового фонаря заново целиком и сразу (это редко); новый фонарь
             // набирает грани по `CACHE_FACES_PER_FRAME` за кадр.
-            let moved_near = s.built == ALL_FACES && moved.iter().any(|(p, r)| p.distance(v.pos) <= r + v.radius);
-            let mut built = if moved_near { 0 } else { s.built };
+            let moved_near = s.built == ALL_FACES && (s.at != v.pos || moved.iter().any(|(p, r)| p.distance(v.pos) <= r + v.radius));
+            let mut built = if moved_near || s.at != v.pos { 0 } else { s.built };
+            let s = Slot { at: v.pos, ..s };
             let fresh = built != ALL_FACES;
             for (f, &(layer, vp)) in v.faces.iter().enumerate() {
                 if built & (1 << f) != 0 || (!moved_near && budget == 0) {

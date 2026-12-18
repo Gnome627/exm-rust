@@ -35,6 +35,8 @@ pub struct Audio {
     pub video: bool,
     /// Играет музыка титров.
     credits: bool,
+    /// Скрипт главного меню может подменить музыку карты до показа титров.
+    menu_track: Option<String>,
     /// Заготовки эффектов и живые узлы звука эффектов: события рендера, разовые эффекты боя, моторы машин.
     effects: Library,
     nodes: HashMap<u64, FxNode>,
@@ -96,7 +98,7 @@ impl Audio {
                 controls.entry(name.to_string()).or_insert((game.resolve(file), looped));
             }
         }
-        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
+        let mut a = Audio { sound: Sound::new(game, Some(&settings.audio_device)), music: Music::new(game), controls, channels: HashMap::new(), ui_voices: HashMap::new(), blocks: Vec::new(), town: None, paused: false, inactive: false, video: false, credits: false, menu_track: None, effects: Library::load(game), nodes: HashMap::new(), children: HashMap::new(), next_once: ONCE_KEYS, seed: 1, recharge: None, voice: None, world_done: Default::default(), radio: crate::radio::Radio::new(game), debug_clock: 0.0, mute_world: false };
         a.apply_volumes(game, settings);
         a
     }
@@ -154,6 +156,8 @@ impl Audio {
     pub fn level_started(&mut self, blocks: Vec<String>, main_menu: bool) {
         self.blocks = blocks;
         self.mute_world = main_menu;
+        self.menu_track = None;
+        self.credits = false;
         self.town = None;
         self.world_done.clear();
         // Узлы прежней карты уходят с ней.
@@ -177,14 +181,24 @@ impl Audio {
     /// Просьбы скриптов: `PlayCustomMusic`, `StopPlayingCustomMusic`.
     pub fn script_music(&mut self, requests: impl IntoIterator<Item = Option<String>>) {
         for r in requests {
+            if self.mute_world && self.credits {
+                self.menu_track = r;
+                continue;
+            }
             match r {
                 Some(name) => {
                     let ok = self.music.play_custom(&mut self.sound, &name, &self.blocks);
+                    if ok && self.mute_world {
+                        self.menu_track = Some(name.clone());
+                    }
                     if std::env::var_os("EXM_DEBUG_TRIGGERS").is_some() {
                         println!("музыка скрипта {name}: {}", if ok { "играет" } else { "не найдена" });
                     }
                 }
-                None => self.music.set_hacked(Hacked::Game, &self.blocks),
+                None => {
+                    self.menu_track = None;
+                    self.music.set_hacked(Hacked::Game, &self.blocks);
+                }
             }
         }
     }
@@ -227,6 +241,11 @@ impl Audio {
                 None if self.credits => {
                     self.credits = false;
                     self.sound.stop_music();
+                    if let Some(name) = &self.menu_track {
+                        if self.music.play_custom(&mut self.sound, name, &self.blocks) {
+                            continue;
+                        }
+                    }
                     if self.music.hacked() != Hacked::Game {
                         self.music.force_hacked(Hacked::Game);
                         self.music.reset(&self.blocks);
@@ -614,6 +633,29 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credits_restore_main_menu_script_music() {
+        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let mut a = Audio::new(&game, &Settings::load(&game));
+        a.sound = Sound::with_test_mixer(&game);
+        a.level_started(vec![], true);
+        a.script_music([Some("Battle02".into())]);
+        let advance = |a: &mut Audio| {
+            for _ in 0..90 {
+                a.music.frame(&mut a.sound);
+                a.sound.update(1.0 / 30.0);
+            }
+            a.sound.music_file().expect("трек")
+        };
+        let before = advance(&mut a);
+        a.credits(&game, [Some("data/music/credits.ogg".into())]);
+        assert_ne!(advance(&mut a), before);
+        a.credits(&game, [None]);
+        assert_eq!(advance(&mut a), before);
+        a.level_started(vec![], false);
+        assert!(a.menu_track.is_none());
+    }
 
     #[test]
     fn attached_sound_follows_parent_until_detached_or_finished() {
