@@ -23,6 +23,7 @@ pub struct Pilot {
     progress: Option<(Vec3, u64)>,
     reverse_until: u64,
     vehicles: Vec<physics::PilotVehicle>,
+    preview: Option<(u64, Vec3, f32)>,
     imminent: Option<Traffic>,
     bypass_stop: Option<f32>,
     bypass: Option<Bypass>,
@@ -168,6 +169,35 @@ fn traffic_ahead(vehicles: &[physics::PilotVehicle], pos: Vec3, direction: Vec3,
             parked: flat(car.velocity).length_squared() < 2.25,
         })
     }).min_by(|a, b| (a.gap + a.speed * 1.3).total_cmp(&(b.gap + b.speed * 1.3)))
+}
+
+/// Встречные расходятся каждый в свою сторону относительно мира, выбирая
+/// одну и ту же сторону относительно носа. Попутных в колонне не обгоняем.
+fn passing_angle(vehicles: &[physics::PilotVehicle], pos: Vec3, aim: Vec3, half_width: f32, reach: f32) -> Option<f32> {
+    let side = Vec3::Y.cross(aim);
+    let mut nearest = reach;
+    let mut turn = None;
+    for car in vehicles {
+        let delta = car.center - pos;
+        let ahead = delta.dot(aim);
+        if ahead < 5.0 || ahead > nearest || delta.y.abs() > 6.0 {
+            continue;
+        }
+        let parked = flat(car.velocity).length_squared() < 2.25;
+        if !parked && car.velocity.dot(aim) >= -1.0 {
+            continue;
+        }
+        let across = delta.dot(side);
+        let width = half_width + projected_half(car.half, car.forward, side) + 1.0;
+        if across.abs() > width {
+            continue;
+        }
+        let sign = if across > 0.8 { -1.0 } else { 1.0 };
+        let shift = (width - across.abs()).min(5.0);
+        nearest = ahead;
+        turn = Some(sign * (shift / ahead).min(0.22));
+    }
+    turn
 }
 
 fn flat(v: Vec3) -> Vec3 {
@@ -354,7 +384,7 @@ impl Pilot {
             let nose = if reverse { -forward } else { forward };
             let sector = if speed > 7.0 { 0.58 } else { 1.15 };
             let yaw_error = angle(nose, aim);
-            let direct_angle = if recovery { 0.0 } else { yaw_error.clamp(-sector, sector) };
+            let mut direct_angle = if recovery { 0.0 } else { yaw_error.clamp(-sector, sector) };
             let horizon = if recovery { 5.0 } else {
                 let braking = 8.0 + speed * 0.50 + speed * speed / (2.0 * BRAKE_DECEL);
                 let limit = target.path_aim.as_ref().map_or_else(
@@ -370,7 +400,28 @@ impl Pilot {
             };
             let hull = world.pilot_hull(car, size);
             let traffic_range = if reverse { horizon } else { horizon.max(34.0) };
-            world.pilot_vehicles(car, pos, traffic_range + hull.half.z * 2.0 + 14.0, &mut self.vehicles);
+            let near = traffic_range + hull.half.z * 2.0 + 14.0;
+            // Дальний обзор раз в четыре плана (~0,53 с). Один луч по статике и
+            // расширение штатного запроса кузовов. Ближний веер проверяет сдвиг.
+            let reach = target.path_aim.as_ref().map_or(if target.stop { distance } else { 150.0 }, |a| a.straight).min(150.0);
+            let preview = key != 0 && !reverse && !detouring && self.bypass.is_none()
+                && speed > 2.0 && yaw_error.abs() < 0.35 && reach > 5.0;
+            if !preview {
+                self.preview = None;
+            }
+            let refresh = preview && self.preview.is_none_or(|(at, dir, _)| tick.saturating_sub(at) >= PLAN_STEPS * 4 || dir.dot(aim) < 0.98);
+            world.pilot_vehicles(car, pos, if refresh { near.max(reach) } else { near }, &mut self.vehicles);
+            if refresh {
+                let shift = passing_angle(&self.vehicles, pos, aim, hull.half.x, reach).unwrap_or_else(|| {
+                    if reach > LOCAL_LOOK && !world.pilot_center_clear(pos, pos + aim * reach) {
+                        (hull.half.x + 1.0) / reach
+                    } else { 0.0 }
+                });
+                self.preview = Some((tick, aim, shift));
+            }
+            if let Some((_, _, shift)) = self.preview {
+                direct_angle += shift;
+            }
             let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: key == 0, strict: false };
             let trace = |yaw| {
                 let direction = Quat::from_rotation_y(yaw) * nose;
