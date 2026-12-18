@@ -6244,6 +6244,9 @@ impl Drive {
                     self.gate_colliders.insert(i, colliders);
                 }
                 script.shared.borrow_mut().terrain = Some(std::rc::Rc::new(level.terrain.clone()));
+                if let Some(map) = script.shared.borrow_mut().passmap.as_mut() {
+                    map.index_roads(&level.road_axes);
+                }
                 self.script = Some(script);
                 if let Some(s) = self.script.as_ref() {
                     s.enc_start();

@@ -194,6 +194,7 @@ pub struct Level {
     pub roads: Vec<crate::roads::RoadBatch>,
     /// Лужицы полотна дорог (№319, `roads::RoadSpot`).
     pub road_spots: Vec<crate::roads::RoadSpot>,
+    pub road_axes: Vec<([glam::Vec3; 2], f32)>,
     pub grass: PathBuf,
     pub placements: Vec<Placement>,
     pub wires: Vec<Wire>,
@@ -809,7 +810,7 @@ impl Level {
         let divider = keys.get("SKYDOMEDIVIDER").and_then(|v| v.trim().parse::<f32>().ok()).filter(|d| *d > 0.0).unwrap_or(8.0);
         let sky_dome_height = sky_dome_width(patches) / (divider * light.sky_dome_factor);
         crate::loading::put(20, "LoadingDots");
-        let (roads, road_spots) = crate::roads::build(game, &file("ROADSET", "roads.xml"), &file("ROADMAP", "levelroads.xml"), &terrain);
+        let (roads, road_spots, road_axes) = crate::roads::build(game, &file("ROADSET", "roads.xml"), &file("ROADMAP", "levelroads.xml"), &terrain);
         crate::loading::put(40, "LoadingDots");
         let grass = dir.join("grass.xml");
 
@@ -864,6 +865,7 @@ impl Level {
             light,
             roads,
             road_spots,
+            road_axes,
             grass,
             placements,
             wires,

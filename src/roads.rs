@@ -270,9 +270,9 @@ fn spot_hash(mut h: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
-pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> (Vec<RoadBatch>, Vec<RoadSpot>) {
+pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> (Vec<RoadBatch>, Vec<RoadSpot>, Vec<([Vec3; 2], f32)>) {
     let (sets, set_names) = load_sets(game, roadset);
-    let Ok(root) = xml::load(roadmap) else { return (Vec::new(), Vec::new()) };
+    let Ok(root) = xml::load(roadmap) else { return Default::default() };
     let mut elements = Vec::new();
     collect_nodes(&root, &mut elements);
 
@@ -424,6 +424,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
 
     let mut batches: Vec<RoadBatch> = Vec::new();
     let mut spots: Vec<RoadSpot> = Vec::new();
+    let mut axes = Vec::new();
     let mut open: HashMap<(Option<PathBuf>, bool, Option<PathBuf>, Option<String>), usize> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
         let Some(world) = placed[i].as_ref() else { continue };
@@ -435,6 +436,11 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
         let Some(material) = skin.get(mesh.material) else { continue };
         let shader = material.shader.to_ascii_lowercase();
         let ground = shader.starts_with("road");
+        if ground && !node.cliff {
+            if let Some(next) = node.links[FWD] {
+                axes.push(([node.org, nodes[next].org], (-node.min_x).min(node.max_x).max(0.0)));
+            }
+        }
         if ground && node.kind == 0 && !node.cliff {
             road_spots(&nodes, i, &mut spots);
         }
@@ -483,7 +489,7 @@ pub fn build(game: &Game, roadset: &Path, roadmap: &Path, terrain: &Terrain) -> 
             batch.indices.extend_from_slice(&[base + a, base + tri[1], base + c]);
         }
     }
-    (batches, spots)
+    (batches, spots, axes)
 }
 
 /// Лужицы прямого куска `i`: попытка на каждые [`SPOT_STEP`] м, середина — в ровной середине полотна так, что эллипс
