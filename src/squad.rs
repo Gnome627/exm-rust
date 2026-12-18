@@ -15,6 +15,7 @@ pub struct PassMap {
     pub side: usize,
     pub cell: f32,
     cells: Vec<u8>,
+    road: Vec<Vec2>,
 }
 
 /// За краем карты — стена (`OUT_OF_BOUNDS_VALUE`).
@@ -34,7 +35,47 @@ impl PassMap {
         let mut cells = vec![0; side * side];
         let n = cells.len().min(bytes.len());
         cells[..n].copy_from_slice(&bytes[..n]);
-        Some(PassMap { side, cell, cells })
+        Some(PassMap { side, cell, cells, road: Vec::new() })
+    }
+
+    /// Один раз при загрузке. Для каждой пересечённой ячейки сохраняем точку
+    /// оси полотна, ближайшую к центру. В пределах ячейки маршрут остаётся
+    /// на той же стороне стен passmap, даже если за ними проходит шоссе.
+    pub fn index_roads(&mut self, axes: &[[Vec3; 2]]) {
+        self.road.clear();
+        if axes.is_empty() || self.side == 0 {
+            return;
+        }
+        self.road.resize(self.cells.len(), Vec2::NAN);
+        let last = self.side as i32 - 1;
+        for &[a, b] in axes {
+            let a = Vec2::new(a.x, a.z);
+            let d = Vec2::new(b.x, b.z) - a;
+            let len2 = d.length_squared();
+            if len2 < 0.001 {
+                continue;
+            }
+            // Короткие отрезки даже для длинной диагонали через всю карту.
+            let steps = (d.length() / self.cell).ceil() as usize;
+            for k in 0..steps {
+                let p = a + d * (k as f32 / steps as f32);
+                let q = a + d * ((k + 1) as f32 / steps as f32);
+                let lo = self.index(p.min(q));
+                let hi = self.index(p.max(q));
+                for y in lo.1.max(0)..=hi.1.min(last) {
+                    for x in lo.0.max(0)..=hi.0.min(last) {
+                        let center = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * self.cell;
+                        let point = a + d * ((center - a).dot(d) / len2).clamp(0.0, 1.0);
+                        let slot = &mut self.road[y as usize * self.side + x as usize];
+                        if (point - center).abs().max_element() <= self.cell * 0.5
+                            && (!slot.is_finite() || point.distance_squared(center) < slot.distance_squared(center))
+                        {
+                            *slot = point;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn value(&self, x: i32, y: i32) -> u8 {
@@ -96,7 +137,8 @@ impl PassMap {
     /// Для поручения бармена допускается ближайшая достижимая точка внутри зоны прибытия,
     /// если путь к её центру не нашёлся (решение пользователя 07.12.2026).
     /// В оригинале поиск растянут на кадры; здесь он идёт целиком — карта 256×256 считается быстро.
-    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8, arrival_area: Option<&dyn Fn(Vec2) -> bool>) -> (Vec<Vec2>, bool) {
+    pub fn find_path(&self, from: Vec2, to: Vec2, radius: f32, blocked: u8, arrival_area: Option<&dyn Fn(Vec2) -> bool>, caravan: bool) -> (Vec<Vec2>, bool) {
+        let prefer_roads = caravan && !self.road.is_empty();
         let side = self.side as i32;
         let (s, e) = (self.index(from), self.index(to));
         let inside = |p: (i32, i32)| p.0 >= 0 && p.1 >= 0 && p.0 < side && p.1 < side;
@@ -154,7 +196,16 @@ impl PassMap {
                     continue;
                 }
                 let u = id(nx, ny);
-                let nd = d + w + self.value(nx, ny) as u32;
+                // Решение пользователя 18.12.2026. Каравану выгоден крюк по дороге.
+                // Стены и диагональные проходы проверены выше без скидок.
+                let cost = self.cells[u] as u32;
+                let nd = d + w + if !prefer_roads {
+                    cost
+                } else if self.road[u].is_finite() {
+                    cost / 3
+                } else {
+                    cost + 24
+                };
                 if nd < dist[u] {
                     dist[u] = nd;
                     parent[u] = v;
@@ -167,9 +218,15 @@ impl PassMap {
             return alternative.map_or_else(|| (Vec::new(), false), |v| (vec![from, center(v)], true));
         }
         let mut path = Vec::new();
+        let mut on_road = false;
         let mut v = end;
         while v != usize::MAX {
-            path.push(center(v));
+            if prefer_roads && v != start && v != end && self.road[v].is_finite() {
+                path.push(self.road[v]);
+                on_road = true;
+            } else {
+                path.push(center(v));
+            }
             v = parent[v];
         }
         path.reverse();
@@ -177,7 +234,12 @@ impl PassMap {
         if reached {
             *path.last_mut().expect("путь") = to;
         }
-        self.straighten(&mut path, (radius / self.cell) as i32);
+        if on_road {
+            // Обычное выпрямление срезало бы поворот через обочину.
+            path.dedup();
+        } else {
+            self.straighten(&mut path, (radius / self.cell) as i32);
+        }
         (path, reached || alternative.is_some())
     }
 
@@ -244,12 +306,31 @@ mod tests {
     }
 
     #[test]
+    fn caravan_prefers_road_fifty_metres_away_without_crossing_walls() {
+        let mut map = PassMap { side: 32, cell: 16.0, cells: vec![0; 32 * 32], road: Vec::new() };
+        let from = Vec2::new(24.0, 120.0);
+        let to = Vec2::new(488.0, 120.0);
+        let route = |m: &PassMap, caravan| m.find_path(from, to, 10.0, 250, None, caravan);
+        let direct = route(&map, true);
+        map.index_roads(&[[Vec3::new(24.0, 0.0, 70.0), Vec3::new(488.0, 0.0, 70.0)]]);
+        assert_eq!(route(&map, false), direct);
+        let (path, reached) = route(&map, true);
+        assert!(reached && path.iter().filter(|p| p.y == 70.0).count() > 20);
+        assert_eq!(path.first(), Some(&from));
+        assert_eq!(path.last(), Some(&to));
+        map.cells[4 * 32 + 15] = 255;
+        let (detour, reached) = route(&map, true);
+        assert!(reached && detour.iter().all(|&p| map.index(p) != (15, 4)));
+        assert!(detour.iter().any(|&p| map.index(p).0 == 15));
+    }
+
+    #[test]
     fn convoy_uses_reachable_point_in_arrival_area() {
-        let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25] };
+        let mut map = PassMap { side: 5, cell: 16.0, cells: vec![0; 25], road: Vec::new() };
         let from = Vec2::new(8.0, 40.0);
         let to = Vec2::new(58.0, 40.0);
         let inside = |p: Vec2| p.distance(to) <= 20.0;
-        let find = |map: &PassMap, area: Option<&dyn Fn(Vec2) -> bool>| map.find_path(from, to, 10.0, 0xFA, area);
+        let find = |map: &PassMap, area: Option<&dyn Fn(Vec2) -> bool>| map.find_path(from, to, 10.0, 0xFA, area, true);
         assert_eq!(find(&map, Some(&inside)).0.last(), Some(&to));
 
         map.cells[13] = OUT_OF_BOUNDS;

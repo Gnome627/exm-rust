@@ -710,6 +710,7 @@ impl WorldActions<'_> {
                 let area = arrival.map(|_| &in_arrival_area as &dyn Fn(glam::Vec2) -> bool);
                 let found = sh.passmap.as_ref().map(|m| m.find_path(
                     glam::Vec2::new(middle.x, middle.z), glam::Vec2::new(to.x, to.z), 10.0, 0xFA, area,
+                    sh.world.get(id).is_some_and(|e| e.class == "CaravanTeam"),
                 ));
                 let team = sh.teams.get_mut(&id).expect("команда");
                 team.formation.pos = Vec3::new(middle.x, 0.0, middle.z);
