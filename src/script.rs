@@ -1430,7 +1430,8 @@ fn method_inherited(lua: &Lua, handle: Handle, key: &str) -> mlua::Result<Functi
                                 t.count = 0;
                                 Value::Nil
                             }
-                            "IsActivated" => Value::Boolean(t.state != State::Off),
+                            // Trigger::IsActivated возвращает int. В Lua true ~= 1 и false ~= 0.
+                            "IsActivated" => Value::Integer(i64::from(t.state != State::Off)),
                             "IncCount" => {
                                 t.count += 1;
                                 Value::Integer(t.count as i64)
@@ -4542,6 +4543,10 @@ mod tests {
         script.globals().set("tested_workshop", object(&script.lua, Some(workshop)).unwrap()).unwrap();
         script.lua.load(r#"
             local t = tested_trigger
+            t:Deactivate()
+            assert(t:IsActivated() == 0)
+            t:Activate()
+            assert(t:IsActivated() == 1)
             t:AddEvent('GE_OBJECT_DIE', 'First')
             t:AddEvent('GE_OBJECT_DIE', 'Second')
             t:DelEventObj('GE_OBJECT_DIE', 'First')
