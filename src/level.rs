@@ -194,7 +194,7 @@ pub struct Level {
     pub roads: Vec<crate::roads::RoadBatch>,
     /// Лужицы полотна дорог (№319, `roads::RoadSpot`).
     pub road_spots: Vec<crate::roads::RoadSpot>,
-    pub road_axes: Vec<[glam::Vec3; 2]>,
+    pub road_axes: Vec<([glam::Vec3; 2], f32)>,
     pub grass: PathBuf,
     pub placements: Vec<Placement>,
     pub wires: Vec<Wire>,

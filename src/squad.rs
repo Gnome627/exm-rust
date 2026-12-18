@@ -15,7 +15,8 @@ pub struct PassMap {
     pub side: usize,
     pub cell: f32,
     cells: Vec<u8>,
-    road: Vec<Vec2>,
+    // Ближайшая точка на оси и боковой отступ полосы для встречного разъезда.
+    road: Vec<(Vec2, f32)>,
 }
 
 /// За краем карты — стена (`OUT_OF_BOUNDS_VALUE`).
@@ -41,14 +42,15 @@ impl PassMap {
     /// Один раз при загрузке. Для каждой пересечённой ячейки сохраняем точку
     /// оси полотна, ближайшую к центру. В пределах ячейки маршрут остаётся
     /// на той же стороне стен passmap, даже если за ними проходит шоссе.
-    pub fn index_roads(&mut self, axes: &[[Vec3; 2]]) {
+    pub fn index_roads(&mut self, axes: &[([Vec3; 2], f32)]) {
         self.road.clear();
         if axes.is_empty() || self.side == 0 {
             return;
         }
-        self.road.resize(self.cells.len(), Vec2::NAN);
+        self.road.resize(self.cells.len(), (Vec2::NAN, 0.0));
         let last = self.side as i32 - 1;
-        for &[a, b] in axes {
+        for &([a, b], half_width) in axes {
+            let lane = (half_width * 0.45).min(3.5);
             let a = Vec2::new(a.x, a.z);
             let d = Vec2::new(b.x, b.z) - a;
             let len2 = d.length_squared();
@@ -68,9 +70,9 @@ impl PassMap {
                         let point = a + d * ((center - a).dot(d) / len2).clamp(0.0, 1.0);
                         let slot = &mut self.road[y as usize * self.side + x as usize];
                         if (point - center).abs().max_element() <= self.cell * 0.5
-                            && (!slot.is_finite() || point.distance_squared(center) < slot.distance_squared(center))
+                            && (!slot.0.is_finite() || point.distance_squared(center) < slot.0.distance_squared(center))
                         {
-                            *slot = point;
+                            *slot = (point, lane);
                         }
                     }
                 }
@@ -201,7 +203,7 @@ impl PassMap {
                 let cost = self.cells[u] as u32;
                 let nd = d + w + if !prefer_roads {
                     cost
-                } else if self.road[u].is_finite() {
+                } else if self.road[u].0.is_finite() {
                     cost / 3
                 } else {
                     cost + 24
@@ -219,14 +221,26 @@ impl PassMap {
         }
         let mut path = Vec::new();
         let mut on_road = false;
+        let mut next = end;
         let mut v = end;
         while v != usize::MAX {
-            if prefer_roads && v != start && v != end && self.road[v].is_finite() {
-                path.push(self.road[v]);
+            if prefer_roads && v != start && v != end && self.road[v].0.is_finite() {
+                // Путь собирается с конца. Касательная между соседями меняет
+                // знак при обратной поездке, встречные получают разные полосы.
+                let axis = |i: usize| if self.road[i].0.is_finite() { self.road[i].0 } else { center(i) };
+                let (point, lane) = self.road[v];
+                let dir = (axis(next) - axis(parent[v])).normalize_or_zero();
+                let shifted = point + Vec2::new(dir.y, -dir.x) * lane;
+                let (x, y) = self.index(shifted);
+                let cell = ((v % self.side) as i32, (v / self.side) as i32);
+                let clear = inside((x, y)) && self.value(x, y) < blocked
+                    && self.value(cell.0, y) < blocked && self.value(x, cell.1) < blocked;
+                path.push(if clear { shifted } else { point });
                 on_road = true;
             } else {
                 path.push(center(v));
             }
+            next = v;
             v = parent[v];
         }
         path.reverse();
@@ -312,10 +326,12 @@ mod tests {
         let to = Vec2::new(488.0, 120.0);
         let route = |m: &PassMap, caravan| m.find_path(from, to, 10.0, 250, None, caravan);
         let direct = route(&map, true);
-        map.index_roads(&[[Vec3::new(24.0, 0.0, 70.0), Vec3::new(488.0, 0.0, 70.0)]]);
+        map.index_roads(&[([Vec3::new(24.0, 0.0, 70.0), Vec3::new(488.0, 0.0, 70.0)], 10.0)]);
         assert_eq!(route(&map, false), direct);
         let (path, reached) = route(&map, true);
-        assert!(reached && path.iter().filter(|p| p.y == 70.0).count() > 20);
+        assert!(reached && path.iter().filter(|p| p.y == 66.5).count() > 20);
+        let (back, _) = map.find_path(to, from, 10.0, 250, None, true);
+        assert!(back.iter().filter(|p| p.y == 73.5).count() > 20);
         assert_eq!(path.first(), Some(&from));
         assert_eq!(path.last(), Some(&to));
         map.cells[4 * 32 + 15] = 255;
