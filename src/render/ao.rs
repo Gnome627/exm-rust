@@ -1,7 +1,7 @@
 //! Затенение окружения моделей (№307, пользователь 18.11.2026: объём машин до уровня retruxx — их GTAO, `r_ssgi`).
 //! У оригинала его нет.
 //!
-//! Глубина только непрозрачных моделей до травы и грунта. По четверти разрешения на ось
+//! Глубина только непрозрачных моделей до травы и грунта. По половине разрешения на ось
 //! ищем горизонты над касательной. Пока прошлую карту ещё можно читать, переносим из неё
 //! видимость с проверкой глубины. Последний проход ограничивает историю по свежему окружению.
 //! Карта читается моделями на следующем кадре. Грунт получает отдельную тень машин.
@@ -9,16 +9,16 @@
 /// Формат карты: глубине для сверки нужна точность больше восьми бит; `rgba16float` пишется из вычислительного шейдера.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Во сколько раз карта меньше кадра по стороне: затенение плавное, края держит выборка по глубине у модели.
-const SCALE: u32 = 4;
+const SCALE: u32 = 2;
 /// Радиус, в котором ищется горизонт на моделях, м: щели и выступы машин.
 const RADIUS: f32 = 1.25;
 /// Направлений по экрану и шагов на каждом.
-const DIRS: u32 = 6;
+const DIRS: u32 = 4;
 const STEPS: u32 = 3;
 /// Дальше этого (глубина вдоль взгляда, м) затенения нет: машины там — десяток точек кадра.
 pub const FAR: f32 = 80.0;
 /// Синус угла над касательной плоскостью, ниже которого горизонт не затеняет: грани низкополигональных моделей,
-/// глубина в четверть кадра и точность нормали иначе затеняют саму плоскость.
+/// глубина в половину кадра и точность нормали иначе затеняют саму плоскость.
 const BIAS: f32 = 0.17;
 
 // Глубина в метрах сразу при разрыве прохода перед травой.
@@ -116,12 +116,12 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // Радиус в точках карты на глубине точки.
     let rpx = clamp(RADIUS * p.size.w / depth, f32(STEPS), 128.0);
-    // Поворот направлений и сдвиг шагов — постоянный узор 4×4 по точке карты (матрица Байера), не по кадрам: второй
-    // проход усредняет окно 4×4, и каждая точка собирает все 16 поворотов. При постоянных направлениях сдвиги,
-    // округлённые до точек карты, ложились на гранях столбцами.
-    let cell = vec2<u32>(px) & vec2<u32>(3u);
-    let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
-    let jitter = (bayer[cell.y * 4u + cell.x] + 0.5) / 16.0;
+    // Четыре поворота в блоке 2×2. Симметричный фильтр [1,2,1] даёт
+    // каждому повороту равную долю, не сдвигая тень в сторону.
+    let cell = vec2<u32>(px) & vec2<u32>(1u);
+    let phase = cell.x + 2u * cell.y;
+    let jitter = array<f32, 4>(0.125, 0.625, 0.875, 0.375)[phase];
+    let offset = array<f32, 4>(0.375, 0.875, 0.125, 0.625)[phase];
     var occl = 0.0;
     for (var k = 0u; k < DIRS; k = k + 1u) {
         let a = (f32(k) + jitter) * 6.2831853 / f32(DIRS);
@@ -129,7 +129,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         var h = 0.0;
         for (var s = 1u; s <= STEPS; s = s + 1u) {
             // Больше выборок у стыков, даже если машина близко к камере.
-            let step = (f32(s) - 0.75 + 0.7 * fract(jitter * 7.0)) / f32(STEPS);
+            let step = (f32(s) - 0.75 + 0.7 * offset) / f32(STEPS);
             let at = px + vec2<i32>(round(dir * max(1.0, rpx * step * step)));
             // За краем кадра ничего не известно: прижатая к краю выборка давала ложный горизонт полосой у края.
             if (any(at < vec2<i32>(0)) || any(at >= vec2<i32>(textureDimensions(lin)))) {
@@ -144,17 +144,17 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
             if (l2 < 1.0e-6) {
                 continue;
             }
-            let falloff = max(0.0, 1.0 - l2 / (RADIUS * RADIUS));
+            let falloff = max(0.0, 1.0 - l2 / (RADIUS * RADIUS)) / (1.0 + 2.0 * l2);
             h = max(h, (dot(v, n) * inverseSqrt(l2) - BIAS) * falloff);
         }
         occl = occl + h / (1.0 - BIAS);
     }
-    let visibility = max(0.0, 1.0 - 1.35 * occl / f32(DIRS));
+    let visibility = max(0.0, 1.0 - 1.18 * occl / f32(DIRS));
     textureStore(out, px, vec4<f32>(visibility, depth, reproject(px, c)));
 }
 "#;
 
-// Третий проход: окно 4×4 (все повороты узора) с весом по совпадению глубины — край предмета не размывается на фон.
+// Третий проход: окно 3×3 (все повороты узора) с весом по совпадению глубины — край предмета не размывается на фон.
 const BLUR_SHADER: &str = r#"
 @group(0) @binding(0) var raw: texture_2d<f32>;
 @group(0) @binding(1) var out: texture_storage_2d<rgba16float, write>;
@@ -171,14 +171,15 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out, px, c);
         return;
     }
-    let tol = c.g * 0.035 + 0.04;
+    let tol = c.g * 0.012 + 0.025;
     var sum = 0.0;
     var weight = 0.0;
     var square = 0.0;
-    for (var y = -1; y <= 2; y++) {
-        for (var x = -1; x <= 2; x++) {
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
             let s = textureLoad(raw, clamp(px + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0);
-            let w = max(0.0, 1.0 - abs(s.g - c.g) / tol);
+            let spatial = f32((2 - abs(x)) * (2 - abs(y)));
+            let w = spatial * max(0.0, 1.0 - abs(s.g - c.g) / tol);
             sum += s.r * w;
             square += s.r * s.r * w;
             weight += w;
@@ -304,7 +305,7 @@ impl AoPass {
         AoPass { view, lin, raw, size: (1, 1), camera: None, horizon_layout, capture, capture_layout, pipeline, blur, layout, params, bind: None }
     }
 
-    /// Карта для кадра размером `frame` (в четверть по стороне) или 1×1 (`None` — без затенения). `true` — текстура новая:
+    /// Карта для кадра размером `frame` (в половину по стороне) или 1×1 (`None` — без затенения). `true` — текстура новая:
     /// группу 0 кадра пересобрать.
     pub fn ensure(&mut self, device: &wgpu::Device, frame: Option<(u32, u32)>) -> bool {
         let size = frame.map_or((1, 1), |(w, h)| ((w / SCALE).max(1), (h / SCALE).max(1)));
