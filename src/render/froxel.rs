@@ -212,7 +212,7 @@ fn air_lights(@builtin(global_invocation_id) id: vec3<u32>) {
 // свой столбец, а у нитей одной группы соседние адреса на одном слое.
 var<workgroup> air_columns: array<array<vec4<f32>, 32>, 32>;
 
-fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>) {
+fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>, weight: f32, phase: f32) {
     let light = light_frame.sources[i];
     let span = air_light_span(light, dir);
     if (span.bounds.x >= span.bounds.y) {
@@ -222,7 +222,7 @@ fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>) {
     let far = select(g.lights.z, g.forward.w, headlight);
     let last = select(AIR_LIGHT_VOLUME_SIZE.z, HEADLIGHT_LAYERS, headlight) - 1.0;
     let h = select(AIR_HALO_POINT, AIR_HALO_SPOT, light.color.w > 0.5);
-    let scale = AIR_LIGHT * h * h / span.width;
+    let scale = weight * AIR_LIGHT * h * h / span.width;
     let a0 = atan((span.bounds.x - span.center) / span.width);
     let a1 = atan((span.bounds.y - span.center) / span.width);
     let step = (a1 - a0) / f32(AIR_SAMPLES_LOCAL);
@@ -235,7 +235,7 @@ fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>) {
     var start = span.bounds.x;
     for (var s = 0u; s < AIR_SAMPLES_LOCAL; s += 1u) {
         let angle = a0 + f32(s) * step;
-        let t = span.center + span.width * tan(angle + step * 0.5);
+        let t = span.center + span.width * tan(angle + step * phase);
         let end = select(span.center + span.width * tan(angle + step), span.bounds.y, s + 1u == AIR_SAMPLES_LOCAL);
         var light_at_sample = air_light_scatter(i, span, dir, t);
         if (any(light_at_sample > vec3<f32>(0.0)) && end > start) {
@@ -261,15 +261,9 @@ fn inject_air_light(lane: u32, i: u32, uv: vec2<f32>, dir: vec3<f32>) {
     }
 }
 
-@compute @workgroup_size(8, 4)
-fn ultra_air_lights(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let size = vec2<u32>(ULTRA_AIR_LIGHT_SIZE);
-    if (any(id.xy >= size)) {
-        return;
-    }
-    let uv = cell_uv(id.xy, size);
+fn inject_air_ray(lane: u32, uv: vec2<f32>, sources: vec4<u32>, weight: f32, phase: f32) {
     let dir = cell_dir(uv);
-    let mask = air_light_mask(dir);
+    let mask = air_light_mask(dir) & sources;
     if (any(mask != vec4<u32>(0u))) {
         let words = (u32(g.lights.x) + 31u) / 32u;
         for (var word = 0u; word < words; word += 1u) {
@@ -277,8 +271,31 @@ fn ultra_air_lights(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             while (bits != 0u) {
                 let i = word * 32u + firstTrailingBit(bits);
                 bits &= bits - 1u;
-                inject_air_light(lane, i, uv, dir);
+                inject_air_light(lane, i, uv, dir, weight, phase);
             }
+        }
+    }
+}
+
+@compute @workgroup_size(8, 4)
+fn ultra_air_lights(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let size = vec2<u32>(ULTRA_AIR_LIGHT_SIZE);
+    if (any(id.xy >= size)) {
+        return;
+    }
+    let uv = cell_uv(id.xy, size);
+    if (g.forward.w > 0.0) {
+        inject_air_ray(lane, uv, light_frame.air_headlights, 1.0, 0.5);
+    }
+    if (g.fog_grid.z > 0.5) {
+        // №500. Тень тонкого столба могла погасить целый столбец сетки 96×54.
+        // По одной пробе в каждой восьмой доле ячейки по обеим осям.
+        // Рисунок фиксирован, у каждого луча своя маска источников и глубина.
+        for (var j = 0u; j < 8u; j += 1u) {
+            let offset = (vec2<f32>(f32(j), f32((j * 3u + 1u) % 8u)) - 3.5) / 8.0;
+            // Перестановка разрядов разносит соседние лучи по глубине внутри каждого из четырёх отрезков.
+            let phase = (f32(reverseBits(j) >> 29u) + 0.5) / 8.0;
+            inject_air_ray(lane, uv + offset / ULTRA_AIR_LIGHT_SIZE, ~light_frame.air_headlights, 0.125, phase);
         }
     }
     let layers = select(u32(HEADLIGHT_LAYERS), u32(AIR_LIGHT_VOLUME_SIZE.z), g.fog_grid.z > 0.5);
