@@ -4223,6 +4223,18 @@ impl Drive {
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
+    pub fn caravan_horn(&self, game: &Game) -> Option<(String, Vec3)> {
+        let tick = (self.clock / physics::STEP as f64).round() as u64;
+        let player = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        self.others.iter().filter(|u| u.pilot.horn_until > tick && !u.dead && !u.hidden)
+            .filter_map(|u| {
+                let name = game.prototype_attr(&u.prototype, "HornSound")?.trim();
+                (!name.is_empty()).then(|| (name, self.physics.car_transform(&u.car).w_axis.truncate()))
+            })
+            .min_by(|a, b| a.1.distance_squared(player).total_cmp(&b.1.distance_squared(player)))
+            .map(|(name, pos)| (name.to_string(), pos))
+    }
+
     /// Частицы разовых эффектов (`Drive::effects`), ещё не рождённые. Зовётся и в начале `sync`, и в конце: эффекты,
     /// добавленные посреди `sync` (взрыв бочки `BreakEffect`, поломка части), в окне иначе забирал звук до следующего
     /// `sync` — взрыв звучал, а частиц не было.
@@ -6790,7 +6802,14 @@ impl Drive {
                 };
                 let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
                 let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
+                unit.pilot.caravan_player = (!attacking && !self.player.hidden && !self.player.dead
+                    && parent.and_then(|p| sh.world.get(p)).is_some_and(|e| e.class == "CaravanTeam"))
+                    .then(|| self.player.car.body());
+                let horn = unit.pilot.horn_until;
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n, Some(recovery));
+                if debug_ai() && horn != unit.pilot.horn_until && unit.pilot.horn_until > tick {
+                    println!("  ИИ: гудок каравана {id} {} у {:.1} {:.1}", unit.prototype, pos.x, pos.z);
+                }
                 unit.car.pilot = Some(input);
                 if debug_ai() && tick % 30 == 0 {
                     let velocity = self.physics.car_velocity(&unit.car);
