@@ -465,6 +465,10 @@ impl Audio {
         self.horn_keyed(HORN_KEY, horn);
     }
 
+    pub fn caravan_horn(&mut self, horn: Option<(String, Vec3)>) {
+        self.horn_keyed(HORN_KEY - 1, horn);
+    }
+
     fn horn_keyed(&mut self, key: u64, horn: Option<(String, Vec3)>) {
         match horn {
             Some((effect, at)) => {

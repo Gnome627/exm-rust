@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.2.2.3";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.2.2.4";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -2130,6 +2130,7 @@ impl App {
                 drive.horn_held = false;
             }
             audio.horn(drive.horn_sound(&self.game));
+            audio.caravan_horn(drive.caravan_horn(&self.game));
             if std::mem::take(&mut drive.recharge_sound) {
                 audio.recharge();
             }
