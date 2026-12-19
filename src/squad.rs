@@ -300,6 +300,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formation_advances_on_exact_step_and_after_loading_at_waypoint() {
+        let mut f = super::Formation::new(vec![]);
+        f.set_path(Some(vec![Vec2::ZERO, Vec2::X * 10.0, Vec2::X * 20.0]));
+        f.update(0.05, &[]);
+        assert_eq!(f.point, 1);
+        f.update(0.05, &[]);
+        assert_eq!(f.point, 2);
+        assert_eq!(f.pos, glam::Vec3::X * 10.0);
+
+        // Старый сейв мог сохранить уже достигнутую точку как текущую.
+        f.point = 1;
+        f.update(0.05, &[]);
+        assert_eq!(f.point, 2);
+        f.update(0.15, &[]);
+        assert_eq!(f.point, 3);
+        assert_eq!(f.pos, glam::Vec3::X * 20.0);
+    }
+
+    #[test]
     fn column_tracks_each_bend_and_keeps_moving_with_a_stalled_tail() {
         let mut f = super::Formation::new(vec![]);
         f.set_path(Some(vec![Vec2::ZERO, Vec2::X * 100.0, Vec2::splat(100.0)]));
@@ -550,7 +569,9 @@ impl Formation {
         self.dir = new.normalize_or(Vec3::Z);
         // Шаг вперёд; перескочив точку, строй встаёт на неё и берёт следующую.
         let next = self.pos + desired * self.linear_velocity * dt;
-        if (target - next).dot(desired) >= 0.0 {
+        // №504: при точном попадании следующий desired нулевой. С >= из
+        // Formation::_UpdatePosition строй навсегда оставался на этой точке.
+        if (target - next).dot(desired) > 0.0 {
             self.pos = Vec3::new(next.x, 0.0, next.z);
         } else {
             self.pos = target;
