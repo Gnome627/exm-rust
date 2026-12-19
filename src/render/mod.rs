@@ -4884,8 +4884,8 @@ impl Renderer {
         match self.ao.camera {
             Some((vp, pos, fwd)) => {
                 self.globals.ao_view_proj = vp.to_cols_array_2d();
-                self.globals.ao_camera = pos.extend(1.0).into();
-                self.globals.ao_forward = fwd.extend(0.0).into();
+                self.globals.ao_camera = pos.extend(self.size.0 as f32).into();
+                self.globals.ao_forward = fwd.extend(self.size.1 as f32).into();
                 let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
                 self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }
@@ -5446,10 +5446,9 @@ impl Renderer {
         if !ssr_on {
             self.ssr_camera = None;
         }
-        // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
+        // Затенение по глубине, снятой до травы. Теперь старую карту можно перезаписать.
         if ao_power > 0.0 {
-            let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.queue, &mut encoder, camera, self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }
