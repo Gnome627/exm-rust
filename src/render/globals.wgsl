@@ -81,8 +81,8 @@ struct Globals {
     // Затенение окружения моделей (№307, `ao.rs`): камера, с которой снята карта (привязка 23), — матрица, место, взгляд;
     // `ao.x` — сила, степень видимости (0 — карты нет или проход с другой камерой), `ao.y` — отладка `EXM_DEBUG_AO`.
     ao_view_proj: mat4x4<f32>,
-    ao_camera: vec4<f32>,  // w — ширина кадра до деления на SCALE
-    ao_forward: vec4<f32>, // w — высота кадра
+    ao_camera: vec4<f32>,
+    ao_frame: vec4<f32>, // xy — размер кадра, z — шаг карты, w — обратный шаг
     ao: vec4<f32>, // x — сила AO, y — отладка моделей, z — дальность тени машин, w — качество теней (0…2)
     // Объёмные облака (№309): x — доля новой карты на куполе, y, z — слои прежней и новой (`vclouds.rs`).
     vblend: vec4<f32>,
@@ -160,7 +160,7 @@ const HEADLIGHT_LAYERS: f32 = 16.0;
 // Горизонт рельефа к солнцу (№233, `terrainshadow.rs`): по вершине сетки высот r — тангенс угла горизонта, g —
 // расстояние до гребня, давшего его, м, ba — x и z нормали земли. Без опции — 1×1, и её не читают.
 @group(0) @binding(21) var terrain_horizon: texture_2d<f32>;
-// Затенение окружения моделей (№307, `ao.rs`): в половину по стороне, r — видимость, g — глубина вдоль взгляда. Без него — 1×1.
+// Затенение окружения моделей (№307, `ao.rs`): r — видимость, g — глубина вдоль взгляда. Без него — 1×1.
 @group(0) @binding(23) var ao_map: texture_2d<f32>;
 // Лужи (№319, `puddle_basin_texture`): слой 0 — низина (r) и ровность (g) узлов сетки высот, слой 1 — лужицы полотна
 // дорог по клеткам (`puddles::road_spot_cells`).
@@ -170,13 +170,13 @@ const HEADLIGHT_LAYERS: f32 = 16.0;
 // близости и совпадения глубины. x — сумма видимостей с весами, y — сумма весов.
 fn ao_taps(uv: vec2<f32>, want: f32, slope: f32) -> vec2<f32> {
     let size = vec2<i32>(textureDimensions(ao_map));
-    // Точка карты i снята с точки кадра 2i (`ao.rs`, `SCALE`): её середина на экране — i + 0,25 точки карты.
-    let f = uv * vec2<f32>(g.ao_camera.w, g.ao_forward.w) * 0.5 - 0.25;
+    // Точка карты i снята с точки кадра с индексом i × шаг карты.
+    let f = (uv * g.ao_frame.xy - 0.5) * g.ao_frame.w;
     let base = vec2<i32>(floor(f));
     let t = f - floor(f);
-    // Допуск глубины: перепад грани на две точки карты (4 точки кадра — соседняя точка карты и запас на сдвиг за кадр)
+    // Допуск глубины: перепад грани на две точки карты (соседняя точка карты и запас на сдвиг за кадр)
     // и 1% с 3 см на точность.
-    let tol = want * 0.01 + 0.03 + slope * 4.0;
+    let tol = want * 0.01 + 0.03 + slope * 2.0 * g.ao_frame.z;
     var acc = vec2<f32>(0.0);
     for (var i = 0; i < 4; i = i + 1) {
         let o = vec2<i32>(i & 1, i >> 1);
@@ -201,7 +201,7 @@ fn ambient_occlusion(p: vec3<f32>, slope: f32) -> f32 {
     let q = g.ao_view_proj * vec4<f32>(p - g.ao_camera.xyz, 0.0);
     var there = vec2<f32>(0.0);
     if (q.w > 0.0 && all(abs(q.xy) <= vec2<f32>(q.w))) {
-        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, dot(p - g.ao_camera.xyz, g.ao_forward.xyz), slope);
+        there = ao_taps(q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5, q.w, slope);
     }
     let acc = here * here.y + there * there.y;
     let confidence = smoothstep(0.0, 0.35, max(here.y, there.y));

@@ -206,7 +206,7 @@ struct Globals {
     /// Затенение окружения моделей (№307, `ao.rs`, привязка 23): камера, с которой снята карта, — матрица, место, взгляд.
     ao_view_proj: [[f32; 4]; 4],
     ao_camera: [f32; 4],
-    ao_forward: [f32; 4],
+    ao_frame: [f32; 4],
     /// x — сила затенения (0 — карты нет или проход с другой камерой).
     ao: [f32; 4],
     /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
@@ -1828,7 +1828,7 @@ impl Renderer {
             probe_b: [0.0; 4],
             ao_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             ao_camera: [0.0; 4],
-            ao_forward: [0.0, 0.0, 1.0, 0.0],
+            ao_frame: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
@@ -4882,10 +4882,11 @@ impl Renderer {
             self.rebuild_globals_bind();
         }
         match self.ao.camera {
-            Some((vp, pos, fwd)) => {
+            Some((vp, pos)) => {
                 self.globals.ao_view_proj = vp.to_cols_array_2d();
-                self.globals.ao_camera = pos.extend(self.size.0 as f32).into();
-                self.globals.ao_forward = fwd.extend(self.size.1 as f32).into();
+                self.globals.ao_camera = pos.extend(1.0).into();
+                let step = ao::scale(self.size.1) as f32;
+                self.globals.ao_frame = [self.size.0 as f32, self.size.1 as f32, step, step.recip()];
                 let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
                 self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }

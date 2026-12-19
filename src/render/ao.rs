@@ -1,7 +1,7 @@
 //! Затенение окружения моделей (№307, пользователь 18.11.2026: объём машин до уровня retruxx — их GTAO, `r_ssgi`).
 //! У оригинала его нет.
 //!
-//! Глубина только непрозрачных моделей до травы и грунта. По половине разрешения на ось
+//! Глубина только непрозрачных моделей до травы и грунта. На уменьшенной карте
 //! ищем горизонты над касательной. Пока прошлую карту ещё можно читать, переносим из неё
 //! видимость с проверкой глубины. Последний проход ограничивает историю по свежему окружению.
 //! Карта читается моделями на следующем кадре. Грунт получает отдельную тень машин.
@@ -9,7 +9,21 @@
 /// Формат карты: глубине для сверки нужна точность больше восьми бит; `rgba16float` пишется из вычислительного шейдера.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Во сколько раз карта меньше кадра по стороне: затенение плавное, края держит выборка по глубине у модели.
-const SCALE: u32 = 2;
+pub fn scale(height: u32) -> u32 {
+    // До 1200p берём каждую вторую точку, для 1440p — третью, для 4K — четвёртую.
+    height.div_ceil(600).clamp(2, 4)
+}
+
+#[test]
+fn ao_grid_covers_frame_without_sampling_past_last_pixel() {
+    for (height, expected) in [(720, 2), (1080, 2), (1200, 2), (1440, 3), (2160, 4)] {
+        assert_eq!(scale(height), expected);
+        for width in [1u32, 1365, 1920, 2560, 3840] {
+            let last = (width.div_ceil(expected) - 1) * expected;
+            assert!(last < width && last + expected >= width);
+        }
+    }
+}
 /// Радиус, в котором ищется горизонт на моделях, м: щели и выступы машин.
 const RADIUS: f32 = 1.25;
 /// Направлений по экрану и шагов на каждом.
@@ -18,7 +32,7 @@ const STEPS: u32 = 3;
 /// Дальше этого (глубина вдоль взгляда, м) затенения нет: машины там — десяток точек кадра.
 pub const FAR: f32 = 80.0;
 /// Синус угла над касательной плоскостью, ниже которого горизонт не затеняет: грани низкополигональных моделей,
-/// глубина в половину кадра и точность нормали иначе затеняют саму плоскость.
+/// уменьшенная карта и точность нормали иначе затеняют саму плоскость.
 const BIAS: f32 = 0.17;
 
 // Глубина в метрах сразу при разрыве прохода перед травой.
@@ -31,7 +45,7 @@ const MODEL_DEPTH_SHADER: &str = r#"
 fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = vec2<i32>(id.xy);
     if (all(px < vec2<i32>(textureDimensions(lin)))) {
-        let d = textureLoad(depth, px * SCALE, 0);
+        let d = textureLoad(depth, px * i32(projection.w), 0);
         // z_ndc = A + B/z. Без вычитания мировых координат в километрах.
         let z = projection.y / (d - projection.x);
         textureStore(lin, px, vec4<f32>(select(z, SKY, d >= 1.0)));
@@ -60,7 +74,7 @@ fn view_at(px: vec2<i32>) -> vec4<f32> {
     let c = clamp(px, vec2<i32>(0), size - 1);
     let d = textureLoad(lin, c, 0).r;
     // Точка карты снята с точки кадра SCALE·c: её середина — c + 0,5/SCALE точки карты.
-    let uv = (vec2<f32>(c) * f32(SCALE) + 0.5) / p.size.xy;
+    let uv = (vec2<f32>(c) * p.projection.w + 0.5) / p.size.xy;
     return vec4<f32>((p.corner.xyz + p.across.xyz * uv.x + p.down.xyz * uv.y) * d, d);
 }
 
@@ -70,7 +84,7 @@ fn reproject(px: vec2<i32>, c: vec4<f32>) -> vec2<f32> {
     if (p.projection.z == 0.0) { return vec2<f32>(0.0); }
     let q = p.previous * vec4<f32>(c.xyz, 1.0);
     if (q.w <= 0.0) { return vec2<f32>(0.0); }
-    let f = ((q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5) * p.size.xy - 0.5) / f32(SCALE);
+    let f = ((q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5) * p.size.xy - 0.5) / p.projection.w;
     let size = vec2<i32>(textureDimensions(history));
     let t = fract(f);
     var acc = vec2<f32>(0.0);
@@ -214,8 +228,8 @@ pub struct AoPass {
     lin: wgpu::TextureView,
     raw: wgpu::TextureView,
     size: (u32, u32),
-    /// Камера кадра, с которого снята карта: матрица, место, взгляд. `None` — карты нет.
-    pub camera: Option<(glam::Mat4, glam::Vec3, glam::Vec3)>,
+    /// Камера кадра, с которого снята карта: матрица и место. `None` — карты нет.
+    pub camera: Option<(glam::Mat4, glam::Vec3)>,
     horizon_layout: wgpu::BindGroupLayout,
     capture: wgpu::ComputePipeline,
     capture_layout: wgpu::BindGroupLayout,
@@ -286,7 +300,7 @@ impl AoPass {
             ],
         });
         let consts = format!(
-            "const SCALE: i32 = {SCALE};\nconst SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
+            "const SKY: f32 = {:.1};\nconst FAR: f32 = {FAR:.1};\nconst RADIUS: f32 = {RADIUS:.3};\nconst DIRS: u32 = {DIRS}u;\nconst STEPS: u32 = {STEPS}u;\nconst BIAS: f32 = {BIAS:.3};\n",
             super::ssr::SKY_DEPTH
         );
         let depth_type = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
@@ -305,10 +319,10 @@ impl AoPass {
         AoPass { view, lin, raw, size: (1, 1), camera: None, horizon_layout, capture, capture_layout, pipeline, blur, layout, params, bind: None }
     }
 
-    /// Карта для кадра размером `frame` (в половину по стороне) или 1×1 (`None` — без затенения). `true` — текстура новая:
+    /// Карта для кадра размером `frame` или 1×1 (`None` — без затенения). `true` — текстура новая:
     /// группу 0 кадра пересобрать.
     pub fn ensure(&mut self, device: &wgpu::Device, frame: Option<(u32, u32)>) -> bool {
-        let size = frame.map_or((1, 1), |(w, h)| ((w / SCALE).max(1), (h / SCALE).max(1)));
+        let size = frame.map_or((1, 1), |(w, h)| (w.div_ceil(scale(h)).max(1), h.div_ceil(scale(h)).max(1)));
         if frame.is_none() {
             self.camera = None;
         }
@@ -366,13 +380,13 @@ impl AoPass {
         let rows = view_proj.transpose();
         let right = rows.x_axis.truncate() / projection.x_axis.x.powi(2);
         let up = rows.y_axis.truncate() / projection.y_axis.y.powi(2);
-        let per_meter = frame.0 as f32 / (2.0 * SCALE as f32 * right.length());
-        let previous = self.camera.map_or(glam::Mat4::ZERO, |(mut vp, pos, _)| {
+        let per_meter = frame.0 as f32 / (2.0 * scale(frame.1) as f32 * right.length());
+        let previous = self.camera.map_or(glam::Mat4::ZERO, |(mut vp, pos)| {
             vp.w_axis = vp * (camera - pos).extend(0.0);
             vp
         });
         let params = Params {
-            projection: [projection.z_axis.z, projection.w_axis.z, self.camera.is_some() as u8 as f32, 0.0],
+            projection: [projection.z_axis.z, projection.w_axis.z, self.camera.is_some() as u8 as f32, scale(frame.1) as f32],
             previous: previous.to_cols_array_2d(),
             corner: (forward - right + up).extend(0.0).into(),
             across: (2.0 * right).extend(0.0).into(),
@@ -389,6 +403,6 @@ impl AoPass {
         pass.set_bind_group(0, third, &[]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);
         drop(pass);
-        self.camera = Some((view_proj, camera, forward));
+        self.camera = Some((view_proj, camera));
     }
 }
