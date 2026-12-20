@@ -143,6 +143,30 @@ fn projected_half(half: Vec3, forward: Vec3, axis: Vec3) -> f32 {
     half.z * forward.dot(axis).abs() + half.x * forward.cross(axis).y.abs()
 }
 
+// Для гудка нужен одновременный контакт по всем четырём осям кузовов.
+// На коротком горизонте считаем скорости постоянными, без запаса на объезд.
+fn collision_imminent(pos: Vec3, forward: Vec3, velocity: Vec3, hull: physics::PilotHull, other: &physics::PilotVehicle) -> bool {
+    let side = Vec3::Y.cross(forward);
+    let offset = other.center - pos - side * hull.center.x - forward * hull.center.z;
+    let relative = other.velocity - velocity;
+    let (mut enter, mut exit) = (0.0_f32, 1.2_f32);
+    for axis in [forward, side, other.forward, Vec3::Y.cross(other.forward)] {
+        let radius = projected_half(hull.half, forward, axis) + projected_half(other.half, other.forward, axis);
+        let distance = offset.dot(axis);
+        let speed = relative.dot(axis);
+        if speed.abs() < 0.001 {
+            if distance.abs() >= radius { return false; }
+            continue;
+        }
+        let a = (-radius - distance) / speed;
+        let b = (radius - distance) / speed;
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+        if enter >= exit { return false; }
+    }
+    true
+}
+
 fn traffic_ahead(vehicles: &[physics::PilotVehicle], pos: Vec3, direction: Vec3, hull: physics::PilotHull, reverse: bool, speed: f32, horizon: f32) -> Option<Traffic> {
     let side = Vec3::Y.cross(direction);
     let sign = if reverse { -1.0 } else { 1.0 };
@@ -433,15 +457,19 @@ impl Pilot {
             });
             let blocked = player.filter(|t| t.parked && t.gap <= player_range);
             let warn = player.is_some_and(|t| {
-                if t.parked {
-                    return !reverse && !detouring && self.bypass.is_none() && t.gap < (speed * 2.0).max(12.0);
-                }
-                // При развороте и торможении нос может уже смотреть в сторону,
-                // а игрок всё ещё идёт прямо на машину.
                 let other = &self.vehicles[t.index];
-                let toward = -other.velocity.dot(aim);
-                toward > 1.0 && t.gap < (speed + toward) * 2.0
-                    && flat(other.center - pos).dot(other.velocity) < 0.0
+                if t.parked {
+                    if reverse || detouring || self.bypass.is_some() { return false; }
+                    // Упёрлись в стоящего игрока и уже остановились перед объездом.
+                    if speed < 1.0 && t.gap < entry_gap {
+                        let side = Vec3::Y.cross(forward);
+                        return ((other.center - pos).dot(side) - hull.center.x).abs()
+                            < hull.half.x + projected_half(other.half, other.forward, side);
+                    }
+                } else if other.velocity.dot(aim) >= -1.0 || flat(other.center - pos).dot(other.velocity) >= 0.0 {
+                    return false;
+                }
+                collision_imminent(pos, forward, velocity, hull, other)
             });
             if warn && (self.horn_until == 0 || tick >= self.horn_until + 360) {
                 self.horn_until = tick + 42;

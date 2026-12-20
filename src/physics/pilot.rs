@@ -417,8 +417,13 @@ mod tests {
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut reference = Physics::new(&level.terrain);
+        let truck = reference.add_car(&spec, Vec3::new(200., 1.2, 180.), Quat::IDENTITY);
+        let width = reference.pilot_hull(&truck, spec.size()).half.x * 2.0;
         for (x, speed, yaw, player, warn) in [(200., -12., 0., true, true), (210., -12., 0., true, false),
-            (200., 12., 0., true, false), (200., -12., 0., false, false), (200., -12., 0.9, true, true)] {
+            (200., 12., 0., true, false), (200., -12., 0., false, false), (200., -12., 0.9, true, false),
+            (200. + width + 0.2, -12., 0., true, false), (200. - width - 0.2, -12., 0., true, false),
+            (200. + width - 0.2, -12., 0., true, true)] {
             let mut world = Physics::new(&level.terrain);
             let car = world.add_car(&spec, Vec3::new(200., 1.2, 180.), Quat::from_rotation_y(yaw));
             let other = world.add_car(&spec, Vec3::new(x, 1.2, 205.), Quat::IDENTITY);
@@ -431,7 +436,7 @@ mod tests {
                 point: Vec3::new(200., 0., 380.), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: 16.,
             };
             pilot.drive(&world, &level, &car, spec.size(), goal, 0, 1, None);
-            assert_eq!(pilot.horn_until > 0, warn, "x={x}, speed={speed}, player={player}");
+            assert_eq!(pilot.horn_until > 0, warn, "x={x}, speed={speed}, yaw={yaw}, player={player}");
         }
     }
 
