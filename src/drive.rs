@@ -7873,22 +7873,22 @@ impl Drive {
     /// `servers.xml` карт `S_THUNDER` записан без файла), здесь звуки берутся из `sounds.xml` — по просьбе пользователя
     /// гром звучит.
     fn sync_inclement(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        let rain = self.weather.as_ref().and_then(|w| w.rain()).map(|(inc, share)| (inc.clone(), share));
-        let effect = rain.as_ref().map(|(inc, _)| inc.effect.clone());
+        let precipitation = self.weather.as_ref().and_then(|w| w.precipitation()).map(|(inc, share)| (inc.clone(), share));
+        let effect = precipitation.as_ref().map(|(inc, _)| inc.effect.clone());
         if self.rain_for != effect {
             for key in std::mem::take(&mut self.rain_nodes).into_iter().chain(self.rain_sound.take()) {
                 renderer.remove_node(key);
             }
             self.rain_for = effect;
         }
-        if let Some((inc, share)) = rain {
+        if let Some((inc, share)) = precipitation {
             let at = renderer.screen_ray(0.5, 0.0).map(|(eye, finger)| Mat4::from_translation(eye + finger * inc.distance.clamp(0.0, 100.0)));
             if self.rain_nodes.is_empty() && self.rain_sound.is_none() {
                 let start = at.unwrap_or(Mat4::IDENTITY);
                 if renderer.has_effect(&inc.effect) {
                     self.rain_nodes = (0..inc.density).map(|_| renderer.start_node(game, &inc.effect, start)).collect();
                 }
-                if renderer.has_effect(&inc.sound) {
+                if inc.play_sound() && renderer.has_effect(&inc.sound) {
                     self.rain_sound = Some(renderer.start_node(game, &inc.sound, start));
                 }
             }
@@ -8134,7 +8134,8 @@ impl Drive {
             fade: w.fade(),
             shadow_presence: w.shadow_presence(),
             lamp_glow: w.lamp_glow(),
-            inclement: w.rain().map_or(0.0, |(_, share)| share),
+            inclement: w.precipitation().map_or(0.0, |(_, share)| share),
+            rain: w.rain().map_or(0.0, |(_, share)| share),
             wet: w.wet(),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
