@@ -1618,26 +1618,14 @@ impl Inventory {
     /// список строился в миг конца разговора, до триггера.
     fn sync_bars(&mut self, ui: &mut Ui, drive: &Drive) {
         let Some(script) = drive.script.as_ref() else { return };
+        self.sync_bar_windows(ui, script, self.town_object(drive));
+    }
+
+    fn sync_bar_windows(&mut self, ui: &mut Ui, script: &crate::script::Script, town: Option<&str>) {
+        let mut changed = false;
         for v in self.bars.iter_mut().flatten() {
             let now = ui.wnds[v.wnd].parent.is_some();
-            // Заголовок площади (`lblTownName`): бар встаёт — его полное имя (`BarDlg::OnBeforeAddToWndStation` →
-            // `IE_CUST_ENTER_BAR` → `TownDlg::OnEnterBar`), уходит — снова имя города (`OnAfterRemoveFromWndStation` →
-            // `IE_CUST_LEAVE_BAR` → `TownDlg::OnLeaveBar`). #100.
-            if now != v.on_screen {
-                if let Some(l) = self.town_name {
-                    // Бар без строки имени — имя поселения (№332, `building_title`).
-                    let town = self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.as_str());
-                    let name = if now {
-                        let bar = v.bar.and_then(|b| script.shared.borrow().world.get(b).map(|e| e.name.clone()));
-                        bar.map(|bar| Self::building_title(ui, &bar, town).unwrap_or_default())
-                    } else {
-                        town.map(|t| ui.object_names.get(&t.to_ascii_lowercase()).cloned().unwrap_or_default())
-                    };
-                    if let Some(name) = name {
-                        ui.wnds[l].caption = name;
-                    }
-                }
-            }
+            changed |= now != v.on_screen;
             if now && !v.on_screen {
                 if let Some(b) = v.bar {
                     v.setup(ui, script, &self.replies, b);
@@ -1647,6 +1635,18 @@ impl Inventory {
                 }
             }
             v.on_screen = now;
+        }
+        // TownDlg::OnEnterBar/OnLeaveBar (#100, №507). Оба окна могут смениться за один кадр.
+        // Берём имя оставшегося на экране здания после обработки обоих переходов.
+        if changed {
+            if let Some(l) = self.town_name {
+                let active = self.bars.iter().flatten().find(|v| v.on_screen).and_then(|v| v.bar);
+                let sh = script.shared.borrow();
+                let building = active.and_then(|b| sh.world.get(b)).map(|e| e.name.as_str());
+                if let Some(name) = building.or(town) {
+                    ui.wnds[l].caption = Self::building_title(ui, name, town).unwrap_or_default();
+                }
+            }
         }
     }
 

@@ -1078,6 +1078,12 @@ impl GarageView {
             }
         }
         if self.pressed.is_none() {
+            // №507. Отключённая стрелка покраски перекрывает модель и не должна начинать её вращение мышью.
+            let skins = self.skins.as_ref().filter(|_| self.skins_open).into_iter().flat_map(|s| [s.prev, s.next]);
+            let room = self.showroom.as_ref().into_iter().flat_map(|r| [r.skin_prev, r.skin_next]);
+            if skins.chain(room).flatten().any(|w| on_screen(ui, w) && inside(&ui.screen_rect(w), x, y)) {
+                return true;
+            }
             // Окна машин: вкладки, кнопки групп, вращение модели (`ComplexModelWnd::OnMouseButton0`).
             for v in [self.left_view.as_mut(), self.room_view.as_mut()].into_iter().flatten() {
                 if v.shown(ui) && v.press(ui, x, y) {
@@ -1370,6 +1376,33 @@ fn on_screen(ui: &Ui, mut w: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn town_ui_disabled_skin_arrows_consume_clicks_before_vehicle() {
+        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let mut ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        let root = ui.root;
+        let mut g = GarageView::new(&game, &mut ui, root).unwrap();
+        ui.wnds[g.wnd].parent = Some(root);
+        let s = g.skins.as_ref().unwrap();
+        ui.wnds[s.wnd].parent = Some(g.wnd);
+        g.skins_open = true;
+        // Без модели press вернёт false, если клик пройдёт сквозь стрелку.
+        g.left_view = None;
+        g.room_view = None;
+        for w in [s.prev.unwrap(), s.next.unwrap()] {
+            let r = ui.screen_rect(w);
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            ui.wnds[w].style |= super::super::WS_DISABLE;
+            for _ in 0..3 {
+                assert!(g.press(&ui, x, y));
+                assert_eq!(g.pressed, None);
+            }
+            ui.wnds[w].style &= !super::super::WS_DISABLE;
+            assert!(g.press(&ui, x, y));
+            assert_eq!(g.pressed, Some(w));
+        }
+    }
 
     /// #110: строки перезарядки бортовых орудий и спецоружия (прототипы `hailSideGun`, `engineOilPusher` с заглавной
     /// внутри) — полным именем из `model_names.xml`, как `GetPrototypeFullName`, а не именем прототипа.
