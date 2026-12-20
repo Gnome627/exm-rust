@@ -288,8 +288,10 @@ pub struct Look {
     /// Накал фонарей (`Weather::lamp_glow`): в плавной смене их свет разгорается и меркнет.
     pub lamp_glow: f32,
     /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
-    /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
+    /// ненастья при смене погоды (`Weather::precipitation`, №279), без смены — 0 или 1.
     pub inclement: f32,
+    /// Только дождь, без снега (№509).
+    pub rain: f32,
     /// Мокрость земли (№319, `Weather::wet`): 0 — сухо, 1 — лужи во всю силу.
     pub wet: f32,
 }
@@ -907,6 +909,7 @@ pub struct Renderer {
     random_cloud_cache: HashMap<vclouds::CloudProfile, CloudMap>,
     show_stars: bool,
     inclement: f32,
+    rain: f32,
     /// Мокрость земли (№319, `Look::wet`).
     wet: f32,
     /// Низины луж (№319, привязка 24 группы 0, [`puddle_basin_texture`]).
@@ -2391,6 +2394,7 @@ impl Renderer {
             random_cloud_cache: HashMap::new(),
             show_stars: false,
             inclement: 0.0,
+            rain: 0.0,
             wet: 0.0,
             puddle_basins,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
@@ -2572,6 +2576,7 @@ impl Renderer {
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
+        self.rain = look.rain;
         self.wet = look.wet;
     }
 
@@ -4700,7 +4705,7 @@ impl Renderer {
         self.globals.airflow = if self.graphics.improved_wind {
             if let Some(ground) = self.particles.ground() {
                 self.wind_dust.draw(ground, camera.pos, fwd, right, up, airflow,
-                    self.fog_seconds, self.wet.max(self.inclement), &mut pframe);
+                    self.fog_seconds, self.wet.max(self.rain), &mut pframe);
             }
             [airflow.velocity.x, airflow.velocity.y, airflow.travel.x, airflow.travel.y]
         } else {
@@ -4967,7 +4972,7 @@ impl Renderer {
         self.globals.vblend = self.vclouds.advance();
         // Лужи (№319): мокрость и дождь погоды; опции нет (убрана пользователем 20.11.2026).
         // w — угол точки экрана (№323): кольца ряби не тоньше точки и гаснут, когда точка сравнима с клеткой капли.
-        self.globals.puddles = [self.wet, self.inclement, self.fog_seconds, self.particles.pixel];
+        self.globals.puddles = [self.wet, self.rain, self.fog_seconds, self.particles.pixel];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
