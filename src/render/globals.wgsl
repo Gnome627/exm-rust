@@ -1079,7 +1079,7 @@ fn air_glow_integral(dir: vec3<f32>, len: f32, mask: vec4<u32>, uv: vec2<f32>) -
         var along = vec4<f32>(0.0);
         if (kind > 0.5) {
             let m = light_frame.sources[i].vp;
-            eye = m * vec4<f32>(g.camera.xyz, 1.0);
+            eye = m * vec4<f32>(-rel, 1.0);
             along = m * vec4<f32>(dir, 0.0);
             span = clip_span(span, eye.w + eye.x, along.w + along.x);
             span = clip_span(span, eye.w - eye.x, along.w - along.x);
@@ -1212,7 +1212,7 @@ fn air_light_span(light: Light, dir: vec3<f32>) -> AirLightSpan {
     var along = vec4<f32>(0.0);
     let spot = light.color.w > 0.5;
     if (spot && bounds.x < bounds.y) {
-        eye = light.vp * vec4<f32>(g.camera.xyz, 1.0);
+        eye = light.vp * vec4<f32>(-rel, 1.0);
         along = light.vp * vec4<f32>(dir, 0.0);
         bounds = clip_span(bounds, eye.w + eye.x, along.w + along.x);
         bounds = clip_span(bounds, eye.w - eye.x, along.w - along.x);
@@ -1384,7 +1384,7 @@ fn light_visibility(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     var layer = i32(info.x);
     let d = world - light_frame.sources[i].pos.xyz;
-    let p = world + n * (0.04 + length(d) * 0.008);
+    let p = select(world, d, light_frame.sources[i].color.w > 0.5) + n * (0.04 + length(d) * 0.008);
     if (light_frame.sources[i].color.w < 0.5) {
         let a = abs(d);
         if (a.x >= a.y && a.x >= a.z) {
@@ -1490,7 +1490,7 @@ fn headlight_surface(i: u32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (facing <= 0.0 || dist2 >= radius2 || dot(light.dir.xyz, to) >= 0.0) {
         return 0.0;
     }
-    let c = light.vp * vec4<f32>(world, 1.0);
+    let c = light.vp * vec4<f32>(-to, 1.0);
     let beam2 = dot(c.xy, c.xy);
     let depth2 = c.w * c.w;
     if (c.w <= 0.0 || beam2 >= depth2) {
@@ -1527,7 +1527,7 @@ fn surface_light(i: u32, world: vec3<f32>, n: vec3<f32>, ff: f32, improved: bool
     var color = light_frame.sources[i].color.rgb;
     var dp = 0.0;
     if (kind > 0.5) {
-        let c = light_frame.sources[i].vp * vec4<f32>(world, 1.0);
+        let c = light_frame.sources[i].vp * vec4<f32>(-to, 1.0);
         if (c.w <= 0.0) {
             return vec3<f32>(0.0);
         }
