@@ -21,12 +21,34 @@ fn workshop() -> (Game, crate::script::Script, Ui, Inventory, i32, i32) {
     inv.town = Some(town);
     inv.workshop_building = Some(ws);
     inv.shop_building = towns[town].shop;
+    inv.bar_building = towns[town].bar;
     inv.vehicle = Some(v);
     inv.open = true;
     inv.attach_panel(&mut ui);
     inv.set_view(&mut ui, Some(&script), Some("Characteristic"));
     settle(&mut inv, &mut ui);
     (game, script, ui, inv, ws, v)
+}
+
+#[test]
+fn town_ui_bar_switch_updates_title_in_both_directions() {
+    let (_game, script, mut ui, mut inv, ws, _) = workshop();
+    let label = inv.town_name.unwrap();
+    let bar = inv.bar_building.unwrap();
+    inv.other_bar = Some(ws);
+    let town = ui.object_names["thetown"].clone();
+    // Для второго окна достаточно ещё одного именованного здания.
+    for (i, id, title) in [(0, bar, "Бар"), (1, ws, "Клуб")] {
+        inv.bars[i].as_mut().unwrap().bar = Some(id);
+        let name = script.shared.borrow().world.get(id).unwrap().name.to_ascii_lowercase();
+        ui.object_names.insert(name, title.into());
+    }
+    for (tab, expected) in [("AdditionalBuilding", "Клуб"), ("Bar", "Бар"), ("AdditionalBuilding", "Клуб"), ("Inventory", town.as_str())] {
+        inv.set_view(&mut ui, Some(&script), Some(tab));
+        settle(&mut inv, &mut ui);
+        inv.sync_bar_windows(&mut ui, &script, Some("TheTown"));
+        assert_eq!(ui.wnds[label].caption, expected, "{tab}");
+    }
 }
 
 fn settle(inv: &mut Inventory, ui: &mut Ui) {
