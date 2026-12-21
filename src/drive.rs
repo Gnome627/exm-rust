@@ -8109,6 +8109,7 @@ impl Drive {
                 renderer.set_stars(&path);
             }
         }
+        renderer.prefetch_lightmaps(w);
         let (shadows, shadow_transparency) = w.shadow();
         renderer.set_look(&render::Look {
             water_waves: w.water_waves().0,

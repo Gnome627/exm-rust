@@ -2730,6 +2730,12 @@ impl Renderer {
         self.weather_tex.prepare(files, weather);
     }
 
+    pub fn prefetch_lightmaps(&mut self, weather: &crate::weather::Weather) {
+        if let Some(maps) = &mut self.weather_tex.maps {
+            maps.prefetch(weather);
+        }
+    }
+
     /// Текстура погоды: готовая заранее ([`Renderer::prepare_weather`]) или с диска.
     fn weather_texture(&self, path: &std::path::Path) -> anyhow::Result<(std::sync::Arc<dds::Texture>, Option<std::sync::Arc<weathertex::Prepared>>)> {
         match self.weather_tex.get(path) {

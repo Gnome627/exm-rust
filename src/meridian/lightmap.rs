@@ -1,5 +1,5 @@
 //! «Меридиан»: цвет земли общий, освещение — по времени суток и цветам погоды.
-use crate::{formats::dds, level::Level, weather::{Weather, AMBIENT, DAY, DIFFUSE, TYPES}};
+use crate::{formats::dds, level::Level, render::loader, weather::{Weather, AMBIENT, DAY, DIFFUSE, TYPES}};
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
 use image::{imageops, GrayAlphaImage, GenericImage, GenericImageView, RgbaImage};
@@ -26,6 +26,8 @@ pub(crate) struct Maps {
     // G и B из atten после фильтрации. Один раз на время суток для всех погод и обоих потоков.
     masks: Option<Arc<[OnceLock<GrayAlphaImage>; 4]>>,
     sources: HashMap<PathBuf, (usize, Vec3, Vec3)>,
+    period: Option<usize>,
+    pending: HashMap<PathBuf, Arc<OnceLock<Arc<dds::Texture>>>>,
 }
 
 impl Maps {
@@ -39,7 +41,7 @@ impl Maps {
         }
         let color = Arc::new(diffuse(dir, count.trim())?);
         let sources = HashMap::from([(day.clone(), (DAY, level.light.diffuse, level.light.ambient))]);
-        Ok(Some(Self { dir: dir.clone(), color, sources, masks: Some(Arc::default()) }))
+        Ok(Some(Self { dir: dir.clone(), color, sources, masks: Some(Arc::default()), period: None, pending: HashMap::new() }))
     }
 
     pub(crate) fn add_weather(&mut self, weather: &Weather, files: &mut Vec<(PathBuf, bool)>) {
@@ -47,16 +49,62 @@ impl Maps {
         if weather.kinds.len() == 1 {
             self.masks = None;
         }
-        for (k, kind) in weather.kinds.iter().enumerate() {
+        for kind in &weather.kinds {
             for (i, time) in TYPES.iter().enumerate() {
                 if let Some(path) = key(&self.dir, &kind.name, time) {
-                    // Заранее готовим все четыре времени стартовой погоды. Остальные используют те же маски.
-                    if k != weather.current {
-                        files.retain(|(file, _)| file != &path);
-                    }
                     self.sources.insert(path, (i, kind.colors[DIFFUSE][i] / 255.0, kind.colors[AMBIENT][i] / 255.0));
                 }
             }
+        }
+        if self.masks.is_some() {
+            // Эти лайтмапы меняются парами, не оставляем их в постоянном кэше карты.
+            files.retain(|(path, _)| !self.sources.contains_key(path));
+        }
+    }
+
+    pub(crate) fn ready(&self, path: &Path) -> Option<Arc<dds::Texture>> {
+        self.pending.get(path)?.get().cloned()
+    }
+
+    /// Вызывается после смены текстур, когда прежний лайтмап уже взят для fade_from.
+    pub(crate) fn prefetch(&mut self, weather: &Weather) {
+        // В постоянном цикле b станет новым a. При смене погоды нужны варианты b,
+        // без смены — сразу следующая опора. В обычном цикле сохраняем и текущую для fade_from.
+        self.prefetch_period(weather.smooth().map_or(weather.day_time, |s| s.b));
+    }
+
+    fn prefetch_period(&mut self, period: usize) {
+        let Some(masks) = &self.masks else { return };
+        if self.period == Some(period) {
+            return;
+        }
+        self.period = Some(period);
+        let days = [period, (period + 1) % TYPES.len()];
+        self.pending.retain(|path, _| days.contains(&self.sources[path].0));
+        for day in days {
+            let mut jobs = Vec::new();
+            for (path, &(i, diffuse, ambient)) in &self.sources {
+                if i == day && !self.pending.contains_key(path) {
+                    let slot = Arc::new(OnceLock::new());
+                    jobs.push((Arc::downgrade(&slot), diffuse, ambient));
+                    self.pending.insert(path.clone(), slot);
+                }
+            }
+            if jobs.is_empty() {
+                continue;
+            }
+            let (dir, color, masks) = (self.dir.clone(), self.color.clone(), masks.clone());
+            loader::spawn(move || {
+                for (slot, diffuse, ambient) in jobs {
+                    // После скачка часов или выгрузки карты старому заданию некуда публиковать результат.
+                    if slot.strong_count() == 0 {
+                        return;
+                    }
+                    let Ok(light) = mask(&dir, day, color.width(), &masks[day]) else { return };
+                    let Some(slot) = slot.upgrade() else { return };
+                    let _ = slot.set(Arc::new(bake(&color, light, diffuse, ambient)));
+                }
+            });
         }
     }
 }
@@ -104,13 +152,16 @@ pub(crate) fn load(maps: Option<&Maps>, path: &Path) -> Result<dds::Texture> {
     let Some(&(i, diffuse, ambient)) = maps.sources.get(path) else { return dds::load(path) };
     let temporary = OnceLock::new();
     let slot = maps.masks.as_ref().map_or(&temporary, |m| &m[i]);
-    let mask = if let Some(mask) = slot.get() {
-        mask
-    } else {
-        let src = read(&atten(&maps.dir, TYPES[i]))?;
-        slot.get_or_init(|| prepare_mask(&src, maps.color.width()))
-    };
-    Ok(bake(&maps.color, mask, diffuse, ambient))
+    let light = mask(&maps.dir, i, maps.color.width(), slot)?;
+    Ok(bake(&maps.color, light, diffuse, ambient))
+}
+
+fn mask<'a>(dir: &Path, i: usize, size: u32, slot: &'a OnceLock<GrayAlphaImage>) -> Result<&'a GrayAlphaImage> {
+    if let Some(mask) = slot.get() {
+        return Ok(mask);
+    }
+    let src = read(&atten(dir, TYPES[i]))?;
+    Ok(slot.get_or_init(|| prepare_mask(&src, size)))
 }
 
 fn prepare_mask(src: &RgbaImage, size: u32) -> GrayAlphaImage {
@@ -138,6 +189,28 @@ fn bake(color: &RgbaImage, light: &GrayAlphaImage, diffuse: Vec3, ambient: Vec3)
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn prefetch_keeps_shared_period_and_drops_old_jobs() {
+        let masks = std::array::from_fn(|_| OnceLock::from(GrayAlphaImage::new(1, 1)));
+        let mut maps = Maps {
+            dir: PathBuf::new(), color: Arc::new(RgbaImage::new(1, 1)), masks: Some(Arc::new(masks)),
+            sources: TYPES.iter().enumerate().map(|(i, t)| (PathBuf::from(t), (i, Vec3::ONE, Vec3::ONE))).collect(),
+            period: None, pending: HashMap::new(),
+        };
+        maps.prefetch_period(3);
+        let dawn = maps.pending[Path::new("sunrise")].clone();
+        assert!(maps.pending.contains_key(Path::new("night")));
+        for day in [3, 0] {
+            maps.prefetch_period(day);
+            assert_eq!(maps.pending.len(), 2);
+            assert!(Arc::ptr_eq(&dawn, &maps.pending[Path::new("sunrise")]));
+        }
+        maps.prefetch_period(2);
+        assert!(maps.pending.contains_key(Path::new("sunset")));
+        maps.prefetch_period(3);
+        assert!(!Arc::ptr_eq(&dawn, &maps.pending[Path::new("sunrise")]));
+    }
 
     #[test]
     fn overlap_is_not_repeated() {

@@ -21,7 +21,7 @@ pub struct Prepared {
 
 #[derive(Default)]
 pub struct WeatherTextures {
-    maps: Option<lightmap::Maps>,
+    pub(super) maps: Option<lightmap::Maps>,
     ready: Arc<Mutex<HashMap<PathBuf, Arc<Prepared>>>>,
     asked: bool,
 }
@@ -60,6 +60,9 @@ impl WeatherTextures {
 
     /// Готовое, если уже прочитано.
     pub fn get(&self, path: &Path) -> Option<Arc<Prepared>> {
+        if let Some(tex) = self.maps.as_ref().and_then(|maps| maps.ready(path)) {
+            return Some(Arc::new(Prepared { tex, clouds: None, density: None }));
+        }
         self.ready.lock().unwrap().get(path).cloned()
     }
 }
