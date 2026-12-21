@@ -1396,19 +1396,30 @@ impl Inventory {
         self.town.and_then(|t| drive.towns.get(t)).map(|t| t.name.as_str())
     }
 
+    /// `MotherPanelTabButton::CanApplyMode`: городской режим только у вкладок имеющихся зданий.
+    fn tab_building(&self, tab: &str) -> Option<i32> {
+        self.town?;
+        match tab {
+            "Inventory" => self.shop_building,
+            "Characteristic" => self.workshop_building,
+            "Bar" => self.bar_building,
+            "AdditionalBuilding" => self.other_bar,
+            _ => None,
+        }
+    }
+
+    fn tab_image<'a>(&self, tab: &'a TabButton) -> Option<&'a PathBuf> {
+        let images = if self.tab_building(tab.tab).is_some() { &tab.town } else { &tab.field };
+        images.as_ref()?[usize::from(self.cur_tab != Some(tab.tab))].as_ref()
+    }
+
     /// Подсказки кнопок вкладок (`MotherPanelTabButton::UpdateTooltip`): в городе у вкладки здания — полное имя здания
     /// (`GetFullNameByObjID`; без строки — имя поселения, `building_title`), иначе строка `TabBtn_<вкладка>`. `world` —
     /// `None` вне города.
     fn update_tab_tips(&self, ui: &mut Ui, world: Option<&crate::world::World>, town: Option<&str>) {
         for tab in &self.tabs {
-            let building = world.filter(|_| self.town.is_some()).and_then(|w| {
-                let b = match tab.tab {
-                    "Inventory" => self.shop_building,
-                    "Characteristic" => self.workshop_building,
-                    "Bar" => self.bar_building,
-                    "AdditionalBuilding" => self.other_bar,
-                    _ => None,
-                }?;
+            let building = world.and_then(|w| {
+                let b = self.tab_building(tab.tab)?;
                 let name = w.get(b).map(|e| e.name.as_str()).unwrap_or_default();
                 Some(Self::building_title(ui, name, town).unwrap_or_else(|| super::bar::full_name(ui, w, b)))
             });
@@ -2876,13 +2887,7 @@ impl Inventory {
         }
         if let Some(tab) = self.tabs.iter().find(|t| t.wnd == id) {
             // `MotherPanelTabButton::UpdateTex`: картинка режима (город или путь), выбранная или нет.
-            let in_town = self.town.is_some() && tab.town.is_some() && match tab.tab {
-                "Inventory" | "Characteristic" | "Bar" | "AdditionalBuilding" => true,
-                _ => false,
-            };
-            let images = if in_town { tab.town.as_ref() } else { tab.field.as_ref().or(tab.town.as_ref()) };
-            let selected = self.cur_tab == Some(tab.tab);
-            if let Some(tex) = images.and_then(|i| i[if selected { 0 } else { 1 }].clone()) {
+            if let Some(tex) = self.tab_image(tab).cloned() {
                 let w = &ui.wnds[id];
                 ui.imaged(original, clipped, &Rect::new(0.0, 0.0, w.bounds.w, w.bounds.h), 0xFFFF_FFFF, Some(tex), [0.0, 0.0, 1.0, 1.0], out);
             }
