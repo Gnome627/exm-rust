@@ -36,13 +36,13 @@ impl WeatherTextures {
     }
 
     /// Прочитать заранее (раз на карту): `(путь, небо ли)`.
-    pub fn prepare(&mut self, files: Vec<(PathBuf, bool)>, weather: &crate::weather::Weather) {
+    pub fn prepare(&mut self, mut files: Vec<(PathBuf, bool)>, weather: &crate::weather::Weather) {
         if std::mem::replace(&mut self.asked, true) {
             return;
         }
         let ready = self.ready.clone();
         if let Some(maps) = &mut self.maps {
-            maps.add_weather(weather);
+            maps.add_weather(weather, &mut files);
         }
         let maps = self.maps.clone();
         loader::spawn(move || {

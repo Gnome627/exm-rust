@@ -1,9 +1,9 @@
 //! «Меридиан»: цвет земли общий, освещение — по времени суток и цветам погоды.
-use crate::{formats::dds, level::Level, weather::{Weather, AMBIENT, DIFFUSE, TYPES}};
+use crate::{formats::dds, level::Level, weather::{Weather, AMBIENT, DAY, DIFFUSE, TYPES}};
 use anyhow::{ensure, Context, Result};
 use glam::Vec3;
-use image::{imageops, GenericImage, GenericImageView, RgbaImage};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
+use image::{imageops, GrayAlphaImage, GenericImage, GenericImageView, RgbaImage};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 
 fn atten(dir: &Path, time: &str) -> PathBuf {
     dir.join(format!("textures/atten{time}00.dds"))
@@ -23,7 +23,9 @@ pub(crate) fn key(dir: &Path, weather: &str, time: &str) -> Option<PathBuf> {
 pub(crate) struct Maps {
     dir: PathBuf,
     color: Arc<RgbaImage>,
-    sources: HashMap<PathBuf, (PathBuf, Vec3, Vec3)>,
+    // G и B из atten после фильтрации. Один раз на время суток для всех погод и обоих потоков.
+    masks: Option<Arc<[OnceLock<GrayAlphaImage>; 4]>>,
+    sources: HashMap<PathBuf, (usize, Vec3, Vec3)>,
 }
 
 impl Maps {
@@ -36,15 +38,23 @@ impl Maps {
             return Ok(None);
         }
         let color = Arc::new(diffuse(dir, count.trim())?);
-        let sources = HashMap::from([(day.clone(), (atten(dir, "day"), level.light.diffuse, level.light.ambient))]);
-        Ok(Some(Self { dir: dir.clone(), color, sources }))
+        let sources = HashMap::from([(day.clone(), (DAY, level.light.diffuse, level.light.ambient))]);
+        Ok(Some(Self { dir: dir.clone(), color, sources, masks: Some(Arc::default()) }))
     }
 
-    pub(crate) fn add_weather(&mut self, weather: &Weather) {
-        for kind in &weather.kinds {
+    pub(crate) fn add_weather(&mut self, weather: &Weather, files: &mut Vec<(PathBuf, bool)>) {
+        // Единственная погода и так целиком в кэше, промежуточные маски ей больше не нужны.
+        if weather.kinds.len() == 1 {
+            self.masks = None;
+        }
+        for (k, kind) in weather.kinds.iter().enumerate() {
             for (i, time) in TYPES.iter().enumerate() {
                 if let Some(path) = key(&self.dir, &kind.name, time) {
-                    self.sources.insert(path, (atten(&self.dir, time), kind.colors[DIFFUSE][i] / 255.0, kind.colors[AMBIENT][i] / 255.0));
+                    // Заранее готовим все четыре времени стартовой погоды. Остальные используют те же маски.
+                    if k != weather.current {
+                        files.retain(|(file, _)| file != &path);
+                    }
+                    self.sources.insert(path, (i, kind.colors[DIFFUSE][i] / 255.0, kind.colors[AMBIENT][i] / 255.0));
                 }
             }
         }
@@ -91,17 +101,32 @@ fn join(parts: [RgbaImage; 4]) -> Result<RgbaImage> {
 
 pub(crate) fn load(maps: Option<&Maps>, path: &Path) -> Result<dds::Texture> {
     let Some(maps) = maps else { return dds::load(path) };
-    let Some((src, diffuse, ambient)) = maps.sources.get(path) else { return dds::load(path) };
-    Ok(bake(&maps.color, &read(src)?, *diffuse, *ambient))
+    let Some(&(i, diffuse, ambient)) = maps.sources.get(path) else { return dds::load(path) };
+    let temporary = OnceLock::new();
+    let slot = maps.masks.as_ref().map_or(&temporary, |m| &m[i]);
+    let mask = if let Some(mask) = slot.get() {
+        mask
+    } else {
+        let src = read(&atten(&maps.dir, TYPES[i]))?;
+        slot.get_or_init(|| prepare_mask(&src, maps.color.width()))
+    };
+    Ok(bake(&maps.color, mask, diffuse, ambient))
 }
 
-fn bake(color: &RgbaImage, mask: &RgbaImage, diffuse: Vec3, ambient: Vec3) -> dds::Texture {
+fn prepare_mask(src: &RgbaImage, size: u32) -> GrayAlphaImage {
+    let gb = GrayAlphaImage::from_fn(src.width(), src.height(), |x, y| {
+        let p = src[(x, y)];
+        image::LumaA([p[1], p[2]])
+    });
+    imageops::resize(&gb, size, size, imageops::FilterType::Triangle)
+}
+
+fn bake(color: &RgbaImage, light: &GrayAlphaImage, diffuse: Vec3, ambient: Vec3) -> dds::Texture {
     let size = color.width();
-    let light = imageops::resize(mask, size, size, imageops::FilterType::Triangle);
     let mut rgba = color.as_raw().clone();
     // CALCULATE_ATTENUATION_LS из libGlobalLightmap.fx. Множитель 2 уже есть в ground_light.
     for (pixel, mask) in rgba.chunks_exact_mut(4).zip(light.pixels()) {
-        let gain = (diffuse * mask[1] as f32 + ambient * mask[2] as f32) / 255.0;
+        let gain = (diffuse * mask[0] as f32 + ambient * mask[1] as f32) / 255.0;
         for c in 0..3 {
             pixel[c] = (pixel[c] as f32 * gain[c] + 0.5) as u8;
         }
@@ -130,7 +155,7 @@ mod tests {
     fn ground_uses_green_for_sun_and_blue_for_ambient() {
         let color = RgbaImage::from_pixel(2, 2, Rgba([200, 100, 50, 255]));
         let mask = RgbaImage::from_pixel(1, 1, Rgba([255, 128, 51, 255]));
-        let tex = bake(&color, &mask, Vec3::X, Vec3::Y);
+        let tex = bake(&color, &prepare_mask(&mask, 2), Vec3::X, Vec3::Y);
         assert_eq!(tex.mips[1], [100, 20, 0, 255]);
     }
 }
