@@ -1802,7 +1802,7 @@ impl Renderer {
             diffuse: light.diffuse.extend(1.0).into(),
             fog: light.fog.extend(fog.1).into(),
             sky: light.sky.extend(23.0 / 128.0).into(),
-            params: [level.terrain.world_size(), level.tiles.side as f32, fog.0, fog.1],
+            params: [level.terrain.world_size(), level.tiles.step, fog.0, fog.1],
             splits: [[SHADOW_SPLITS[0], SHADOW_SPLITS[1], SHADOW_SPLITS[2], 0.0], [0.0, 3.0, SHADOW_SPLITS[2], shadow_size as f32]],
             shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); CASCADES],
             // Без погоды — тени как днём у `Weather_Clear` (23 / 128).
@@ -6003,6 +6003,7 @@ fn tile_array_texture(device: &wgpu::Device, queue: &wgpu::Queue, game: &Game, l
             .tiles
             .palette
             .get(layer as usize)
+            .filter(|name| !name.is_empty())
             .map(|name| game.root.join("data/tiles").join(name.replace('\\', "/")))
             .and_then(|path| match dds::load(&path) {
                 Ok(tex) => Some(dds::resize_rgba(&tex.decode_rgba(), tex.width, tex.height, size)),

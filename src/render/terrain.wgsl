@@ -21,7 +21,7 @@ fn vs(@location(0) pos: vec3<f32>) -> VsOut {
 }
 
 fn tile_quad(base: vec2<i32>) -> vec4<i32> {
-    let side = i32(g.params.y);
+    let side = i32(textureDimensions(tile_index).x);
     let c = clamp(base, vec2<i32>(0), vec2<i32>(side - 1));
     let quad = textureLoad(tile_index, c, 0);
     // Правый и дальний края упакованы с повтором. За нулевым краем
@@ -36,7 +36,7 @@ fn tile_quad(base: vec2<i32>) -> vec4<i32> {
 // с производными UV, взятыми до него. Производные — грубые (по четвёрке точек): с ними снимки попиксельно те же, что
 // у `textureSample`, а с точными (`Fine`) мип и анизотропия у части точек другие.
 fn tile_color(world: vec3<f32>) -> vec3<f32> {
-    let p = world.xz / TILE - 0.5;
+    let p = tile_position(world.xz);
     let base = vec2<i32>(floor(p));
     let f = fract(p);
     let uv = world.xz / TILE;
@@ -74,7 +74,7 @@ fn tile_color(world: vec3<f32>) -> vec3<f32> {
 // (`puddle_soil_warp`): граница смеси клеток 32 м — клин с прямыми сторонами, и лужа на ней выходила треугольником
 // (пользователь 20.11.2026: «угловатые лужи»).
 fn puddle_soil(world: vec3<f32>) -> f32 {
-    let p = (world.xz + puddle_soil_warp(world.xz)) / TILE - 0.5;
+    let p = tile_position(world.xz + puddle_soil_warp(world.xz));
     let base = vec2<i32>(floor(p));
     let f = fract(p);
     let q = tile_quad(base);

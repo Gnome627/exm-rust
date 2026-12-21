@@ -886,7 +886,7 @@ impl Physics {
         self.splash_names = names;
         self.soil = level.tiles.cells.iter().map(|&c| props.get(c as usize).copied().unwrap_or((1.0, 0.3))).collect();
         self.soil_side = level.tiles.side;
-        self.soil_cell = level.terrain.world_size() / level.tiles.side.max(1) as f32;
+        self.soil_cell = level.tiles.step;
     }
 
     /// Трение и сопротивление качению под колесом: дорога — асфальт (1 и 0), рельеф — грунт ячейки,

@@ -82,9 +82,11 @@ impl Water {
 
 pub struct TileMap {
     pub side: usize,
+    /// Расстояние между соседними индексами грунта в метрах.
+    pub step: f32,
     /// Пути текстур относительно `data/tiles`.
     pub palette: Vec<String>,
-    /// Индекс в палитре на каждую ячейку 32x32.
+    /// Индексы в палитре по строкам.
     pub cells: Vec<u8>,
 }
 
@@ -796,7 +798,7 @@ impl Level {
 
         let terrain = load_terrain(&file("HIGHMAP", "displace.bin"))?;
         let water = load_water(&file("DETMAP", "water.raw"), terrain.n)?;
-        let tiles = load_tiles(&file("TILES", "level.tile"), terrain.n)?;
+        let tiles = load_tiles(game, &file("TILES", "level.tile"), terrain.n)?;
 
         let weather = keys.get("WEATHERTYPE").cloned().unwrap_or_default();
         let detail = file("WEATHERDETAIL", "weatherdetail.xml");
@@ -900,9 +902,12 @@ fn load_water(path: &std::path::Path, n: usize) -> Result<Water> {
     Ok(Water { side, levels })
 }
 
-fn load_tiles(path: &std::path::Path, n: usize) -> Result<TileMap> {
+fn load_tiles(game: &Game, path: &std::path::Path, n: usize) -> Result<TileMap> {
     let bytes = std::fs::read(path).with_context(|| format!("не открыть {}", path.display()))?;
     let file = Tagged::parse(&bytes).with_context(|| format!("{}", path.display()))?;
+    if file.title() == "NMC" {
+        return crate::meridian::tiles::load(&game.root, file.require(1)?, n);
+    }
     let mut r = file.require(0x0bad_f00d)?;
     let side = r.u32()? as usize;
     ensure!(side == n / 4, "сторона тайлмапа {side}, по рельефу ожидалось {}", n / 4);
@@ -914,7 +919,7 @@ fn load_tiles(path: &std::path::Path, n: usize) -> Result<TileMap> {
     }
     // Младший байт ячейки — индекс в палитре, старшие почти всегда нули.
     let cells = r.bytes(side * side * 4)?.chunks_exact(4).map(|c| c[0]).collect();
-    Ok(TileMap { side, palette, cells })
+    Ok(TileMap { side, step: TILE, palette, cells })
 }
 
 /// Сторона купола неба: уровень в патчах по 128 юнитов плюс запас в два патча.

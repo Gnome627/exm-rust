@@ -3,12 +3,8 @@
 //! те же, что в шейдере: меняя одно, менять и другое, иначе брызги разойдутся с нарисованными лужами.
 
 use crate::game::Game;
-use crate::level::Level;
+use crate::level::{Level, CELL};
 
-/// Шаг сетки высот, м (`level::CELL`).
-const CELL: f32 = 8.0;
-/// Сторона клетки тайлов, м.
-const TILE: f32 = 32.0;
 /// Окрестность низины, узлов сетки высот: ±2 — квадрат 40 м, порядка крупной лужи.
 const BASIN_RADIUS: usize = 2;
 /// Насколько узел ниже средней окрестности, м: с первого — низина (ровное и ровный склон совпадают со средней — не
@@ -208,6 +204,7 @@ pub struct Field {
     /// Лужицы полотна дорог ([`road_spot_cells`]).
     spots: Vec<u8>,
     side: usize,
+    tile_step: f32,
     cells: Vec<u8>,
     water: Vec<bool>,
 }
@@ -219,6 +216,7 @@ impl Field {
             map: basin_map(level.terrain.n, &level.terrain.heights),
             spots: road_spot_cells(level.terrain.n, &level.road_spots),
             side: level.tiles.side,
+            tile_step: level.tiles.step,
             cells: level.tiles.cells.clone(),
             water: water_tiles(game, level),
         }
@@ -266,7 +264,8 @@ impl Field {
         }
         let (wx, wz) = (x / 12.0, z / 12.0);
         let (x, z) = (x + (value(wx + 31.7, wz + 3.9) * 2.0 - 1.0) * SOIL_WARP, z + (value(wx + 5.3, wz + 47.1) * 2.0 - 1.0) * SOIL_WARP);
-        let (px, pz) = (x / TILE - 0.5, z / TILE - 0.5);
+        let offset = if self.tile_step == CELL { 0.0 } else { 0.5 };
+        let (px, pz) = (x / self.tile_step - offset, z / self.tile_step - offset);
         let (bx, bz) = (px.floor(), pz.floor());
         let (fx, fz) = (px - bx, pz - bz);
         let last = self.side as i64 - 1;

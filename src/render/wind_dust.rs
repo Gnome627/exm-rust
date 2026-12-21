@@ -1,7 +1,7 @@
 //! Низкие шлейфы пыли. Порыв в мировых координатах поднимает пыль на сухой земле,
 //! затем шлейф движется вместе с воздухом и рассеивается. Цвет берётся в шейдере из лайтмапа.
 
-use crate::level::{TileMap, TILE};
+use crate::level::TileMap;
 use crate::particles::{Blend, Draw, Frame, Ground, Vertex};
 use crate::weather::Airflow;
 use glam::{Vec2, Vec3};
@@ -23,6 +23,7 @@ struct Puff {
 pub(super) struct Dust {
     tiles: Vec<u8>,
     side: usize,
+    step: f32,
     loose: Vec<f32>,
     puffs: Vec<Puff>,
     tick: Option<i32>,
@@ -42,7 +43,7 @@ impl Dust {
                 1.0
             }
         }).collect();
-        Self { tiles: tiles.cells.clone(), side: tiles.side, loose, puffs: Vec::new(), tick: None }
+        Self { tiles: tiles.cells.clone(), side: tiles.side, step: tiles.step, loose, puffs: Vec::new(), tick: None }
     }
 
     pub fn clear(&mut self) {
@@ -51,7 +52,7 @@ impl Dust {
     }
 
     fn loose_at(&self, p: Vec2) -> f32 {
-        let cell = (p / TILE).round().as_ivec2();
+        let cell = (p / self.step).round().as_ivec2();
         if cell.x < 0 || cell.y < 0 || cell.x as usize >= self.side || cell.y as usize >= self.side {
             return 0.0;
         }

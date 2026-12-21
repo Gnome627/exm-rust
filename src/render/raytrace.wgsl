@@ -120,8 +120,8 @@ fn rt_reflect_sample(p: vec3<f32>, r: vec3<f32>, vn: vec3<f32>, water: bool, lev
         // Земля — как в кадре: тайл клетки (мип помельче — без ряби) × лайтмап × 2, тень солнца — вторым лучом (тени
         // машин и построек, которых в лайтмапе нет).
         let size = g.params.x;
-        let side = i32(g.params.y);
-        let cell = clamp(vec2<i32>(floor(at.xz / 32.0)), vec2<i32>(0), vec2<i32>(side - 1));
+        let side = i32(textureDimensions(rt_tile_index).x);
+        let cell = clamp(vec2<i32>(floor(tile_position(at.xz) + 0.5)), vec2<i32>(0), vec2<i32>(side - 1));
         let tile = i32(textureLoad(rt_tile_index, cell, 0).r);
         color = textureSampleLevel(rt_tiles, cloud_sampler, at.xz / 32.0, tile, 2.0).rgb;
         var vis = 1.0;
