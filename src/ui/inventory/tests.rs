@@ -52,6 +52,28 @@ fn town_ui_bar_switch_updates_title_in_both_directions() {
     }
 }
 
+#[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+fn town_tab_images_follow_each_building() {
+    let (_game, _script, ui, mut inv, ws, _) = workshop();
+    let shop = inv.shop_building.unwrap();
+    let town = inv.town;
+    for (in_town, store, garage) in [(true, true, true), (true, false, true), (true, true, false), (true, false, false), (false, true, true)] {
+        inv.town = if in_town { town } else { None };
+        inv.shop_building = store.then_some(shop);
+        inv.workshop_building = garage.then_some(ws);
+        for (name, present) in [("Inventory", store), ("Characteristic", garage)] {
+            let tab = inv.tabs.iter().find(|t| t.tab == name).unwrap();
+            let mode = if in_town && present { "InTown" } else { "InField" };
+            for (selected, index) in [(Some(name), 0), (None, 1)] {
+                inv.cur_tab = selected;
+                let icon = ui.icon_at(&format!("TabBtn_{name}_{mode}"), index).unwrap();
+                assert_eq!(inv.tab_image(tab), Some(&icon), "{name} {mode} {index}");
+            }
+        }
+    }
+}
+
 fn settle(inv: &mut Inventory, ui: &mut Ui) {
     for _ in 0..180 {
         let removed = ui.animate(1000.0 / 60.0);
