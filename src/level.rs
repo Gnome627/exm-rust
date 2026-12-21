@@ -213,9 +213,8 @@ pub struct Level {
     /// Обломки машин из сейва (`vehicleSplinter`, №338): бой возвращает их остовам.
     pub debris: Vec<SavedDebris>,
     pub targets: Vec<Target>,
-    /// Невидимые стены для машины игрока (`player_passmap.bin`, `LinkPassMapCellToCollisionCell`): клетки 16 м со
-    /// значением 0 (номер по X, номер по Z). Берутся только те, что граничат с проходимыми: внутрь запретной области
-    /// машина не попадает.
+    /// Невидимые стены для машины игрока (`player_passmap.bin`): контур запретной области,
+    /// клетки 16 м по порядку (X, Z) для двоичного поиска.
     pub pass_walls: Vec<(u32, u32)>,
 }
 
@@ -234,6 +233,10 @@ fn load_pass_walls(path: &std::path::Path) -> Vec<(u32, u32)> {
     let half = match file.version() {
         1 => true,
         2 => false,
+        3 => return crate::meridian::passmap::walls(stored, bits).unwrap_or_else(|| {
+            eprintln!("{}: неверные данные PLAYERPASSMAP v3", path.display());
+            Vec::new()
+        }),
         v => {
             eprintln!("{}: неизвестная версия {v}", path.display());
             return Vec::new();
