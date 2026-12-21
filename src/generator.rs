@@ -545,8 +545,9 @@ mod tests {
     /// №342 (#123): кабина без точки `LP_SML01` (`molokovozCab01`, у неё `LoadPoints` нет) — орудие умолчания прототипа
     /// в гнезде кабины снимается (`_ValidateVehicleParts`), орудие кузова остаётся.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn changed_cabin_drops_unattachable_guns() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let s = slots(&game, "Molokovoz01");
         let mut parts: HashMap<String, String> = default_parts(&game, "Molokovoz01");
         parts.insert("CABIN".into(), "molokovozCab01".into());
@@ -568,8 +569,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gang_generator_arms_vehicles() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let catalog = Catalog::load(&game);
         let resources = Resources::load(&game.root);
@@ -599,8 +601,9 @@ mod tests {
     /// У машин банд (`*EnemySpawn`, `BugForSale`) орудий по умолчанию нет — все орудия ставит генератор, и собранная
     /// машина без них в бой выйти не должна.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gang_vehicles_are_built_armed() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let catalog = Catalog::load(&game);
         let items = Catalog2::load(&game);
         let mut rand = Rand::new(11);

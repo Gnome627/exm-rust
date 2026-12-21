@@ -5,7 +5,7 @@
 
 /// Подпись в главном меню и консоли. Публичная альфа — 0.x.0.0, хотфиксы — 0.x.h.0,
 /// сборки dev увеличивают четвёртое число.
-pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.2.2.9";
+pub const RELEASE: &str = "Ex Machina on Rust public alpha v 0.2.2.10";
 
 /// №266: mimalloc вместо системного распределителя — кадр делает тысячи мелких выделений (частицы, команды, строки).
 #[global_allocator]
@@ -21,6 +21,22 @@ mod sim;
 mod worker;
 mod formats;
 mod game;
+
+/// Только интеграционные проверки. Не искать игру в текущей папке или рядом с exe.
+#[cfg(test)]
+fn test_snapshot() -> std::path::PathBuf {
+    static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let valid = VERIFIED.get_or_init(|| {
+        std::process::Command::new("python")
+            .arg(engine.join("tools/freeze_tests.py"))
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    assert!(*valid, "проверьте снимок ComRem командой python tools/freeze_tests.py");
+    engine.join("target/test-snapshot-v1")
+}
+
 mod graphics;
 mod grass;
 mod input;

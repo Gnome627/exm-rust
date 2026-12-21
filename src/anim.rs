@@ -430,14 +430,14 @@ pub fn animated_meshes(model: &Model) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::Game;
 
     /// №242: поза покоя из костей ставит вершины мешей ровно на `Mesh::vertices` (иначе смятие в покое легло бы не
     /// туда), а смятый в покое меш в позе покоя — то же, что вмятины по вершинам покоя (как у неподвижных мешей и как
     /// прежняя вмятина поверх позы в покое). В другой позе вмятина едет с костью: сдвиг повёрнут её поворотом.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn dented_in_rest_pose() {
-        let Ok(root) = Game::locate(None) else { return };
+        let root = crate::test_snapshot();
         let mut checked = 0;
         for file in ["vehicles/small_car/cab01.gam", "vehicles/small_car/cab03.gam", "vehicles/small_car/chassis01.gam", "guns/big_omega01_gun.gam"] {
             let Ok(model) = Model::load(&root.join("data/models").join(file)) else { continue };
@@ -498,8 +498,9 @@ mod tests {
     /// (проворот 0→120° за 660 мс успевает кончиться к следующему выстрелу с темпом 90, и мгновенный сброс
     /// 120°→0° незаметен из-за трёх одинаковых стволов — выглядит проворотом на ствол вперёд).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn omega_barrel_restart() {
-        let Ok(root) = Game::locate(None) else { return };
+        let root = crate::test_snapshot();
         let model = Model::load(&root.join("data/models/guns/big_omega01_gun.gam")).unwrap();
         let clips = Clips::new(&model);
         let mut info = AnimInfo::new(&model).unwrap();
@@ -528,8 +529,9 @@ mod tests {
 
     /// Все модели игры: чанк анимаций читается, поза покоя через кости совпадает с вершинами в осях модели.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn all_models_animate() {
-        let Ok(root) = Game::locate(None) else { return };
+        let root = crate::test_snapshot();
         let mut files = Vec::new();
         let mut stack = vec![root.join("data/models")];
         while let Some(d) = stack.pop() {

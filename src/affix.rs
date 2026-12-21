@@ -499,8 +499,9 @@ mod tests {
     /// Аффиксы из файла игры: у орудий 4 + 3 + 3 приставки и три группы окончаний; «точность»
     /// есть только у пулемётов.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn game_affixes() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let resources = crate::generator::Resources::load(&game.root);
         let a = Affixes::load(&game, &resources);

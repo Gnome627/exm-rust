@@ -1082,15 +1082,22 @@ mod tests {
     #[test]
     fn shore_files_are_checked_before_allocating() {
         assert!(read_shores(&[]).is_err());
-        // Настоящий контейнер карты проверяет совместимость с SFF, а не выдуманный формат.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let bytes = std::fs::read(root.join("data/maps/r1m1/shoreline.xml")).unwrap();
-        let lines = read_shores(&bytes).unwrap();
-        assert!(!lines.is_empty());
-        assert!(lines.iter().flatten().all(|p| p.is_finite()));
-        let mut broken = bytes;
-        broken.truncate(broken.len() / 2);
-        assert!(read_shores(&broken).is_err());
+        // SFF v1: каталог из трёх записей, одна линия из двух точек.
+        let mut bytes = b"ecbnt,t\0".to_vec();
+        for word in [3u32, 0xf001, 4, 60, 0, 0xf002, 4, 64, 0, 1, 32, 68, 0,
+                     u32::from_le_bytes(*b"SFF\0"), 1, 1, 2] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for v in [1f32, 2., 3., 4., 5., 6.] {
+            bytes.extend(v.to_le_bytes());
+        }
+        assert_eq!(read_shores(&bytes).unwrap(), [vec![Vec3::new(1., 2., 3.), Vec3::new(4., 5., 6.)]]);
+        assert!(read_shores(&bytes[..99]).is_err());
+        for (offset, value) in [(68, u32::MAX), (72, u32::MAX), (76, f32::NAN.to_bits())] {
+            let mut broken = bytes.clone();
+            broken[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(read_shores(&broken).is_err());
+        }
     }
 
     /// Карта 64×64 тайла: на юге море (20 клеток подряд), за ним суша выше воды и сухая низина; на севере — устье реки.

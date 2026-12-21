@@ -1282,16 +1282,13 @@ mod tests {
 
     use super::*;
 
-    /// Сейв оригинала, если он есть у профиля игры: читается, карта и сцена на месте.
+    /// Минимальный сейв в формате оригинала, без обращения к профилям игрока.
     #[test]
     fn reads_original_save() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
-        let Some(profile) = crate::settings::current_profile(&game) else { return };
-        let Some(si) = list(&game, &game.root, &profile).into_iter().find(|s| !s.folder.starts_with("quick_") && !s.folder.starts_with("auto_")) else { return };
-        let l = read(&si.dir).expect("сейв");
-        assert_eq!(l.map, si.level);
-        assert!(l.scene.children_named("Object").count() > 100);
-        assert!(l.quests.as_ref().is_some_and(|q| q.children_named("quest").count() > 10));
-        assert!(l.desired_distance.is_some_and(|d| d > 0.0), "дальность камеры (`DesiredDistance`)");
+        let l = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/save")).unwrap();
+        assert_eq!(l.map, "Valley");
+        assert_eq!(l.scene.child("Object").unwrap().attr("Name"), Some("Truck"));
+        assert_eq!(l.quests.unwrap().child("quest").unwrap().attr("Name"), Some("Delivery"));
+        assert_eq!(l.desired_distance, Some(24.5));
     }
 }

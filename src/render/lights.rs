@@ -1034,8 +1034,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn bug_headlight_glows_reach_the_lens_surface() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let model = crate::breakage::model(&game, "bugcab01").expect("кабина Жука");
         let visible = model.default_visible();
         let lamps = model.bones.iter().filter(|bone| is_headlight_lp(&bone.name)
@@ -1117,8 +1118,9 @@ mod tests {
 
     /// Описания `commonservers.xml`: фонарь столба `LS_LIGHT_TEST2` (`LightObject2`) и прожектор фар `PS_PROJECTOR`.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn server_descriptors() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let lights = server_items(&game, None, "LightsServer", "Light");
         let lamp = &lights.iter().find(|(id, _)| id == "LS_LIGHT_TEST2").expect("LS_LIGHT_TEST2").1;
         assert_eq!(lamp.attr("Radius").map(str::trim), Some("30"));

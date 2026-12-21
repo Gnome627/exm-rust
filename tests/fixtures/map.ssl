@@ -1,0 +1,6 @@
+<Ini>
+  <Section name="LEVEL">
+    <Key name="LEVELNAME">r1m1</Key>
+    <Key name="LEVELSIZE">32</Key>
+  </Section>
+</Ini>

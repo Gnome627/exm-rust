@@ -422,7 +422,7 @@ mod tests {
     /// Сейв с машиной: кабина с двумя гнёздами гаджетов орудий, пулемёт с перезарядкой `value` и два гаджета −20%
     /// перезарядки (`mark` — с меткой сложного процента или без). Перезарядка пулемёта после загрузки и по прототипу.
     fn load_saved_gun(value: impl Fn(f32) -> f32, mark: bool) -> (f32, f32) {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let w = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let vproto = w.get(w.player_vehicle().unwrap()).unwrap().prototype.clone();
         let cabin = game.prototype_names().into_iter().find(|n| w.gadget_db.cabin_slots(n).iter().any(|(r, a, b)| r.eq_ignore_ascii_case("GADGET_WEAPON") && b > a)).unwrap().to_string();
@@ -457,6 +457,7 @@ mod tests {
     /// процентом (×0,64) — снятие гаджетов вернёт ровно прототип. Сложный процент без метки (сейв движка
     /// 0.0.7.2…0.0.15.22), значение «ни то ни другое» (скрипт) и сейв с меткой — не трогаются.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn summed_gadgets_of_old_saves_become_compound() {
         let (now, base) = load_saved_gun(|b| b * 0.6, false);
         assert!((now - base * 0.64).abs() < 2e-3, "сумма → сложный процент: {now}, ждали {}", base * 0.64);
@@ -470,8 +471,9 @@ mod tests {
 
     /// №350: убранный из мира стоящий гаджет (`Vehicle::RemoveChild`) снимает правки; убранное орудие уходит из гнезда.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn removed_gadget_takes_its_mods() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut w = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let v = w.player_vehicle().unwrap();
         let proto = w.get(v).unwrap().prototype.clone();
@@ -500,8 +502,9 @@ mod tests {
     /// №326: управляемость объекта кабины — 50 (`Cabin::Cabin`), база правок — `Control` прототипа или 50
     /// (`CabinPrototypeInfo`): прибавка и множитель дают то же, что у оригинала, а не долю от нуля.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cabin_control_starts_at_fifty() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut w = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let car = w.player_vehicle().unwrap();
         let cabin = w.part_in(car, "CABIN").unwrap();

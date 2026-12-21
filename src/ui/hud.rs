@@ -1103,8 +1103,9 @@ mod fading_message_tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn fading_message_opacity_applies_to_every_text_color() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ui = Ui::new(&game, "r1m1", 1024.0, 768.0);
         let parent = ui.clone_under(ui.root, "Wnd", ui.root);
         ui.wnds[parent].bounds = Rect::new(0.0, 0.0, 350.0, 150.0);

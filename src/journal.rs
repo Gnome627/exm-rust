@@ -609,13 +609,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn game_quest_infos() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let infos = QuestInfos::load(&root.join("data/if/diz/questinfoglobal.xml"));
-        assert!(infos.map.len() > 200, "описаний {}", infos.map.len());
-        let b = infos.get("Buyer_Quest1").expect("Buyer_Quest1");
+    fn quest_infos_keep_first_entry_and_first_target() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quests.xml");
+        let infos = QuestInfos::load(&path);
+        assert_eq!(infos.map.len(), 2);
+        let b = infos.get("Delivery").unwrap();
         assert!(b.main);
-        assert_eq!(b.level("r1m1").map(|l| l.target.clone()), Some(Target::Object("TheTown".into())));
+        assert_eq!(b.level("Valley").unwrap().target, Target::Object("Station".into()));
+        assert_eq!(infos.get("Survey").unwrap().level("Valley").unwrap().target, Target::Point(Vec3::new(4., 5., 6.)));
     }
 
     struct NoLua;

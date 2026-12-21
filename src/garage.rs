@@ -1347,6 +1347,7 @@ mod tests {
     /// Гаджет охлаждения орудий в гнезде кабины машины игрока: перезарядка пулемёта −20 % от прототипа, база без
     /// гаджета — прежняя; снятый — всё как было.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gadget_on_cabin() {
         let (game, mut w, v) = world_with_parts();
         let (_, first, _) = crate::gadgets::slots(&w, v).into_iter().find(|(r, _, _)| r.eq_ignore_ascii_case("GADGET_WEAPON")).expect("гнездо гаджета орудий");
@@ -1366,6 +1367,7 @@ mod tests {
     /// №348: орудие, снятое с остова в ящик (`take_dead_part`, `_DropChests` → `SetPartByName(…, nullptr)`), теряет
     /// правки гаджетов погибшей машины, а оставшиеся на ней — без изменений.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn dead_part_loses_gadget_mods() {
         use crate::affix::RECHARGING_TIME;
         let (_game, mut w, v) = world_with_parts();
@@ -1404,6 +1406,7 @@ mod tests {
     /// значение — исходное × произведение стоящих, база без гаджетов — исходная, после снятия всех — ровно исходное.
     /// Смена орудия в гнезде с гаджетами переносит правки тем же итогом.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gadgets_stack_as_compound_percent() {
         use crate::affix::RECHARGING_TIME;
         let (game, mut w, v) = world_with_parts();
@@ -1456,7 +1459,7 @@ mod tests {
     }
 
     fn world_with_parts() -> (Game, World, i32) {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);
@@ -1473,6 +1476,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn construction_gadget_changes_live_health_and_removal_clamps_it() {
         let (game, mut w, v) = world_with_parts();
         let cabin = w.create("bugCab02");
@@ -1494,6 +1498,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn tank_gadget_leaves_fuel_on_add_and_clamps_on_remove() {
         let (_game, mut w, v) = world_with_parts();
         let cabin = w.create("bugCab02");
@@ -1511,6 +1516,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn vehicle_gadgets_compare_speed_torque_armor_and_construction_to_base() {
         let (game, mut w, v) = world_with_parts();
         let cabin = w.create("bugCab02");
@@ -1538,6 +1544,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gadget_fuzz_probe() {
         use crate::affix::RECHARGING_TIME;
         let (game, mut w, v) = world_with_parts();
@@ -1588,6 +1595,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn combined_cooling_gadget_changes_reload_and_restores_it() {
         let (_game, mut world, vehicle) = world_with_parts();
         let gun = world.parts_of(vehicle).into_iter().find(|(s, _)| s.contains("GUN")).unwrap().1;
@@ -1603,6 +1611,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cooling_gadget_changes_compound_reload() {
         let (_game, mut world, vehicle) = world_with_parts();
         let gun = world.create("hailSideGun");
@@ -1626,6 +1635,7 @@ mod tests {
 
     /// Орудие из кузова встаёт в гнездо кабины, прежнее уходит в кузов; снятое ложится на клетку.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gun_into_cabin_slot() {
         let (game, mut world, v) = world_with_parts();
         let cabin = cabin_gun_slots(&game, &world, v);
@@ -1650,6 +1660,7 @@ mod tests {
 
     /// Ремонт в мастерской Южного: здоровье машины, потом части; денег хватает — всё.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn repair_in_south_workshop() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1674,6 +1685,7 @@ mod tests {
     /// Списки служб мастерской Южного (`RefuelList`, `RepairList`, `RechargeList`): строки, недостача, цена единицы,
     /// покупка выбранного; снаряды — сначала в обойму, остаток — в запас; дороже денег — ничего.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn service_lists_in_south_workshop() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1719,6 +1731,7 @@ mod tests {
     /// №206: проданное в сделке уходит не в мастерскую, а в магазин города (`Town::GetWorkshopByObject`): орудие
     /// старой кабины — на прилавок орудий магазина, починенным; товар из кузова — единицей на склад (`BuyArticle`).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn sold_items_go_to_town_shop() {
         let (game, mut world, v) = world_with_parts();
         let mut rand = Rand::new(1);
@@ -1752,6 +1765,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn basket_purchase_removes_trailer() {
         let (game, mut world, vehicle) = world_with_parts();
         let mut rand = Rand::new(1);
@@ -1781,6 +1795,7 @@ mod tests {
     /// Сделка за кабину в мастерской Южного: орудие игрока переезжает на новую кабину и не
     /// продаётся, старая кабина — на прилавок, деньги — разница цен.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cabin_trade_in_south_workshop() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1817,6 +1832,7 @@ mod tests {
     /// с переносом всего на новую машину пересаживает игрока, прежняя машина — на прилавке, деньги —
     /// разница цен.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn vehicle_trade_in_south_workshop() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1866,6 +1882,7 @@ mod tests {
     /// новой кабине игрока; не перенесённый гаджет уходит мастерской вместе со старой кабиной (`ReplaceParentPart`) и
     /// входит в цену; отмена возвращает его в своё гнездо.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cabin_trade_gadgets() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1913,6 +1930,7 @@ mod tests {
     /// №329: бак-гаджет при полном баке — отмена сделки (и с переносом) возвращает бензин, здоровье и прочность начала
     /// сделки (`RestoreCurValues`), хотя гаджет снимался и наибольшее топливо падало.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn trade_cancel_keeps_fuel_of_tank_gadget() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1969,6 +1987,7 @@ mod tests {
 
     /// Сделка за машину (issue #27): «перенести всё» переносит гаджеты, после покупки они на новой машине.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn vehicle_trade_gadgets() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -1991,6 +2010,7 @@ mod tests {
 
     /// Отмена сделки за машину: всё на местах, машина на прилавке, игрок на прежней.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn vehicle_trade_cancel() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));
@@ -2008,6 +2028,7 @@ mod tests {
 
     /// Отмена сделки возвращает всё на места.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cabin_trade_cancel() {
         let (game, mut world, v) = world_with_parts();
         let towns = crate::towns::load(&game, &game.root.join("data/maps/r1m1"), &mut world, &mut Rand::new(1));

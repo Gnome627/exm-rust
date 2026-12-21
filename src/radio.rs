@@ -122,8 +122,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn replies_by_group() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut r = Radio::new(&game);
         assert_eq!(r.groups.get(&1002).map(String::as_str), Some("bandits"));
         assert!(r.replies.contains_key("bandits_enemy_first_see_other"));
@@ -138,8 +139,9 @@ mod tests {
 
     /// #83: «частота реплик» 0 — ни одной реплики, даже когда `rand() % 100` выпадает 0.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn zero_coeff_is_silent() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut r = Radio::new(&game);
         for i in 0..1000 {
             r.message(1002, RM_NOTICE, "enemy_first_see_other");

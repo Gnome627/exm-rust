@@ -653,18 +653,14 @@ mod tests {
     }
 
     #[test]
-    fn game_quests() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
-        let q = Quests::load(&root.join("data/gamedata/Quests.xml"));
-        assert_eq!(q.list.len(), 285, "все узлы quest файла");
-        assert_eq!(q.mutexes.len(), 3);
-        let s = QuestStates::new(Rc::new(q));
-        let log = Log(RefCell::new(Vec::new()));
-        s.load(&log, None);
-        // Первые квесты Глухого даются сразу.
-        let given = (0..s.quests.list.len() as i32).filter(|&i| s.state(i).unwrap().can_be_given).count();
-        let taken = (0..s.quests.list.len() as i32).filter(|&i| s.state(i).unwrap().taken).count();
-        println!("квестов {}, дают {given}, взято само {taken}, обработчиков {}", s.quests.list.len(), log.0.borrow().len());
-        assert!(given > 0);
+    fn initial_quests_and_exclusions() {
+        let (s, _) = book(r#"<quests>
+            <quest Name="Start"/><quest Name="Other"/><quest Name="Later" PrecedingQuests="Start"/>
+            <MutuallyExclusives><mutex quests="Start Other"/></MutuallyExclusives>
+        </quests>"#);
+        assert_eq!(s.quests.list.len(), 3);
+        assert_eq!(s.quests.mutexes, [BTreeSet::from([s.quests.id("Start"), s.quests.id("Other")])]);
+        assert!(s.can_be_given("Start") && s.can_be_given("Other"));
+        assert!(!s.can_be_given("Later"));
     }
 }

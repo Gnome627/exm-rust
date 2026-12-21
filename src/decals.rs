@@ -513,8 +513,9 @@ mod tests {
 
     /// Виды игры: удар машин — `DC_CLASH` с текстурой, у пулемёта — свой вид.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn game_catalog() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let c = catalog(&game);
         let clash = c.clash().expect("DC_CLASH");
         assert!(c.proto(clash).unwrap().texture.as_ref().is_some_and(|t| t.is_file()));
@@ -526,8 +527,9 @@ mod tests {
     /// №204: декали части для окна с моделью — те же вершины, что в бою при единичной матрице части, с текстурой вида;
     /// без декалей — ничего.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn window_decals_match_battle_geometry() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let cat = catalog(&game);
         let model = crate::breakage::model(&game, "bugcab01").expect("кабина Вэна");
         let clash = cat.clash().expect("DC_CLASH");

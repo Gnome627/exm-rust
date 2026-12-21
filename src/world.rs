@@ -2496,8 +2496,9 @@ mod tests {
     use super::Modifier;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn vehicle_added_to_workshop_has_parts_and_price_immediately() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let dir = game.root.join("data/maps/r1m1");
         let mut world = super::World::load(&game, &dir, "r1m1", 4096.0);
         let workshop = world.create("workshop");
@@ -2511,8 +2512,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn saved_gun_runtime_survives_source_stripping() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut world = super::World::default();
         let mut scene = crate::formats::xml::Element::new("Objects");
         let vehicle = scene.add(crate::formats::xml::Element::new("Object"));
@@ -2532,10 +2534,11 @@ mod tests {
     /// загрузке не полного сейва; у машины без частей в реестре — когда они заводятся (`ensure_default_parts`); в сейве
     /// правки уже в свойствах и второй раз не накладываются. Снятие возвращает значение прототипа.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn scene_gadgets_apply_to_parts() {
         use crate::affix::{get, MAX_HEALTH, MAX_TORQUE};
         use crate::formats::xml::Element;
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let scene = |player: bool| {
             let mut scene = Element::new("Objects");
             let mut car = Element::new("Object");
@@ -2598,8 +2601,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn saved_trailer_inherits_tractor_belong() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut world = super::World::default();
         let mut scene = crate::formats::xml::Element::new("Objects");
         let mut tractor = crate::formats::xml::Element::new("Object");
@@ -2620,8 +2624,9 @@ mod tests {
     /// `PlayerVehicle_<игрок>_<счётчик сейва>`, счётчик +1; названная остаётся при своём. Сейвы до 0.0.0.47 с купленной
     /// машиной без имени ломали обратную пересадку со Scout'а на r3m2 (№35).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn unnamed_player_vehicle_named_on_load() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = crate::game::Game::open(root).expect("игра");
         let dir = std::env::temp_dir().join(format!("exm_test_unnamed_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2646,8 +2651,9 @@ mod tests {
     /// Масштаб узла (`NodeScale`, свойство 7) из сейва: артефакты Оракула r3m2 (0,35) после загрузки не
     /// распухают до 1 (#59); без атрибута — 1.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn node_scale_loaded() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = crate::game::Game::open(root).expect("игра");
         let dir = std::env::temp_dir().join(format!("exm_test_scale_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2662,8 +2668,9 @@ mod tests {
     /// Кто внутри локации — из `InsideId` сейва (`Location::LoadRuntimeValues`): бою, чтобы стоящие внутри не въезжали
     /// заново (r3m2, №35).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn location_inside_ids_loaded() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = crate::game::Game::open(root).expect("игра");
         let dir = std::env::temp_dir().join(format!("exm_test_inside_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2678,8 +2685,9 @@ mod tests {
     /// Оставленная машина игрока в сейве (Урал у гаража r3m2, пока игрок на Scout'е): части объектами — в реестре, с
     /// аффиксами и прочностью, склад — по своему кузову. С №179 части ИИ с номерами также доступны полному Lua API.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn left_player_vehicle_keeps_parts() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = crate::game::Game::open(root).expect("игра");
         let dir = std::env::temp_dir().join(format!("exm_test_left_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2710,8 +2718,9 @@ mod tests {
     /// №327: машина ИИ, чьи части в сцене отличаются от прототипа (свойство, гаджет), получает части в реестре со
     /// свойствами — бой пересоберёт её по ним; обычная машина ИИ — как была, без частей в реестре.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn tuned_ai_vehicles_keep_part_properties() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let dir = std::env::temp_dir().join(format!("exm_test_tuned_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let scene = r#"<?xml version="1.0" encoding="windows-1251"?><DynamicScene>

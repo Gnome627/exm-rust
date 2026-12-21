@@ -673,8 +673,9 @@ mod tests {
     /// пушка `tank01` (`bigguns.xml`) — разные прототипы. Без регистра машина находила пушку и не собиралась
     /// («нет MainPartDescription»): танки волн базы безумцев r4m2 не появлялись.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn tank_vehicle_and_tank_gun_are_distinct() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         assert_eq!(game.prototype_attr("Tank01", "Class"), Some("Vehicle"));
         assert_eq!(game.prototype_attr("tank01", "Class"), Some("BulletLauncher"));
@@ -691,8 +692,9 @@ mod tests {
     /// Спецоружие в гнезде `BASKET_SPECIAL_WEAPON` Жука (кузов `bugCargo02`) стреляет своим видом (issue #69): мины, масло, гвозди,
     /// турбо и дым — по классу орудия и классу его снаряда.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn special_weapons_have_their_kinds() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         for (proto, kind) in [("minePusher", GunKind::Mine), ("engineOilPusher", GunKind::Oil), ("nailsPusher", GunKind::Nails), ("someTurboAccelerationPusher", GunKind::Turbo), ("Smoke", GunKind::Smoke)] {
             let spec = build_with(&game, "r1m1_bug01", &[("BASKET".to_string(), "bugCargo02".to_string()), ("BASKET_SPECIAL_WEAPON".to_string(), proto.to_string())]).expect("Bug");

@@ -308,8 +308,9 @@ mod tests {
 
     /// Размеры по заголовку (`dims`, `Ui::texture_size`) — те же, что у прочитанной текстуры, у всех картинок интерфейса.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn header_dims_match_loaded() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let mut stack = vec![root.join("data/if"), root.join("data/cursors")];
         let mut checked = 0;
         while let Some(dir) = stack.pop() {
@@ -333,8 +334,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn game_textures_keep_alpha() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).expect("папка игры")).expect("игра");
+        let game = crate::game::Game::open(crate::test_snapshot()).expect("игра");
         let tex = load(&game.resolve("data/models/textures/nature/region1/seedbed.dds")).expect("текстура грядок");
         assert_eq!(tex.format, Format::Bc1);
         assert!(tex.has_alpha(), "#46: грядки требуют альфа-теста");

@@ -634,8 +634,9 @@ mod tests {
     /// Бортовая установка CR (`hailSideGun`): половинки по порядку, прочность и масса — их суммы
     /// (`CompoundVehiclePart::GetMaxDurability`, `GetMass`).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn compound_gun_sums_halves() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let c = Catalog::load(&game);
         let halves: Vec<&str> = c.compound_parts("hailSideGun").iter().map(|(_, p)| p.as_str()).collect();
         assert_eq!(halves, ["hail01L", "hail01R"]);

@@ -497,8 +497,9 @@ mod gadget_color_tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cabin_torque_compares_against_value_without_gadget() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut w = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let v = w.player_vehicle().unwrap();
         let cabin = w.create("bugCab02");
@@ -648,8 +649,9 @@ mod order_tests {
     /// №332: модель окна характеристик машины игрока — под окном повреждений (`MoveChildToLastPosition`), а его
     /// индикаторы здоровья, бензина, кабины и кузова подписаны «подпись: тек/макс».
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn characteristic_model_under_damage_and_gauge_tips() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
         let root = ui.root;
         let mut v = VehicleView::new(&game, &mut ui, root, "characteristicwnd_right.xml", true).expect("окно машины");

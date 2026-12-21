@@ -914,8 +914,9 @@ mod tests {
 
     /// Настоящие текстуры неба: почти ясное — мало облаков, пасмурное — сплошь, облачное — между.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn real_sky_textures() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/weathertexs");
+        let dir = crate::test_snapshot().join("data/weathertexs");
         let mean = |name: &str| dds::load(&dir.join(name)).ok().map(|t| {
             let (map, _) = analyze(&t);
             map.decode_rgba().chunks(4).map(|p| p[3] as f32).sum::<f32>() / (MAP_SIDE * MAP_SIDE) as f32 / 255.0
@@ -928,7 +929,7 @@ mod tests {
                 eprintln!("{:22} покрытие {cover:.2} небо {:.2?} толщина {:.2}", e.file_name().to_string_lossy(), sky.clear, sky.thickness);
             }
         }
-        let (Some(clear), Some(cloudy), Some(overcast)) = (mean("skyclear3.dds"), mean("skycloudy.dds"), mean("skyovercast.dds")) else { return };
+        let (Some(clear), Some(cloudy), Some(overcast)) = (mean("skyclear3.dds"), mean("skycloudy.dds"), mean("skyovercast.dds")) else { panic!("нет текстур неба в снимке") };
         assert!(clear < 0.1, "skyclear3 {clear}");
         assert!(overcast > 0.7, "skyovercast {overcast}");
         assert!(cloudy > clear && cloudy < overcast, "skycloudy {cloudy}");

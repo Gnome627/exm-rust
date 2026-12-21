@@ -235,8 +235,9 @@ mod tests {
     /// Кабина «Жука»: группы с разбитыми вариантами, номер конфигурации туда и обратно, нулевое здоровье — последний
     /// вариант, ремонт на всю прочность — целые меши; удар спереди по кабине выбирает группу.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn bug_cabin_breaks_and_repairs() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let m = model(&game, "bugcab01").expect("модель");
         let mut g = Groups::new(&game, &m, "bugCab01", 4.5).expect("группы");
         assert_eq!(g.health.len(), m.groups.len());
