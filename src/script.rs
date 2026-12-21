@@ -398,9 +398,9 @@ pub struct TeamState {
     pub formation: crate::squad::Formation,
     pub path: Option<(Vec<glam::Vec2>, bool)>,
     pub timer: f32,
-    /// Тактика боя (номер в `Tactics::tactics`), названная скриптом тактика
+    /// Тактика боя, названная скриптом тактика
     /// (`TeamTacticPrototype`), можно ли её назначать (`TeamTacticShouldBeAssigned`).
-    pub tactic: Option<usize>,
+    pub tactic: Option<combat::Assignment>,
     pub tactic_name: String,
     pub assign_tactic: bool,
     /// Пересмотреть бой на ближайшем шаге (`m_needAdjustBehaviour`); догнать цели (`m_bMustMoveToTarget`).

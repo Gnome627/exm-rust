@@ -13,6 +13,7 @@
 
 use crate::ai::{Ai, Matrix, Param};
 use crate::formats::xml;
+use crate::meridian::roles;
 use crate::script::{Notice, Shared};
 use crate::world::Kind;
 use glam::{Quat, Vec2, Vec3};
@@ -100,6 +101,7 @@ impl Props {
 /// Вид роли машины в бою.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RoleKind {
+    Meridian(roles::Kind),
     /// «Мясо»: кружит вокруг цели или выписывает восьмёрку и стреляет.
     Meat,
     /// Снайпер: ищет самое высокое место, откуда достаёт цель, и стреляет оттуда.
@@ -127,6 +129,12 @@ pub struct Tactic {
     pub name: String,
     /// Роли по порядку прототипа (номера в `Tactics::roles`).
     pub roles: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Assignment {
+    Team(usize),
+    AllowedRoles,
 }
 
 /// Прототипы ролей и тактик в порядке загрузки: от него зависит, какая из равных тактик выиграет.
@@ -195,7 +203,7 @@ impl Tactics {
                 "VehicleRoleCoward" => RoleKind::Coward,
                 "VehicleRoleCheater" => RoleKind::Cheater,
                 "VehicleRolePendulum" => RoleKind::Pendulum { a: p.attr_f32("A").unwrap_or(0.0), b: p.attr_f32("B").unwrap_or(0.0) },
-                _ => continue,
+                _ => match roles::parse(p) { Some(kind) => kind, None => continue },
             };
             // Трус по умолчанию стреляет на 0,3 своей дальности, остальные — на всю.
             let default = if kind == RoleKind::Coward { 0.3 } else { 1.0 };
@@ -225,7 +233,7 @@ impl Tactics {
     pub fn fit(&self, role: usize, me: &Fighter, against: Against) -> f32 {
         let (d, s) = (me.damage, me.max_speed);
         match self.roles[role].kind {
-            RoleKind::Meat | RoleKind::Oppressor { .. } | RoleKind::Cheater => d + s,
+            RoleKind::Meat | RoleKind::Oppressor { .. } | RoleKind::Cheater | RoleKind::Meridian(_) => d + s,
             RoleKind::Sniper => d,
             RoleKind::Barrier if against == Against::Obj => 0.0,
             RoleKind::Barrier => s * 0.1,
@@ -350,13 +358,21 @@ pub trait View {
 
 /// Как роль «мясо» или «обманщик» держится у цели (`ChaseMotionTactics…`).
 #[derive(Clone, Copy, Debug)]
-enum Chase {
+pub(crate) enum Chase {
     /// Ещё не выбрано: выберется на ближайшем шаге.
     Pending,
     Circle { radius: f32, sign: f32 },
     Eight { radius: f32, sign: f32, angle: f32 },
+    Ram { distance: f32, active: bool },
     /// Фазы: 0 — рядом, 1 — обгоняет, 2 — режет путь; каждая длится `period` секунд.
     Cheater { phase: u8, elapsed: f32, period: f32 },
+}
+
+impl Chase {
+    pub(crate) fn eight(size: f32, rand: &mut Rand) -> Self {
+        let radius = (rand.next() as f32 * 0.000_152_592_55 + 5.0) * size;
+        Self::Eight { radius, sign: rand.sign(), angle: 0.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -416,6 +432,10 @@ fn clamp_land(view: &dyn View, x: f32, z: f32) -> (f32, f32) {
 }
 
 impl Role {
+    pub fn ram_target(&self) -> Option<i32> {
+        matches!(self.chase, Chase::Ram { active: true, .. }).then_some(self.target)
+    }
+
     pub fn new(proto: usize, target: i32) -> Self {
         Role { proto, target, chase: Chase::Pending, sniper: SniperState::Idle, peak: Vec3::ZERO, turret_position: None, denied_height: 10_000.0, last_change: 0.0, swing_dir: Vec2::X, swing_angle: 0.0 }
     }
@@ -437,7 +457,7 @@ impl Role {
             return self.attack_turret(me, my_pos, target_pos, radius, view);
         }
         let to = match tactics.roles[self.proto].kind {
-            RoleKind::Meat | RoleKind::Cheater => {
+            RoleKind::Meat | RoleKind::Cheater | RoleKind::Meridian(_) => {
                 if matches!(self.chase, Chase::Pending) {
                     self.chase = self.new_chase(me, tactics, view, rand);
                 }
@@ -526,12 +546,14 @@ impl Role {
             return Chase::Cheater { phase: 0, elapsed: 0.0, period: rand.unit() * 60.0 };
         }
         let size = view.size(me).length();
+        if let RoleKind::Meridian(kind) = tactics.roles[self.proto].kind {
+            return roles::start(kind, size, rand);
+        }
         if rand.next() % 2 == 1 {
             let radius = (rand.next() as f32 * 0.000_091_555_53 + 2.0) * size;
             Chase::Circle { radius, sign: rand.sign() }
         } else {
-            let radius = (rand.next() as f32 * 0.000_152_592_55 + 5.0) * size;
-            Chase::Eight { radius, sign: rand.sign(), angle: 0.0 }
+            Chase::eight(size, rand)
         }
     }
 
@@ -541,6 +563,7 @@ impl Role {
         let (Some(target_pos), Some(my_pos)) = (view.pos(target), view.pos(me)) else { return Vec3::ZERO };
         match &mut self.chase {
             Chase::Pending => Vec3::ZERO,
+            Chase::Ram { distance, active } => roles::ram(my_pos, target_pos, *distance, active),
             // На 30° дальше по окружности вокруг цели от того места, где машина сейчас.
             Chase::Circle { radius, sign } => {
                 let rel = Quat::from_rotation_y(*sign * 0.523_598_8) * (my_pos - target_pos);
@@ -672,7 +695,7 @@ pub fn set_attacking(sh: &mut Shared, vehicle: i32, attacking: bool) {
 /// Тактика команды (`Team::SetTeamTactic`): без тактики роли у машин отбираются
 /// (`TeamRoleManager::ClearRoles`), и машина без роли выходит из боя (`~VehicleRole` —
 /// `SetAttackStatus(ATTACK_IDLE)`); новая тактика роли не трогает — их раздают следом.
-pub fn set_tactic(sh: &mut Shared, team: i32, tactic: Option<usize>) {
+pub fn set_tactic(sh: &mut Shared, team: i32, tactic: Option<Assignment>) {
     if tactic.is_none() {
         for v in sh.team_vehicles(team) {
             if sh.roles.remove(&v).is_some() {
@@ -711,7 +734,16 @@ pub fn adjust_roles(sh: &mut Shared, team: i32, target: i32) {
         // здесь пока не бывает: замечают и бьют машины.
         let against = if sh.world.get(target).is_some_and(|e| e.class == "Vehicle") { Against::Vehicle } else { Against::Obj };
         let facts: Vec<Fighter> = vehicles.iter().map(|v| sh.fighters.get(v).copied().unwrap_or_default()).collect();
-        if let Some((tactic, roles)) = sh.tactics.choose(Some(&named), &facts, against, &mut sh.rand) {
+        let choice = if sh.tactics.tactics.is_empty() && named.is_empty() {
+            let roles: Option<Vec<_>> = vehicles.iter().map(|&id| {
+                let proto = &sh.world.get(id)?.prototype;
+                sh.world.allowed_roles.choose(proto, &sh.tactics.roles, &mut sh.rand)
+            }).collect();
+            roles.map(|roles| (Assignment::AllowedRoles, roles))
+        } else {
+            sh.tactics.choose(Some(&named), &facts, against, &mut sh.rand).map(|(i, roles)| (Assignment::Team(i), roles))
+        };
+        if let Some((tactic, roles)) = choice {
             // В лог — первый бой команды (с `EXM_DEBUG_AI` — каждая смена тактики).
             let first = !std::mem::replace(&mut sh.team_state(team).fought, true);
             let retarget = vehicles.iter().find_map(|v| sh.roles.get(v)).is_none_or(|r| r.target != target);
@@ -719,7 +751,11 @@ pub fn adjust_roles(sh: &mut Shared, team: i32, target: i32) {
                 let names: Vec<&str> = roles.iter().map(|&r| sh.tactics.roles[r].name.as_str()).collect();
                 // Безымянные объекты (команды странников и их охрана) — по прототипу и номеру.
                 let name = |id: i32| sh.world.get(id).map_or(String::new(), |e| if e.name.is_empty() { format!("{} #{id}", e.prototype) } else { e.name.clone() });
-                println!("бой: команда {} против {} — тактика {}, роли {}", name(team), name(target), sh.tactics.tactics[tactic].name, names.join(", "));
+                let label = match tactic {
+                    Assignment::Team(i) => sh.tactics.tactics[i].name.as_str(),
+                    Assignment::AllowedRoles => "AllowedRoles",
+                };
+                println!("бой: команда {} против {} — тактика {}, роли {}", name(team), name(target), label, names.join(", "));
             }
             set_tactic(sh, team, Some(tactic));
             for (&v, r) in vehicles.iter().zip(roles) {

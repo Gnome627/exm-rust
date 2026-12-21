@@ -9,6 +9,7 @@
 
 use crate::formats::xml;
 use crate::game::Game;
+use crate::meridian::infection;
 use glam::{Vec2, Vec3};
 use std::path::Path;
 
@@ -17,12 +18,14 @@ use std::path::Path;
 pub struct Props {
     /// Во сколько раз дольше ждать следующую волну (`ZoneRespawnTimeOutIncreaseCoeff`).
     pub respawn_increase: f32,
+    pub shares: Option<infection::Shares>,
 }
 
 impl Props {
     pub fn load(path: &Path) -> Self {
-        let mut p = Props { respawn_increase: 1.0 };
+        let mut p = Props { respawn_increase: 1.0, shares: None };
         if let Ok(doc) = xml::load(path) {
+            p.shares = infection::Shares::read(&doc);
             if let Some(z) = doc.child("InfectionZones") {
                 p.respawn_increase = z.attr_f32("ZoneRespawnTimeOutIncreaseCoeff").unwrap_or(p.respawn_increase);
             }
@@ -38,6 +41,7 @@ pub struct Zone {
     pub drops: Vec<Vec2>,
     /// Прототип банды (`InfectionTeamPrototypeName`).
     pub team_proto: String,
+    pub limits: Option<infection::Limits>,
     pub min_dist: f32,
     pub critical: (f32, f32),
     pub blind: (f32, f32),
@@ -109,6 +113,7 @@ pub fn load(game: &Game, map_dir: &Path) -> Vec<Zone> {
                     polygon: points(o, "Polygon"),
                     drops: points(o, "DropOut"),
                     team_proto: o.attr("InfectionTeamPrototypeName").unwrap_or("").to_string(),
+                    limits: infection::Limits::read(o),
                     min_dist: num("MinDistToPlayer", 100.0),
                     critical: (num("CriticalTeamDist", 1_000_000.0), num("CriticalTeamTime", 0.0)),
                     blind: (num("BlindTeamDist", 1_000_000.0), num("BlindTeamTime", 0.0)),
@@ -230,6 +235,7 @@ mod tests {
             polygon: vec![Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0), Vec2::new(0.0, 100.0)],
             drops: Vec::new(),
             team_proto: String::new(),
+            limits: None,
             min_dist: 200.0,
             critical: (800.0, 5.0),
             blind: (200.0, 20.0),
@@ -258,7 +264,7 @@ mod tests {
         // Враги рядом сильнее половины игрока — волны нет.
         assert!(z.update(0.1, at, false, || (1000.0, 600.0)).is_none());
         assert!(matches!(z.update(0.1, at, false, weak_enemies), Some(Ask::DropOut { rest }) if rest == 900.0));
-        z.dropped(Props { respawn_increase: 1.5 });
+        z.dropped(Props { respawn_increase: 1.5, shares: None });
         assert!(z.update(35.0, at, true, weak_enemies).is_none());
         assert_eq!(z.runtime(), (30.0, 0.0, true));
         assert!(z.update(30.0, at, false, weak_enemies).is_none());

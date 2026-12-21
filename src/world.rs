@@ -347,6 +347,7 @@ pub struct World {
     pub intersection_radii: HashMap<String, f32>,
     /// Матрица решений прототипа (`DecisionMatrix`), если она есть.
     pub matrices: HashMap<String, String>,
+    pub allowed_roles: crate::meridian::roles::Allowed,
     /// Ломаная строя команды по умолчанию (`caravanFormation`) и строи, которые назначают прототипы
     /// команд (`<Formation Prototype="…">`), по имени прототипа команды в нижнем регистре.
     pub formation: Vec<glam::Vec2>,
@@ -646,6 +647,7 @@ impl World {
         w.affixes = Rc::new(crate::affix::Affixes::load(game, &w.items.resources));
         w.gadget_db = Rc::new(crate::gadgets::Db::load(game, &w.items.resources));
         w.matrices = game.prototype_names().filter_map(|n| Some((n.to_ascii_lowercase(), game.prototype_attr(n, "DecisionMatrix")?.to_string()))).collect();
+        w.allowed_roles = crate::meridian::roles::Allowed::load(game);
         let polyline = |name: &str| -> Option<Vec<glam::Vec2>> {
             game.prototype(name)
                 .and_then(|p| p.child("Polyline"))

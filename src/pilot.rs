@@ -19,6 +19,7 @@ const LOCAL_LOOK: f32 = 42.0;
 
 #[derive(Default)]
 pub struct Pilot {
+    ram_target: Option<rapier3d::prelude::RigidBodyHandle>,
     pub(crate) caravan_player: Option<rapier3d::prelude::RigidBodyHandle>,
     pub(crate) horn_until: u64,
     backing_for_player: bool,
@@ -334,7 +335,15 @@ impl Probe<'_> {
 }
 
 impl Pilot {
+    pub fn set_ram_target(&mut self, body: Option<rapier3d::prelude::RigidBodyHandle>) {
+        if self.ram_target != body {
+            self.reset();
+            self.ram_target = body;
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.ram_target = None;
         self.caravan_player = None;
         self.horn_until = 0;
         self.backing_for_player = false;
@@ -448,6 +457,9 @@ impl Pilot {
             }
             let refresh = preview && self.preview.is_none_or(|(at, dir, _)| tick.saturating_sub(at) >= PLAN_STEPS * 4 || dir.dot(aim) < 0.98);
             world.pilot_vehicles(car, pos, if refresh { near.max(reach) } else { near }, &mut self.vehicles);
+            if let Some(target) = self.ram_target {
+                self.vehicles.retain(|v| v.body != target);
+            }
             // №505. Проверяем исходный курс до уклонения, иначе встречный
             // игрок пропадает из коридора сразу после первого поворота руля.
             let player = self.caravan_player.and_then(|body| {

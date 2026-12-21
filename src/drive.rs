@@ -6760,6 +6760,14 @@ impl Drive {
             let mut sh = script.shared.borrow_mut();
             let tick = (self.clock / physics::STEP as f64).round() as u64;
             for (n, id) in self.entities.iter().enumerate().skip(1) {
+                let ram_target = id.and_then(|v| {
+                    let target = sh.roles.get(&v)?.ram_target()?;
+                    match sh.world.get(target)?.kind {
+                        Kind::Vehicle(Some(0)) => Some(self.player.car.body()),
+                        Kind::Vehicle(Some(i)) => Some(self.others.get(i - 1)?.car.body()),
+                        _ => None,
+                    }
+                });
                 let (Some(id), Some(unit)) = (*id, self.others.get_mut(n - 1)) else { continue };
                 let Some(e) = sh.world.get_mut(id) else { continue };
                 // Машину на внешнем пути ведёт путь (`MOVE_MOVING_ALONG_PATH`), а не место назначения: иначе один водитель
@@ -6787,7 +6795,7 @@ impl Drive {
                 }
                 let parent = e.parent;
                 let attacking = sh.fighters.get(&id).is_some_and(|f| f.attacking);
-                let bias = if attacking {
+                let bias = if attacking && ram_target.is_none() {
                     sh.team_of(id).and_then(|t| sh.teams.get(&t)).and_then(|t| t.steering.get(&id)).copied().unwrap_or_default()
                 } else {
                     Vec3::ZERO
@@ -6800,7 +6808,8 @@ impl Drive {
                     parent.and_then(|t| sh.teams.get(&t))
                         .and_then(|t| t.formation.column_speed(id)).map_or(cruise, |limit| cruise.min(limit))
                 };
-                let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
+                let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving && ram_target.is_none(), cruise };
+                unit.pilot.set_ram_target(ram_target);
                 let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
                 unit.pilot.caravan_player = (!attacking && !self.player.hidden && !self.player.dead
                     && parent.and_then(|p| sh.world.get(p)).is_some_and(|e| e.class == "CaravanTeam"))
@@ -7822,9 +7831,21 @@ impl Drive {
             let at = if fixed_split && n + 1 > fixed.len() / 2 { last } else { first };
             wave.push((proto.clone(), Vec::new(), Vec::new(), at));
         }
-        if let (Some(gen), Some(catalog)) = (game.prototype_attr(&zone.team_proto, "VehiclesGenerator"), self.catalog.as_ref()) {
+        let mut rest = rest;
+        let mut inline_team = None;
+        if let Some(catalog) = self.catalog.as_ref() {
             let items = shared.borrow().world.items.clone();
-            let made = catalog.generate(game, &items, gen, rest, &mut rand);
+            let made = if let Some(gen) = game.prototype_attr(&zone.team_proto, "VehiclesGenerator") {
+                catalog.generate(game, &items, gen, rest, &mut rand)
+            } else if let Some((team, g)) = self.zone_props.shares.zip(chain.first().copied())
+                .and_then(|(shares, team)| crate::meridian::infection::generator(team, shares, &mut rand).map(|g| (team, g)))
+            {
+                inline_team = Some(team);
+                rest = zone.limits.map_or(rest, |limits| limits.budget(rest));
+                catalog.generate_set(game, &items, &g, rest, &mut rand)
+            } else {
+                Vec::new()
+            };
             let split = made.len() > 2 && made.len() as f32 * 0.25 > rand.unit();
             let half = made.len() / 2;
             for (k, m) in made.into_iter().enumerate() {
@@ -7849,6 +7870,9 @@ impl Drive {
             e.pos = pos;
             let id = sh.world.add(e);
             sh.world.created.push(id);
+            if let Some(team) = inline_team {
+                crate::meridian::infection::equip(game, &mut sh, team, id, &refit);
+            }
             refit_basket(&mut sh.world, id, &refit);
             for ware in wares {
                 sh.world.repo_add_items(id, &ware, 1);

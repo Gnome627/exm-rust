@@ -101,10 +101,10 @@ struct Group {
 
 /// Описание генератора: из каких прототипов брать машины, сколько силы на них тратить и какие
 /// товары класть в кузов (`WaresPrototypes`).
-struct Description {
-    vehicles: Vec<String>,
-    part_of_schwarz: f32,
-    wares: Vec<String>,
+pub(crate) struct Description {
+    pub vehicles: Vec<String>,
+    pub part_of_schwarz: f32,
+    pub wares: Vec<String>,
 }
 
 /// Машина генератора: прототип, части по гнёздам, товары в кузове по порядку укладки.
@@ -130,13 +130,13 @@ impl Made {
     }
 }
 
-struct GeneratorProto {
-    count: Option<(u32, u32)>,
-    descriptions: Vec<Description>,
-    cabin: f32,
-    basket: f32,
-    guns: f32,
-    wares: f32,
+pub(crate) struct GeneratorProto {
+    pub size: u32,
+    pub descriptions: Vec<Description>,
+    pub cabin: f32,
+    pub basket: f32,
+    pub guns: f32,
+    pub wares: f32,
 }
 
 /// Каталог частей (`VehiclesGeneratorInfoCache`): группы машин и орудия по типам ресурсов.
@@ -295,16 +295,16 @@ impl Catalog {
         Catalog { groups, guns, wares }
     }
 
-    fn generator(game: &Game, name: &str) -> Option<GeneratorProto> {
-        let p = game.prototype(name)?;
-        let count = p.attr("DesiredCount").and_then(|c| {
-            let mut it = c.split('-').map(|t| t.trim().parse::<u32>().ok());
-            let low = it.next().flatten()?;
-            let high = it.next().flatten().unwrap_or(low).max(low);
-            Some((low, high))
-        });
+    pub(crate) fn desired_count(p: &xml::Element, rand: &mut Rand) -> Option<u32> {
+        let mut it = p.attr("DesiredCount")?.split('-').map(|t| t.trim().parse::<u32>().ok());
+        let low = it.next().flatten()?;
+        let high = it.next().flatten().unwrap_or(low).max(low);
+        Some(low + rand.next() % (high - low).checked_add(1)?)
+    }
+
+    fn generator(p: &xml::Element, rand: &mut Rand) -> Option<GeneratorProto> {
         let num = |a: &str, d: f32| p.attr_f32(a).unwrap_or(d);
-        let descriptions = p
+        let descriptions: Vec<_> = p
             .children_named("Description")
             .map(|d| Description {
                 vehicles: d.attr("VehiclesPrototypes").unwrap_or("").split(|c: char| "(), ;\t".contains(c)).filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -313,21 +313,20 @@ impl Catalog {
             })
             .filter(|d| !d.vehicles.is_empty())
             .collect();
-        Some(GeneratorProto { count, descriptions, cabin: num("partOfSchwartzForCabin", 0.25), basket: num("partOfSchwartzForBasket", 0.25), guns: num("partOfSchwartzForGuns", 0.5), wares: num("partOfSchwartzForWares", 0.0) })
+        let default_size = descriptions.first()?.vehicles.len() as u32;
+        let size = Self::desired_count(p, rand).unwrap_or(default_size);
+        Some(GeneratorProto { size, descriptions, cabin: num("partOfSchwartzForCabin", 0.25), basket: num("partOfSchwartzForBasket", 0.25), guns: num("partOfSchwartzForGuns", 0.5), wares: num("partOfSchwartzForWares", 0.0) })
     }
 
-    /// Машины генератора `name` на силу `rest` (`VehiclesGeneratorPrototypeInfo::Generate`):
-    /// прототип, части по гнёздам и товары каждой.
     pub fn generate(&self, game: &Game, items: &Catalog2, name: &str, rest: f32, rand: &mut Rand) -> Vec<Made> {
-        let Some(g) = Self::generator(game, name) else { return Vec::new() };
-        if g.descriptions.is_empty() {
-            return Vec::new();
-        }
-        let size = match g.count {
-            None => g.descriptions[0].vehicles.len() as u32,
-            Some((low, high)) => low + rand.next() % (high - low + 1),
-        };
-        let picks: Vec<Vec<usize>> = g.descriptions.iter().map(|d| (0..size).map(|_| rand.next() as usize % d.vehicles.len()).collect()).collect();
+        let Some(g) = game.prototype(name).and_then(|p| Self::generator(p, rand)) else { return Vec::new() };
+        self.generate_set(game, items, &g, rest, rand)
+    }
+
+    /// Машины генератора на силу `rest` (`VehiclesGeneratorPrototypeInfo::Generate`):
+    /// прототип, части по гнёздам и товары каждой.
+    pub(crate) fn generate_set(&self, game: &Game, items: &Catalog2, g: &GeneratorProto, rest: f32, rand: &mut Rand) -> Vec<Made> {
+        let picks: Vec<Vec<usize>> = g.descriptions.iter().map(|d| (0..g.size).map(|_| rand.next() as usize % d.vehicles.len()).collect()).collect();
         let mut best: Option<(f32, Vec<Made>)> = None;
         for (d, pick) in g.descriptions.iter().zip(picks) {
             let mut set = Vec::new();
@@ -337,7 +336,7 @@ impl Catalog {
                 let mut parts = default_parts(game, &proto);
                 let mut wares = Vec::new();
                 if d.part_of_schwarz > 0.0 && rest > 0.0 {
-                    wares = self.tune(game, items, &g, d, &proto, &mut parts, rest * d.part_of_schwarz, rand);
+                    wares = self.tune(game, items, g, d, &proto, &mut parts, rest * d.part_of_schwarz, rand);
                 }
                 sum += schwarz(game, &slots(game, &proto), &parts);
                 set.push(Made { proto, parts, wares });
@@ -541,6 +540,20 @@ impl Wanderers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_generator_keeps_description_shares_and_default_size() {
+        let p = xml::parse(r#"<Prototype Class="VehiclesGenerator">
+            <Description VehiclesPrototypes="A B" PartOfSchwartz="0.4"/>
+            <Description VehiclesPrototypes="C" PartOfSchwartz="0.8"/>
+        </Prototype>"#).unwrap();
+        let mut rand = Rand::new(7);
+        let g = Catalog::generator(&p, &mut rand).unwrap();
+        assert_eq!(g.size, 2);
+        assert_eq!(g.descriptions[0].part_of_schwarz, 0.4);
+        assert_eq!(g.descriptions[1].part_of_schwarz, 0.8);
+        assert_eq!(rand.next(), Rand::new(7).next());
+    }
 
     /// №342 (#123): кабина без точки `LP_SML01` (`molokovozCab01`, у неё `LoadPoints` нет) — орудие умолчания прототипа
     /// в гнезде кабины снимается (`_ValidateVehicleParts`), орудие кузова остаётся.
