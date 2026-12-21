@@ -522,8 +522,9 @@ pub fn paint(ui: &Ui, rows: &[Row], mouse: (f32, f32), cursor_h: f32, out: &mut 
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn compound_tooltip_uses_modified_reload() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut world = crate::world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let gun = world.create("hailSideGun");
         crate::affix::set(&mut world, gun, crate::affix::RECHARGING_TIME, 2.75);
@@ -534,8 +535,9 @@ mod tests {
     use crate::world::Counter;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn rocket_tooltip_shows_blast_damage() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
         let parts = HashMap::new();
@@ -550,8 +552,9 @@ mod tests {
     /// №238: у изношенного пулемёта урон, темп, точность ниже, перезарядка дольше — числа × k (k = 0,75 при половине
     /// прочности) и красным; у целого — прежние строки без цвета.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn worn_gun_rows_are_lower_and_red() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
         let parts = HashMap::new();
@@ -584,8 +587,9 @@ mod tests {
     /// Прилавок орудий Южного: у орудия с аффиксом имя — приставка в форме прототипа и имя, цена —
     /// почём город продаёт; у гаджета — описание и тип.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn south_counter_info() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);

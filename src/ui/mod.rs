@@ -1768,8 +1768,9 @@ mod animation_tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn reopening_restores_nested_child_that_already_finished_hiding() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ui = Ui::new(&game, "r1m1", 1024.0, 768.0);
         let root = ui.root;
         let panel = ui.clone_under(root, "Wnd", root);

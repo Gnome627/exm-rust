@@ -821,8 +821,9 @@ mod tests {
     /// Южный (`TheTown`) на `r1m1`: дрова вывозит, картошку ввозит; товары — по номерам
     /// прототипов, картошка первой.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn south_town_shop() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);
@@ -844,8 +845,9 @@ mod tests {
     /// Гнездо спецоружия без `lpName` требует у кузова точку `NO_LP`: на Жуке с `bugCargo01` мины
     /// не встают (значок «не подходит»), с `bugCargo02` — встают; на Круизёре гнезда нет вовсе.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn special_weapon_needs_basket_no_lp() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);
@@ -865,8 +867,9 @@ mod tests {
     /// 15 предметов, гаджеты — после орудий (сортировка по типу ресурса); на части орудий —
     /// аффиксы `townaffixGenerator`, и цена у них своя.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn south_town_guns() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);

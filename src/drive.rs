@@ -13320,8 +13320,9 @@ mod reload_gadget_tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cooling_reaches_both_compound_guns_in_combat_spec() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut w = world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let v = w.player_vehicle().unwrap();
         for (slot, proto) in generator::default_parts(&game, "Ural01") {
@@ -13345,8 +13346,9 @@ mod reload_gadget_tests {
     /// Шторм (темп 20 в минуту — 3 с, обойма 1, перезарядка 3 с) с гаджетом на −20% перезарядки стреляет раз в 2,4 с,
     /// а не по темпу (решение пользователя 04.11.2026); без гаджета — как прежде, раз в 3 с.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn first_shot_after_reload_ignores_firing_rate() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
         let storm = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap_or_else(|| panic!("{:?}", spec.guns.iter().map(|g| (&g.slot, &g.prototype)).collect::<Vec<_>>()));
         assert_eq!((storm.charge_size, storm.firing_rate, storm.recharging_time), (1, 20.0, 3.0));
@@ -13375,8 +13377,9 @@ mod reload_gadget_tests {
     /// №253: при зажатом огне Шторм кончает перезарядку и начинает новую в одном шаге — число перезаряжающихся орудий
     /// не растёт, но каждая новая перезарядка отмечена (`recharge_began`) и звук `S_RECHARGE_WEAPON` просится.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn held_fire_marks_every_reload() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
         let mut g = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap().clone();
         g.recharging_time = 2.4;
@@ -13398,8 +13401,9 @@ mod reload_gadget_tests {
     /// №238: изношенное орудие (k = 0,75 при половине прочности) стреляет реже и перезаряжается дольше. Шторм: у
     /// целого — раз в 3 с, у изношенного — раз в 4 с; пулемёт без перезарядки в обойме — промежуток 60/(темп·k).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn worn_gun_fires_slower_and_reloads_longer() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let k = crate::gunwear::factor(50.0, 100.0);
         assert_eq!(k, 0.75);
         let gaps = |proto: &str, wear: f32| {
@@ -13426,8 +13430,9 @@ mod reload_gadget_tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn lua_gun_state_controls_fire_and_reload_timer() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "hornet01".into())]).unwrap();
         let spec = spec.guns.iter().find(|g| g.prototype == "hornet01").unwrap();
         let mut g = Gun::new(spec, 0, 0);

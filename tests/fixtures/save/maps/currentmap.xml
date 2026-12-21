@@ -1,0 +1,5 @@
+<General MapName="Valley">
+  <DynamicScene><Object Name="Truck"/></DynamicScene>
+  <QuestManager><quest Name="Delivery"/></QuestManager>
+  <Application><Player DesiredDistance="24.5"/></Application>
+</General>

@@ -91,8 +91,9 @@ mod tests {
     /// Машина на ровной земле, над ней — свод (плита), рядом — стена: корпус в покое не держится землёй, держится
     /// стеной и обломком; опора лучом с высоты машины — земля под сводом, а не его крыша (№272).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn unstuck_sees_walls_and_debris_but_not_roofs_or_floor() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);

@@ -4500,6 +4500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cheats_use_computer_name_and_keep_anticheat() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4519,6 +4520,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_timescales_and_properties() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4554,6 +4556,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_trigger_events_and_repository() {
         let (_, script) = r1m1();
         let trigger = script.shared.borrow().triggers[0].entity;
@@ -4588,6 +4591,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gun_natives_change_runtime_not_pool_capacity() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4615,6 +4619,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_original_export_catalog_has_class_handlers() {
         use mlua::ObjectLike;
         let (_, script) = r1m1();
@@ -4655,6 +4660,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_math_values_match_original_operations() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4687,6 +4693,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_factory_instances_and_property_catalog() {
         let (_, script) = r1m1();
         let before = script.shared.borrow().radar.nav_points;
@@ -4722,6 +4729,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_scene_nodes_and_ai_parts() {
         let (_, script) = r1m1();
         let model = script.shared.borrow().graph.models.iter().filter(|(_, c)| *c == "SgGameUnitNode").map(|(m, _)| m.clone()).min().unwrap();
@@ -4745,6 +4753,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_submarine_moves_opens_and_boards() {
         let (game, script) = r1m1();
         let id = {
@@ -4777,6 +4786,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_factory_and_town_caravan() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4800,6 +4810,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_body_velocities_roundtrip() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4816,6 +4827,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_vehicle_controls_and_visibility() {
         let (_, script) = r1m1();
         script.lua.load(r#"
@@ -4845,6 +4857,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn legacy_profile_natives_preserve_original_types_and_persist() {
         let (_, script) = r1m1();
         let temp = std::env::temp_dir().join(format!("exm179-legacy-profile-{}", std::process::id()));
@@ -4873,6 +4886,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn native_impulses_load_bind_unbind_and_save() {
         let (_, script) = r1m1();
         let temp = std::env::temp_dir().join(format!("exm179-bindings-{}", std::process::id()));
@@ -4909,7 +4923,7 @@ mod tests {
     use crate::game::Game;
 
     fn r1m1() -> (Game, Script) {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let world = World::load(&game, &dir, "r1m1", 4096.0);
         let script = Script::new(&game.root, world, &dir).expect("скрипты");
@@ -4919,6 +4933,7 @@ mod tests {
     /// Настоящие скрипты r4m1: выезд из Кефа создаёт нефтевоз, конец пути запускает ролик,
     /// его завершение пересаживает игрока; второй ролик возвращает личную машину.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn kef_oil_vehicle_roundtrip() {
         let (game, mut script) = r1m1();
         let passed = script.leave_map("r4m1").unwrap();
@@ -4992,6 +5007,7 @@ mod tests {
     /// #79: машина на кромке выезда, «Да», на шаг выехала и вернулась — локация замечает въезд раз в 0,3–0,7 с, как
     /// `Location::Update`, и второго «Покинуть локацию?» на затемнении нет.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn exit_question_is_not_repeated_by_edge_flicker() {
         let (_game, mut script) = r1m1();
         let mut inside = HashSet::new();
@@ -5028,6 +5044,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn trailer_does_not_reopen_passage_after_answer() {
         for answer in [1, 0] {
             let (_, mut script) = r1m1();
@@ -5067,6 +5084,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn race_false_start_returns_personal_vehicle() {
         let (_game, mut script, mut inside, old) = race();
         script.exec("GetPlayerVehicle():SetPosition(getPos('RaceStart8_loc') + CVector(0,3,0))");
@@ -5083,6 +5101,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn race_opponents_continue_and_trigger_list_is_cleared() {
         let (_game, mut script, mut inside, _) = race();
         script.exec("TDeactivate('trFalseStar'); TDeactivate('trRaceTimer'); TActivate('trFormulaMoving'); \
@@ -5100,6 +5119,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn race_two_laps_finish_and_return_personal_vehicle() {
         let (_game, mut script, mut inside, old) = race();
         script.exec("TDeactivate('trFalseStar'); TDeactivate('trRaceTimer')");
@@ -5185,6 +5205,7 @@ mod tests {
     /// Имена объектов — с учётом регистра (`ObjContainer::m_nameToIdMap`): триггер `BOTANIK` и человек `Botanik`
     /// на r1m1 — разные объекты, `TActivate("BOTANIK")` включает триггер (на r1m2 так не брался квест Жонса).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn names_are_case_sensitive() {
         let (_game, script) = r1m1();
         let sh = script.shared.borrow();
@@ -5198,6 +5219,7 @@ mod tests {
     /// `Team:GetVehicle(i)` — машина команды по номеру, за концом — nil, `GetNumVehicles` — их число; сразу после
     /// `TeamCreate`, в том же скрипте (катсцена святилища r3m1 переносит так роботов).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn team_get_vehicle_is_team_member() {
         let (_game, script) = r1m1();
         script.exec("local t = TeamCreate(\"TestTeam\",1002,CVector(3080,300,1460),{\"Sml301\",\"Sml301\"},nil,1) \
@@ -5211,6 +5233,7 @@ mod tests {
 
     /// Концовка у тарелки r4m2: после второй катсцены сообщение 8901 ждёт ответа, затем скрипт просит Game Over.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn r4m2_ending_message_then_death_menu() {
         let (game, mut script) = r1m1();
         let passed = script.leave_map("r4m2").unwrap();
@@ -5238,6 +5261,7 @@ mod tests {
     /// Окно сообщения в триггере (`SpawnMessageBox` → `MsgManager:ShowMsgBox`): сопрограмма уступает,
     /// интерфейс получает строку 8801 с двумя кнопками, ответ продолжает триггер с номером кнопки.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn msgbox_waits_in_trigger() {
         let (_game, mut script) = r1m1();
         script.exec("function triggerTestAsk(trigger) __answered = SpawnMessageBox(\"8801\") end");
@@ -5260,6 +5284,7 @@ mod tests {
     /// (не убран), поиск обязан находить его, как контейнер оригинала, — иначе ошибка скрипта убивает
     /// триггер навсегда (`m_bScriptPresent = false`) и окно переезда больше не появляется.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn oracle_exit_survives_dead_bar_customer() {
         let (game, mut script) = r1m1();
         let passed = script.leave_map("r3m1").unwrap();
@@ -5297,6 +5322,7 @@ mod tests {
     /// Пропавший из сейва человек возвращается сценой карты (#61): в оригинале люди бессмертны, их
     /// пропажа — только от своей ошибки; без человека скрипт, который его ищет, умирает навсегда.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn missing_bar_customer_is_healed_from_scene() {
         let (game, mut script) = r1m1();
         let passed = script.leave_map("r3m1").unwrap();
@@ -5321,6 +5347,7 @@ mod tests {
     /// #99: правка гаджета охлаждения на орудии не «запекается» при переезде — после переезда снятое в кузов орудие
     /// возвращается к перезарядке прототипа.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gadget_reload_survives_passage() {
         use crate::affix::RECHARGING_TIME;
         let (game, mut script) = r1m1();
@@ -5411,6 +5438,7 @@ mod tests {
     /// грузом и деньгами; игрок сцены r1m2 уходит; идущее поручение города забыто; квест с картами
     /// `r1m2` проваливается при отъезде на r1m1; r1m1 возвращается такой, какой её оставили.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn passage_round_trip() {
         let (game, mut script) = r1m1();
         let (player, car, item, dynamic) = {
@@ -5428,6 +5456,7 @@ mod tests {
             (player, car, item, q)
         };
         let n1 = script.shared.borrow().world.entities.len();
+        let triggers_before: Vec<_> = script.shared.borrow().triggers.iter().map(|t| t.name.clone()).collect();
         script.exec("TakeQuest(\"BuyKollizey_Quest\")");
         assert!(quest(&script, "BuyKollizey_Quest").taken);
         let marked = {
@@ -5473,7 +5502,7 @@ mod tests {
         script.apply_saved_triggers();
         crate::level::set_scene(&dir1, None);
         let sh = script.shared.borrow();
-        assert_eq!(sh.triggers.len(), 131, "триггеры r1m1");
+        assert!(sh.triggers.iter().map(|t| &t.name).eq(&triggers_before), "состав и порядок триггеров после возврата");
         assert_eq!(sh.triggers.iter().find(|t| t.name == marked).map(|t| t.count), Some(5), "ход триггера сохранён");
         assert!(script.visited_scenes().iter().any(|(m, _)| *m == "r1m2"));
     }

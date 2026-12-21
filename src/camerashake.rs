@@ -89,8 +89,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn blast_shake_uses_game_data_distance_and_frame_time() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut shake = Shake::load(&game);
         assert_eq!((shake.radius_coeff, shake.duration_coeff, shake.max_damage), (1.0, 0.5, 50.0));
         let mut camera = Camera::new(Vec3::new(5.0, 0.0, 0.0), 25.0, -10.0);

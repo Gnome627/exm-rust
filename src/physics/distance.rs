@@ -14,8 +14,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_stops_at_fence_without_climbing_onto_it() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
@@ -37,8 +38,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_drives_brakes_and_returns_with_wheels() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game,"Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0;64*64] };
         let mut p = Physics::new(&terrain);
@@ -76,8 +78,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_uses_water_surface_for_ground_placement() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0;64*64] };
         let mut p = Physics::new(&terrain);
         p.water_surface = Some(crate::level::Water { side: 16, levels: vec![(5.0/crate::level::WATER_STEP).round() as u16;16*16] });
@@ -89,8 +92,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_stays_on_deck_under_roof() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
@@ -114,8 +118,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_follows_pilot_turn() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 128, heights: vec![0.0; 128 * 128] };
         level.water.levels.fill(0);
@@ -135,8 +140,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_holds_requested_cruise_on_a_clear_straight() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 256, heights: vec![0.0; 256 * 256] };
         level.water.levels.fill(0);
@@ -161,8 +167,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_vehicle_steers_right_in_the_direction_of_travel() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Traktor01").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         for throttle in [1.0, -1.0] {
@@ -181,8 +188,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn point_tractor_keeps_trailer_and_restores_entire_family() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let terrain = Terrain { n: 128, heights: vec![0.0;128*128] };
         let mut p = Physics::new(&terrain);
         let mut tractor = p.add_car(&crate::vehicle::build(&game,"Molokovoz01").unwrap(),Vec3::new(200.0,2.0,200.0),Quat::IDENTITY);

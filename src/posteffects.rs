@@ -993,8 +993,9 @@ mod tests {
     /// Ночь → день переходом — сепия кадра на полпути через половину срока, переменная сразу дневная, удар не
     /// гаснет (без `Reload`), после срока кадр ровно дневной.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn weather_glide_blends_frame() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let mut pe = PostEffects::load(&root);
         pe.set_clock(0);
         for a in weather("wNight_r1m1") {
@@ -1015,8 +1016,9 @@ mod tests {
 
     /// Смена суток на весь цикл (issue #72): переход идёт по доле часов (`GlideAt`), а не по времени, и сам не кончается.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn weather_glide_at_follows_clock() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let mut pe = PostEffects::load(&root);
         pe.set_clock(0);
         for a in weather("wNight_r1m1") {
@@ -1038,8 +1040,9 @@ mod tests {
 
     /// №54: от выключенных блума и сепии к восходу r3m2. Настройки берутся у восхода, растёт доля эффекта.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn weather_glide_from_off_pass() {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let mut pe = PostEffects::load(&root);
         pe.set_clock(0);
         pe.ask(&Ask::Reload);
@@ -1114,11 +1117,9 @@ mod tests {
     /// после затишья все переменные возвращаются к началу, ничего не идёт и никто ничего не держит. Раньше один флаг
     /// сохранения на переменную: удар без обидчика поверх пробития оставлял двоение навсегда.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn overlapping_damage_always_settles() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        if !root.join("data/PostEffects.xml").exists() {
-            return;
-        }
+        let root = crate::test_snapshot();
         const SEQS: [&str; 6] = ["DamageStatic", "DamageWater", "DamageIntegrated", "DamagePiercing", "DamageBlast", "DamageEnergy"];
         let mut p = PostEffects::load(&root);
         let mut clean = PostEffects::load(&root);
@@ -1169,11 +1170,9 @@ mod tests {
 
     /// Файл игры читается целиком: все последовательности находят свои модели.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn game_file_loads() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        if !root.join("data/PostEffects.xml").exists() {
-            return;
-        }
+        let root = crate::test_snapshot();
         let mut p = PostEffects::load(&root);
         assert!(p.sequences.len() > 90, "последовательностей {}", p.sequences.len());
         assert!(p.ask(&Ask::Add("Dead".into(), 0.0)));
@@ -1189,11 +1188,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn death_screen_keeps_film_without_rolling_or_white_mask() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        if !root.join("data/PostEffects.xml").exists() {
-            return;
-        }
+        let root = crate::test_snapshot();
         let mut post = PostEffects::load(&root);
         assert!(post.ask(&Ask::Add("Dead".into(), 0.0)));
         for now in (16..60_000).step_by(16) {

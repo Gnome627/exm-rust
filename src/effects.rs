@@ -252,8 +252,9 @@ mod tests {
 
     /// Выстрел орудия: звук на `LP_FIRE01` действия `MOVE1`; смена на `STAND1` гасит его, повтор — перезапуск.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gun_fire_effects() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let lib = Library::load(&game);
         let fire = lib.prefab("ET_PS_BUMBLEBEE_FIRE").expect("эффект");
         assert_eq!(fire.sounds(0).len(), 1);

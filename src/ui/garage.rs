@@ -1378,8 +1378,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn town_ui_disabled_skin_arrows_consume_clicks_before_vehicle() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
         let root = ui.root;
         let mut g = GarageView::new(&game, &mut ui, root).unwrap();
@@ -1407,8 +1408,9 @@ mod tests {
     /// #110: строки перезарядки бортовых орудий и спецоружия (прототипы `hailSideGun`, `engineOilPusher` с заглавной
     /// внутри) — полным именем из `model_names.xml`, как `GetPrototypeFullName`, а не именем прототипа.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn recharge_rows_use_full_names_for_mixed_case_prototypes() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut world = World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
         for proto in ["hailSideGun", "mrakSideGun", "engineOilPusher", "nailsPusher", "minePusher", "hornet01"] {

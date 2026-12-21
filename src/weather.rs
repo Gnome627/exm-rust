@@ -1115,8 +1115,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_steps_and_sun() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1139,8 +1140,9 @@ mod tests {
 
     /// ночь → восход плавно — цвета, солнце и звёзды на полпути на половине `FADE_SECONDS`, потом ровно новые.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_fades() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1189,8 +1191,9 @@ mod tests {
     /// Смена на весь цикл (issue #72): опоры — середины периодов, вид идёт по часам без скачков (и через границы
     /// периодов, и через полночь), в периоде преобладает его время суток; выключение — переходом от видимого.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_spans_whole_cycle() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1263,8 +1266,9 @@ mod tests {
     /// Смена погоды (№279): вид не скачет ни в плавной смене, ни на весь цикл, дождь разгорается и стихает долей
     /// перехода, `roll` выбирает только другую погоду.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn weather_change_is_smooth() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1358,8 +1362,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn snow_keeps_particles_without_rain_or_puddles() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
         let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).unwrap();
@@ -1384,8 +1389,9 @@ mod tests {
     /// Лужи (№319): мокрость с начала карты — по погоде, под дождём набирается за `WET_SECONDS`, без него сохнет за
     /// `DRY_SECONDS`, загрузка сейва ставит её по погоде сейва.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn wetness_grows_in_rain_and_dries_after() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };

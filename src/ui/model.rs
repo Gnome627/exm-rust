@@ -660,8 +660,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn special_weapon_previews_load_real_models() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         register(&game);
         for prototype in ["minePusher", "minePusher_1", "minePusher_2", "Smoke", "engineOilPusher", "someTurboAccelerationPusher"] {
             let mut view = ModelWnd::new(0, Framing::Item, ITEM_HAND_VELOCITY, false, 0xffffffff);

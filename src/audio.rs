@@ -639,8 +639,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn credits_restore_main_menu_script_music() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut a = Audio::new(&game, &Settings::load(&game));
         a.sound = Sound::with_test_mixer(&game);
         a.level_started(vec![], true);
@@ -662,8 +663,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn attached_sound_follows_parent_until_detached_or_finished() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut audio = Audio::new(&game, &Settings::load(&game));
         for key in 1..=3 {
             audio.nodes.insert(key, FxNode { effect: String::new(), srcs: Vec::new(), at: Vec3::ZERO, freq: 1.0, freeing: false, ttl: None, parent: None });
@@ -688,8 +690,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn recharge_restarts_unfinished_sound() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut a = Audio::new(&game, &Settings::load(&game));
         a.sound = Sound::with_test_mixer(&game);
         a.recharge();
@@ -704,8 +707,9 @@ mod tests {
     /// Окна, едущие разом, не складывают свои звуки движения: десять просьб одной петли — один голос; он звучит, пока
     /// его держит хоть одно окно. Разовые щелчки подряд (позже `UI_SAME_SOUND`) звучат каждый.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn same_ui_sounds_do_not_stack() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut a = Audio::new(&game, &Settings::load(&game));
         a.sound = Sound::with_test_mixer(&game);
         let moves: Vec<UiSound> = (1..=10).map(|key| UiSound::Control { key, name: "CONTROL_SOUND_ANIMATION_MOVE_DEFAULT".into(), looped: None }).collect();

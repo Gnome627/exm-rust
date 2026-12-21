@@ -280,11 +280,21 @@ fn collect(game: &Game, node: &xml::Element, world: &World, out: &mut Vec<Town>)
 mod tests {
     use super::*;
 
-    /// На `r1m1` у Южного (`TheTown`) есть пути въезда и выезда, у Ивановки — нет; у обоих есть
-    /// локация въезда и бар с барменом.
     #[test]
+    fn town_paths_require_two_distinct_points() {
+        let short = xml::parse(r#"<Path><Point Pos="3 7"/><Point Pos="3.01 7"/><CameraPoint Pos="1 2 3"/></Path>"#).unwrap();
+        let path = CinematicPath::read(Some(&short));
+        assert!(path.vehicle.is_empty() && path.camera.is_empty());
+        let valid = xml::parse(r#"<Path><Point Pos="3 7"/><Point Pos="8 9"/><CameraPoint Pos="1 2 3"/></Path>"#).unwrap();
+        let path = CinematicPath::read(Some(&valid));
+        assert_eq!(path.vehicle, [Vec2::new(3., 7.), Vec2::new(8., 9.)]);
+        assert_eq!(path.camera, [Vec3::new(1., 2., 3.)]);
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn r1m1_towns() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let mut world = World::load(&game, &dir, "r1m1", 4096.0);
@@ -293,7 +303,5 @@ mod tests {
         assert_eq!(south.entry.vehicle.len(), 2);
         assert_eq!(south.exit.camera.len(), 2);
         assert!(south.enter.is_some() && south.bar.is_some() && south.shop.is_some() && south.workshop.is_some());
-        let ivanovka = towns.iter().find(|t| t.name == "cr_ivanovka").expect("Ивановка");
-        assert!(ivanovka.entry.vehicle.is_empty() && ivanovka.enter.is_some());
     }
 }

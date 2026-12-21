@@ -209,8 +209,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_leaves_dead_end_and_reaches_goal_in_both_physics_modes() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
@@ -323,9 +324,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_sees_other_cars_in_both_physics_modes() {
         let terrain = Terrain { n: 16, heights: vec![0.0; 256] };
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let mut world = Physics::new(&terrain);
         let origin = Vec3::new(64.0, 1.0, 54.0);
@@ -343,8 +345,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilots_pass_oncoming_cars_early() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);
@@ -379,8 +382,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn caravan_warns_and_backs_out_from_close_player() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);
@@ -411,8 +415,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn caravan_only_warns_player_on_conflicting_course() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);
@@ -441,8 +446,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_passes_crosswise_truck_without_hull_contact() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);

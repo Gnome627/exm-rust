@@ -1,0 +1,8 @@
+<QuestInfoResource>
+  <QuestInfo questName="Delivery" isMainQuest="true">
+    <Map name="Valley" targetObjName="Station"/>
+    <Map name="Valley" targetObjName="Duplicate"/>
+  </QuestInfo>
+  <QuestInfo questName="Delivery" isMainQuest="false"/>
+  <QuestInfo questName="Survey"><Map name="Valley" coordinate="4 5 6"/></QuestInfo>
+</QuestInfoResource>
