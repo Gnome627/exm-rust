@@ -802,7 +802,8 @@ impl Level {
 
         let weather = keys.get("WEATHERTYPE").cloned().unwrap_or_default();
         let detail = file("WEATHERDETAIL", "weatherdetail.xml");
-        let lightmap = weather_detail(&detail, &weather, "day", "LightmapTexture").map(|f| dir.join(f)).filter(|p| p.is_file());
+        let lm_file = weather_detail(&detail, &weather, "day", "LightmapTexture");
+        let lightmap = crate::weather::lightmap_path(&dir, lm_file.as_deref().unwrap_or(""), &weather, "day");
         let clouds = weather_detail(&detail, &weather, "day", "CloudsTexture")
             .map(|f| game.root.join("data/weathertexs").join(f))
             .filter(|p| p.is_file());

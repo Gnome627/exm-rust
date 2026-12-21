@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{cloudshadow, loader, vclouds};
 use crate::formats::dds;
+use crate::meridian::lightmap;
 
 /// Прочитанная текстура погоды; у неба — и обе карты облаков (`cloud_map`: объёмные и плотность теней).
 pub struct Prepared {
@@ -20,24 +21,37 @@ pub struct Prepared {
 
 #[derive(Default)]
 pub struct WeatherTextures {
+    maps: Option<lightmap::Maps>,
     ready: Arc<Mutex<HashMap<PathBuf, Arc<Prepared>>>>,
     asked: bool,
 }
 
 impl WeatherTextures {
+    pub fn new(level: &crate::level::Level) -> anyhow::Result<Self> {
+        Ok(Self { maps: lightmap::Maps::new(level)?, ..Self::default() })
+    }
+
+    pub fn load(&self, path: &Path) -> anyhow::Result<dds::Texture> {
+        lightmap::load(self.maps.as_ref(), path)
+    }
+
     /// Прочитать заранее (раз на карту): `(путь, небо ли)`.
-    pub fn prepare(&mut self, files: Vec<(PathBuf, bool)>) {
+    pub fn prepare(&mut self, files: Vec<(PathBuf, bool)>, weather: &crate::weather::Weather) {
         if std::mem::replace(&mut self.asked, true) {
             return;
         }
         let ready = self.ready.clone();
+        if let Some(maps) = &mut self.maps {
+            maps.add_weather(weather);
+        }
+        let maps = self.maps.clone();
         loader::spawn(move || {
             let mut seen = std::collections::HashSet::new();
             for (path, sky) in files {
                 if !seen.insert(path.clone()) {
                     continue;
                 }
-                let Ok(tex) = dds::load(&path) else { continue };
+                let Ok(tex) = lightmap::load(maps.as_ref(), &path) else { continue };
                 let (clouds, density) = if sky { (Some(vclouds::analyze(&tex)), Some(cloudshadow::density(&tex))) } else { (None, None) };
                 ready.lock().unwrap().insert(path, Arc::new(Prepared { tex: Arc::new(tex), clouds, density }));
             }

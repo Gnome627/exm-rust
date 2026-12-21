@@ -1971,7 +1971,8 @@ impl Renderer {
             failed_models: Vec::new(),
         };
         let white = upload_texture(&device, &queue, &dds::Texture::from_rgba(1, 1, vec![255; 4]));
-        let lightmap = match level.lightmap.as_deref().map(dds::load) {
+        let weather_tex = weathertex::WeatherTextures::new(level)?;
+        let lightmap = match level.lightmap.as_deref().map(|p| weather_tex.load(p)) {
             Some(Ok(tex)) => upload_texture(&device, &queue, &tex),
             Some(Err(e)) => {
                 eprintln!("лайтмап: {e:#}");
@@ -2383,7 +2384,7 @@ impl Renderer {
             clouds_view,
             cloud_maps,
             cloud_cache,
-            weather_tex: Default::default(),
+            weather_tex,
             stars_path: None,
             stars_view: None,
             vclouds,
@@ -2725,15 +2726,15 @@ impl Renderer {
     }
 
     /// Текстуры погод карты — читать и разбирать заранее, в потоке чтения (№330, `weathertex.rs`): `(путь, небо ли)`.
-    pub fn prepare_weather(&mut self, files: Vec<(std::path::PathBuf, bool)>) {
-        self.weather_tex.prepare(files);
+    pub fn prepare_weather(&mut self, files: Vec<(std::path::PathBuf, bool)>, weather: &crate::weather::Weather) {
+        self.weather_tex.prepare(files, weather);
     }
 
     /// Текстура погоды: готовая заранее ([`Renderer::prepare_weather`]) или с диска.
     fn weather_texture(&self, path: &std::path::Path) -> anyhow::Result<(std::sync::Arc<dds::Texture>, Option<std::sync::Arc<weathertex::Prepared>>)> {
         match self.weather_tex.get(path) {
             Some(p) => Ok((p.tex.clone(), Some(p))),
-            None => Ok((std::sync::Arc::new(dds::load(path)?), None)),
+            None => Ok((std::sync::Arc::new(self.weather_tex.load(path)?), None)),
         }
     }
 

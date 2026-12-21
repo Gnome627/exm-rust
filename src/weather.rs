@@ -34,7 +34,7 @@ pub const SUNRISE: usize = 0;
 pub const DAY: usize = 1;
 pub const SUNSET: usize = 2;
 pub const NIGHT: usize = 3;
-const TYPES: [&str; 4] = ["sunrise", "day", "sunset", "night"];
+pub(crate) const TYPES: [&str; 4] = ["sunrise", "day", "sunset", "night"];
 
 /// Цвета погоды (`ColorItems`).
 pub const SKY: usize = 0;
@@ -45,6 +45,13 @@ pub const SUN: usize = 4;
 pub const PLANT: usize = 5;
 pub const SPECULAR: usize = 6;
 const ITEMS: [&str; 7] = ["Sky", "Fog", "Ambient", "Diffuse", "Sun", "Plant", "Specular"];
+
+pub(crate) fn lightmap_path(dir: &Path, name: &str, weather: &str, time: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.eq_ignore_ascii_case("LoadMe.txt") {
+        return crate::meridian::lightmap::key(dir, weather, time);
+    }
+    Some(dir.join(name)).filter(|p| p.is_file())
+}
 
 /// Ветер (`WindInfo`).
 #[derive(Clone)]
@@ -184,7 +191,7 @@ pub struct Kind {
     pub name: String,
     pub class: String,
     /// Цвета 0…255: [предмет][время суток].
-    colors: [[Vec3; 4]; 7],
+    pub(crate) colors: [[Vec3; 4]; 7],
     pub shadow_visible: [bool; 4],
     pub shadow_transparency: [f32; 4],
     clouds_speed: [f32; 4],
@@ -1053,8 +1060,8 @@ impl Weather {
 
     /// Лайтмап погоды `kind` на время суток.
     pub fn lightmap_at(&self, level_dir: &Path, kind: usize, day_time: usize) -> Option<PathBuf> {
-        let name = &self.kinds[kind].lightmaps[day_time];
-        Some(level_dir.join(name)).filter(|p| !name.is_empty() && p.is_file())
+        let kind = &self.kinds[kind];
+        lightmap_path(level_dir, &kind.lightmaps[day_time], &kind.name, TYPES[day_time])
     }
 
     pub fn clouds(&self, game: &Game) -> Option<PathBuf> {

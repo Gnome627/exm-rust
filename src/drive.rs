@@ -8057,7 +8057,7 @@ impl Drive {
                 }
             }
             files.extend(w.stars(game).map(|p| (p, false)));
-            renderer.prepare_weather(files);
+            renderer.prepare_weather(files, w);
         }
         let stale = std::mem::take(&mut w.stale);
         if let Some(s) = w.smooth() {
