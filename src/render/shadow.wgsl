@@ -8,6 +8,12 @@ struct Cascade {
 };
 @group(0) @binding(0) var<uniform> cascade: Cascade;
 
+// У локального света вместо ветра передаётся начало координат карты тени.
+fn shadow_clip(world: vec4<f32>) -> vec4<f32> {
+    let origin = select(vec3<f32>(0.0), cascade.wind.xyz, cascade.wind.w < 0.0);
+    return cascade.view_proj * vec4<f32>(world.xyz - origin, world.w);
+}
+
 struct Material {
     diffuse: vec4<f32>,
     flags: vec4<f32>,
@@ -35,7 +41,7 @@ struct VsOut {
 fn vs(in: VsIn) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var out: VsOut;
-    out.clip = cascade.view_proj * (m * vec4<f32>(in.pos, 1.0));
+    out.clip = shadow_clip(m * vec4<f32>(in.pos, 1.0));
     out.uv = in.uv;
     return out;
 }
@@ -55,7 +61,7 @@ fn vs_mat(in: VsIn, @location(8) span: vec2<f32>) -> VsOut {
         let pressure = grass_pressure_leaf(world - in.m1.xyz * p.y, in.m0.xyz * span.x + in.m2.xyz * span.y, p.y);
         world = grass_bend(world, p.y, in.m0.xyz, in.m1.xyz, in.m2.xyz, pressure);
     }
-    out.clip = cascade.view_proj * vec4<f32>(world, 1.0);
+    out.clip = shadow_clip(vec4<f32>(world, 1.0));
     out.uv = in.uv;
     return out;
 }
@@ -80,7 +86,7 @@ struct VsThinIn {
 fn vs_thin(in: VsThinIn) -> VsOut {
     let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var out: VsOut;
-    out.clip = cascade.view_proj * (m * vec4<f32>(in.pos, 1.0));
+    out.clip = shadow_clip(m * vec4<f32>(in.pos, 1.0));
     let n = (cascade.view_proj * (m * vec4<f32>(in.normal, 0.0))).xy;
     let len = length(n);
     if (len > 1e-6) {

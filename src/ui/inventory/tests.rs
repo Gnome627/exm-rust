@@ -1,7 +1,7 @@
 use super::*;
 
 fn workshop() -> (Game, crate::script::Script, Ui, Inventory, i32, i32) {
-    let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+    let game = Game::open(crate::test_snapshot()).expect("игра");
     let dir = game.root.join("data/maps/r1m1");
     let mut world = crate::world::World::load(&game, &dir, "r1m1", 4096.0);
     let v = world.player_vehicle().expect("машина игрока");
@@ -21,12 +21,35 @@ fn workshop() -> (Game, crate::script::Script, Ui, Inventory, i32, i32) {
     inv.town = Some(town);
     inv.workshop_building = Some(ws);
     inv.shop_building = towns[town].shop;
+    inv.bar_building = towns[town].bar;
     inv.vehicle = Some(v);
     inv.open = true;
     inv.attach_panel(&mut ui);
     inv.set_view(&mut ui, Some(&script), Some("Characteristic"));
     settle(&mut inv, &mut ui);
     (game, script, ui, inv, ws, v)
+}
+
+#[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+fn town_ui_bar_switch_updates_title_in_both_directions() {
+    let (_game, script, mut ui, mut inv, ws, _) = workshop();
+    let label = inv.town_name.unwrap();
+    let bar = inv.bar_building.unwrap();
+    inv.other_bar = Some(ws);
+    let town = ui.object_names["thetown"].clone();
+    // Для второго окна достаточно ещё одного именованного здания.
+    for (i, id, title) in [(0, bar, "Бар"), (1, ws, "Клуб")] {
+        inv.bars[i].as_mut().unwrap().bar = Some(id);
+        let name = script.shared.borrow().world.get(id).unwrap().name.to_ascii_lowercase();
+        ui.object_names.insert(name, title.into());
+    }
+    for (tab, expected) in [("AdditionalBuilding", "Клуб"), ("Bar", "Бар"), ("AdditionalBuilding", "Клуб"), ("Inventory", town.as_str())] {
+        inv.set_view(&mut ui, Some(&script), Some(tab));
+        settle(&mut inv, &mut ui);
+        inv.sync_bar_windows(&mut ui, &script, Some("TheTown"));
+        assert_eq!(ui.wnds[label].caption, expected, "{tab}");
+    }
 }
 
 fn settle(inv: &mut Inventory, ui: &mut Ui) {
@@ -38,6 +61,7 @@ fn settle(inv: &mut Inventory, ui: &mut Ui) {
 
 /// #97: смена вкладки отменяет примерку до открытия магазина, без выезда из города.
 #[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
 fn shop_restores_items_from_cabin_trade() {
     let (game, script, mut ui, mut inv, ws, v) = workshop();
     let (cabin, old_cabin, gun_slot, gun, gadget_slot, gadget, origin, money) = {
@@ -83,6 +107,7 @@ fn shop_restores_items_from_cabin_trade() {
 
 /// #99: сделки мастерской (перенос туда и обратно, покупка, отмена) не «запекают» правку гаджета в орудиях.
 #[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
 fn trades_keep_gadget_reload_consistent() {
     use crate::affix::RECHARGING_TIME;
     use crate::garage::TradeKind;
@@ -146,6 +171,7 @@ fn trades_keep_gadget_reload_consistent() {
 
 /// #98: ни завершённая анимация ухода, ни быстрый возврат не воскрешают старую примерку.
 #[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
 fn workshop_reopens_without_previous_trade() {
     use crate::garage::TradeKind;
     let (game, script, mut ui, mut inv, ws, v) = workshop();
@@ -205,6 +231,7 @@ fn workshop_reopens_without_previous_trade() {
 /// #99: машина Tex (сейв 014): Урал, кабина uralCab02 с Омегой, кузов uralCargo04 с Омегой, гаджеты
 /// add_speed_and_torque, add_damage_explosion2, cooling_system_explosion2; на прилавке — uralCab04.
 #[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
 fn tex_ural_trade_fuzz() {
     use crate::affix::{DAMAGE, RECHARGING_TIME};
     let (game, script, _ui, inv, ws, v) = workshop();
@@ -371,8 +398,9 @@ fn tex_ural_trade_fuzz() {
 
 /// №332: здание без строки в `object_names.xml` (бар хижины друида r3m2) называется именем поселения.
 #[test]
+#[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
 fn unnamed_building_takes_settlement_name() {
-    let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+    let game = Game::open(crate::test_snapshot()).expect("игра");
     let ui = Ui::new(&game, "r3m2", 1920.0, 1080.0);
     let town = ui.object_names.get("alonedruid").cloned().expect("имя поселения");
     assert!(!town.is_empty());

@@ -3756,9 +3756,10 @@ fn solid_mesh_flags(points: &[Point3<f32>], triangles: &[[u32; 3]]) -> TriMeshFl
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn gravity_modes_change_free_fall_without_changing_suspension_sag() {
         use super::*;
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         for prototype in ["Sml301", "MolokovozTrailer"] {
             let spec = crate::vehicle::build(&game, prototype).unwrap();
@@ -3820,9 +3821,10 @@ mod tests {
     /// `CollideWheelAndWater`/`CollideVehicleAndWater`: колесо, пересекающее воду, вода подталкивает по ходу (от 1 м/с),
     /// коробку корпуса — тормозит; целиком под водой касаний нет.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn water_pushes_wheels_and_drags_hull_only_at_surface() {
         use super::*;
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
         let mut car = p.add_car(&crate::vehicle::build(&game, "Sml301").unwrap(), Vec3::new(100.0, 2.0, 100.0), Quat::IDENTITY);
@@ -3877,8 +3879,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn script_body_properties_keep_geometry_and_reset_motion_on_return() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
         let mut p = Physics::new(&level.terrain);
         let body = p.spawn_member(Mat4::from_translation(Vec3::new(200.0, 400.0, 200.0)), Vec3::ONE, 3.0);
@@ -3901,8 +3904,9 @@ mod tests {
     /// машины коробки корпуса земли не касаются (`hull_touches` пуст), у лежащей на боку —
     /// касаются с шириной поперёк хода.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn hull_touching_ground_presses_grass() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
         let mut p = Physics::new(&level.terrain);
         let spec = crate::vehicle::build(&game, "Bug").unwrap();
@@ -3967,8 +3971,9 @@ mod tests {
     /// Ратуша (`townhall`): сетка столкновений закрывает только часть дома, остальное — коробки модели; ставятся и то,
     /// и другое (`LinkNodeCollisionGeomsToCell`), иначе в пристройку можно въехать.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn townhall_collides_by_mesh_and_boxes() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let model = gam::Model::load(&root.join("data/models/buildings/region1/townhall.gam")).expect("модель ратуши");
         let mesh = model.collision.as_ref().expect("сетка столкновений");
         let boxes = geom_shapes(&model, Vec3::ONE);
@@ -3979,8 +3984,9 @@ mod tests {
     /// Марецция с `NumCollisionLayersBelowVehicle=0`: при постановке машины луч пропускает модель города,
     /// а не ставит её на крышу (`TraceLine` с `smartCollideWithTowns`, issue #45).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn town_without_collision_layers_is_not_roof() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r2m2").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -3995,8 +4001,9 @@ mod tests {
 
     /// Город Минин на `r1m3` (`TownMinin`, модель `minintown`): твёрдый — луч сверху на центр упирается в него.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn minin_town_is_solid() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m3").expect("карта");
         let p = level.placements.iter().find(|p| p.model.eq_ignore_ascii_case("minintown")).expect("расстановка minintown");
@@ -4027,8 +4034,9 @@ mod tests {
     /// Ратуша Южного на `r1m1` (1956, 804): луч сверху на башню (её закрывает только коробка, сетки там нет) упирается в
     /// крышу, а не в землю.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn townhall_tower_is_solid() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4046,8 +4054,9 @@ mod tests {
     /// Сектор бокового орудия смотрит наружу (`ComplexPhysicObj::GetGunHorizontalStopAngles`, `Gun::_GetOffsetAngles`):
     /// правое гнездо кабины Урала (`CABIN_BIG_GUN_1`, x > 0) — серединой вправо, а не через кабину.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn side_gun_sector_faces_outward() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Ural01").expect("Урал");
         let g = spec.guns.iter().find(|g| g.slot.eq_ignore_ascii_case("CABIN_BIG_GUN_1")).expect("правое орудие");
         let (_, r, t) = g.mount.to_scale_rotation_translation();
@@ -4057,8 +4066,9 @@ mod tests {
 
     /// Снимок для Lua видит сорванное тело и перестаёт видеть удалённое.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn lua_breakable_snapshot_tracks_broken_and_removed_bodies() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r3m1").unwrap();
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);
@@ -4077,8 +4087,9 @@ mod tests {
     /// Ломаемые объекты садятся на землю при постановке (`BreakableObject::SetPositionSelf`): на `r3m1` пальма, записанная
     /// в сцене на 25 м выше рельефа, встаёт на рельеф, а коробки завода — на постройки, не под них.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn breakables_sit_on_ground() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r3m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4104,8 +4115,9 @@ mod tests {
     /// Ломаемые не садятся друг на друга (`TraceLine` с `dontCollideWithDynamic` — только статика и поселения): на `r4m2`
     /// у машины отца поддоны и ящики записаны трижды в одну точку и должны совпасть, а не встать столбиком (№131).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn breakables_ignore_each_other_when_grounded() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r4m2").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4123,8 +4135,9 @@ mod tests {
     /// №278: ломаемый на дороге садится на полотно (`GetGroundPos` видит дороги), а не на рельеф под ним. Луч посадки
     /// шёл до того, как дороги вставали в мир, — бочки и ящики на дорогах стояли в полотне на его толщину.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn breakables_on_roads_stand_on_the_road() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let level = Level::load(&game, "r3m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);
@@ -4152,8 +4165,9 @@ mod tests {
     /// Невидимые стены `player_passmap.bin` на `r1m1`: читаются, держат машину игрока, а чужую пропускают. Машина ставится
     /// на проходимую клетку у стены и разгоняется в неё.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn player_passmap_walls_hold_player_only() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m1").expect("карта");
         assert!(level.pass_walls.len() > 100, "стен {}", level.pass_walls.len());
@@ -4200,8 +4214,9 @@ mod tests {
     /// Пуля видит колесо и подрезанный низ шасси (решение пользователя 25.10.2026: урон по ним проходит): луч сбоку на
     /// высоте оси переднего колеса упирается в колесо этой машины, луч между осями ниже пола корпуса — в корпус.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn bullet_sees_wheel_and_chassis_bottom() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4223,8 +4238,9 @@ mod tests {
     /// №271: оторванные взрывом колёса делят связь rapier, корень остатка до шага закреплён (0 степеней свободы).
     /// Перенос скоростей перед шагом не должен выходить за вектор связи, а корпус — терять скорость.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn dropped_wheels_keep_multibody_consistent() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
@@ -4253,8 +4269,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn damaged_mount_moves_physical_wheel_and_survives_reattachment() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut physics = Physics::new(&terrain);
@@ -4280,8 +4297,9 @@ mod tests {
     /// разносит машину — спрятать и вернуть, телепорт, перенос хода с колёсами, сцепка и отцепка, заморозка и
     /// закрепление вперемешку, гибель, разнос корпуса, удаление.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn car_lifecycle_with_multibody_wheels() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let trailer_spec = crate::vehicle::build(&game, "MolokovozTrailer").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
@@ -4326,8 +4344,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn wreck_can_settle_and_wake_after_impact() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
@@ -4344,8 +4363,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn passable_car_keeps_finite_multibody() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Ural01").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
@@ -4372,8 +4392,9 @@ mod tests {
 
     /// #133: прямой проезд через стыки и поворот в Т-образной секции труб на Игнотте.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn scout_wheels_stay_outside_r3m2_pipe_walls() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r3m2").unwrap();
         let spec = crate::vehicle::build(&game, "ArcadeScout01").unwrap();
         let mut physics = Physics::new(&level.terrain);
@@ -4433,8 +4454,9 @@ mod tests {
     /// правки широкой фазы колесо в такой паре было первым, rapier разворачивал касание, и в игре колёса уходили в
     /// полотно до 0,18 м против 0,02.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn wheels_hold_r3m2_road_with_low_collider_numbers() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r3m2").unwrap();
         let ural = crate::vehicle::build(&game, "UralForSale").unwrap();
         let run = |free_low: bool| {
@@ -4483,8 +4505,9 @@ mod tests {
     /// оставлял колёса в списке кинематических тел (номер `active_set_id` один на оба списка), удалённое колесо
     /// оставалось там, и следующий шаг падал (`interpolate_kinematic_velocities`).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn wheels_of_returned_far_cars_leave_kinematic_set() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut p = Physics::new(&terrain);
@@ -4517,8 +4540,9 @@ mod tests {
 
     /// Ручник действует при зажатых педалях и сохраняет тягу на управляемых колёсах.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn handbrake_brakes_fixed_wheels_and_keeps_drive_torque() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         let mut physics = Physics::new(&terrain);
@@ -4585,8 +4609,9 @@ mod tests {
     /// #78: прицеп на сцепке стоя на ручник не встаёт и не «тормозит на ходу» (решение пользователя); отцепленный —
     /// как любая стоящая машина без педалей.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn towed_trailer_never_handbrakes() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4610,8 +4635,9 @@ mod tests {
     /// Машина ИИ срывает ломаемый объект, как и игрок (`CollideVehicleAndBreakableObject` — для любой машины): на `r1m1`
     /// не игрок на 20 м/с въезжает в неуничтожимый объект, игрок стоит в стороне.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn ai_car_breaks_object() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r1m1").expect("карта");
         let mut physics = Physics::new(&level.terrain);
@@ -4642,8 +4668,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn universal_joint_sets_anchor_before_adjusting_rest_axes() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
         let mut physics = Physics::new(&level.terrain);
         let parent_pose = Mat4::from_translation(Vec3::new(60.0, 15.0, 40.0));
@@ -4662,8 +4689,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn reattaching_wire_keeps_its_world_anchor() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
         let mut physics = Physics::new(&level.terrain);
         let pole = physics.spawn_member(Mat4::from_translation(Vec3::new(60.0, 10.0, 40.0)), Vec3::ONE, 20.0);
@@ -4683,8 +4711,9 @@ mod tests {
     /// со скоростью верхушки до 70 м/с. Центр масс — как у оригинала (`BreakableObject::_Construct`): упавшее дерево
     /// не переваливается на кроне стволом вверх, а засыпает лёжа, без подскока при снятии шарнира.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn broken_tree_falls_and_settles() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m2").unwrap();
         let mut physics = Physics::new(&level.terrain);
         physics.add_statics(&game, &level);

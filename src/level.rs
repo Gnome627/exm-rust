@@ -1342,8 +1342,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn saved_gang_does_not_restore_unattachable_storm() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let dir = std::env::temp_dir().join("exm_test_351_scene");
         let file = dir.join("dynamicscene.xml");
         let scene = xml::parse(r#"<DynamicScene><Object Prototype="FelixsSmallGang">
@@ -1434,8 +1435,9 @@ mod tests {
         assert!(wreck_of(&car(r#"<Runtime ImmortalMode="1" TimeAfterDeath="3.0"/>"#)).is_some());
     }
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn settlement_children_inherit_belong_in_scene_and_save() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let dir = std::env::temp_dir().join(format!("exm_test_town_belong_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = r#"<DynamicScene><Object Name="TestTown" Prototype="TownSouth" Belong="1008">
@@ -1477,8 +1479,9 @@ mod tests {
     /// #4): у `js_brickbar57` r3m2 записан один дот — стен `Breakable_BrickWall1` из `ObjInfos` с нулевым углом нет,
     /// у `js_barrelbar44` (записана только команда) — ни одного ребёнка; турели засад на месте.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn scene_prefab_children_only_written() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let level = Level::load(&game, "r3m2").expect("карта");
         let names = level.placements.iter().map(|p| &p.object).chain(level.targets.iter().map(|t| &t.name));

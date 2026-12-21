@@ -626,8 +626,9 @@ mod tests {
 
     /// Полотно наборов регионов 2–4 — шейдер `road_detail`: диффуз и деталь `road_detail.dds` по своему набору UV.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn road_detail_material() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let dir = root.join("data/models/roads/region3/dark_highway");
         let file = std::fs::read_dir(&dir).expect("папка").filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "gam")).expect("модель");
         let model = gam::Model::load(&file).expect("gam");

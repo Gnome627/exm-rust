@@ -868,10 +868,11 @@ mod tests {
     use super::*;
 
     fn game() -> Game {
-        Game::open(Game::locate(None).expect("папка игры")).expect("игра")
+        Game::open(crate::test_snapshot()).expect("игра")
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn profile_bindings() {
         let b = Bindings::load(&game());
         assert!(b.keys_for("IM_UI_INVENTORY").iter().any(|k| k == &["KEY_I".to_string()]));
@@ -884,6 +885,7 @@ mod tests {
 
     /// Перепривязка и запись: скрипт `to_lua` читается обратно в тот же список.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn rebind_roundtrip() {
         let mut b = Bindings::defaults(&game());
         let w = vec!["KEY_W".to_string()];
@@ -903,6 +905,7 @@ mod tests {
     /// Наборы с модификатором: Alt+1 — `IM_DEBUG_1`, а не огонь группы 4 (`KEY_1`), и при отпускании Alt
     /// зажатая 1 снова стреляет; правый Alt — тот же `KEY_ALT`.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn chords_and_modifiers() {
         let mut imp = Impulses::new(&Bindings::defaults(&game()));
         imp.keyboard(KeyCode::Digit1, true, 0);
@@ -931,6 +934,7 @@ mod tests {
 
     /// Зажатые педаль и руль не мешают нажатию и отпусканию ручника (issue #47).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn handbrake_with_movement_keys() {
         let bindings = Bindings::defaults(&game());
         for pedal in ["IM_CAR_ACC", "IM_CAR_BREAK"] {

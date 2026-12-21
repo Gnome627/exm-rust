@@ -878,8 +878,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn background_music_keeps_pcm_and_releases_its_queue() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let file = game.resolve("data/music/driving.ogg");
         let clock = std::time::Instant::now();
         let mut decoder = OggStream::open(&file).unwrap();
@@ -959,8 +960,9 @@ mod tests {
 
     /// Группы и звуки игры читаются; громкость группы — настройка × множитель; WAV читается.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn groups_and_items() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut s = Sound::new(&game, None);
         assert_eq!(s.groups[GROUP_MUSIC].name, "MUSIC");
         let gun = s.group("GUNFIRE").expect("GUNFIRE");
@@ -976,8 +978,9 @@ mod tests {
     /// №322: смена устройства вывода — новый поток на том же микшере (голоса и громкости живут дальше); устройства
     /// нет — системное, и повтор той же просьбы поток не трогает. Без устройств вывода (песочница) проверять нечего.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn output_device_switches_on_same_mixer() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let names = Sound::output_devices();
         let mut s = Sound::new(&game, Some(""));
         let (Some(mixer), Some(last)) = (s.mixer.clone(), names.last().cloned()) else { return };

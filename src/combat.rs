@@ -971,11 +971,12 @@ mod tests {
     use super::*;
 
     fn tactics() -> Tactics {
-        let root = crate::game::Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         Tactics::load(&root)
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn loads_tactics_in_file_order() {
         let t = tactics();
         assert_eq!(t.tactics.first().map(|t| t.name.as_str()), Some("PendulumTeamTactic"));
@@ -985,6 +986,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn armed_vehicle_takes_a_fighting_tactic() {
         let t = tactics();
         let mut rand = Rand::new(1);

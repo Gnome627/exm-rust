@@ -280,6 +280,7 @@ struct Slot {
 /// Клетка атласа к рисованию: в кэш статики или в карту кадра; с чего начать (очистить или скопировать кэш) и что
 /// нарисовать поверх.
 struct Op {
+    origin: Vec3,
     cache: bool,
     layer: usize,
     vp: Mat4,
@@ -354,7 +355,7 @@ pub struct LightPass {
     copy_bind: wgpu::BindGroup,
     face_buffers: Vec<wgpu::Buffer>,
     /// Что записано в буфер матрицы каждой клетки (у фонарей матрицы не меняются — не писать каждый кадр).
-    face_written: Vec<[f32; 16]>,
+    face_written: Vec<[f32; 20]>,
     face_binds: Vec<wgpu::BindGroup>,
     pub projector_texture: wgpu::TextureView,
     casters: wgpu::Buffer,
@@ -469,9 +470,10 @@ impl LightPass {
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain light shadows"),
             source: wgpu::ShaderSource::Wgsl("
-                @group(0) @binding(0) var<uniform> vp: mat4x4<f32>;
+                struct Face { vp: mat4x4<f32>, origin: vec4<f32> }
+                @group(0) @binding(0) var<uniform> face: Face;
                 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
-                    return vp * vec4<f32>(p, 1.0);
+                    return face.vp * vec4<f32>(p - face.origin.xyz, 1.0);
                 }
             ".into()),
         });
@@ -515,7 +517,7 @@ impl LightPass {
         };
         let clear_pipeline = blit_pipeline("clear", &[]);
         let copy_pipeline = blit_pipeline("copy", &[&copy_layout]);
-        // Матрица грани и `Cascade::wind` `shadow.wgsl` (нули: тени света деревья не качают — кэш статики, №171).
+        // Матрица грани и `Cascade::wind` `shadow.wgsl` (xyz — начало координат, w = −1, без ветра).
         let face_buffers: Vec<wgpu::Buffer> = (0..LAYERS)
             .map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light face"), size: 80, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
             .collect();
@@ -544,7 +546,7 @@ impl LightPass {
             terrain_pipeline,
             copy_bind,
             face_buffers,
-            face_written: vec![[f32::NAN; 16]; LAYERS],
+            face_written: vec![[f32::NAN; 20]; LAYERS],
             face_binds,
             projector_texture,
             casters,
@@ -718,7 +720,9 @@ impl LightPass {
                     let world_up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
                     let up = if lens.is_some() { (-s.at.z_axis.truncate()).normalize_or(world_up) } else { world_up };
                     let fov = if lens.is_some() { 2.0 * ((PROJECTOR_FOV * 0.5).tan() / aspect).atan() } else { PROJECTOR_FOV };
-                    let vp = Mat4::perspective_lh(fov, aspect, SPOT_NEAR, radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(pos, dir, up);
+                    // №508. У фар и прожекторов считаем глубину относительно источника.
+                    // В мировых координатах ошибки округления z и w дают полосы самозатенения.
+                    let vp = Mat4::perspective_lh(fov, aspect, SPOT_NEAR, radius.max(SPOT_NEAR + 1.0)) * Mat4::look_to_lh(Vec3::ZERO, dir, up);
                     l.color = [1.0, 1.0, 1.0, 1.0];
                     l.dir = dir.extend(strength * s.dim).into();
                     l.info[1] = texture;
@@ -739,7 +743,7 @@ impl LightPass {
                         headlights += usize::from(lens.is_some());
                         faces[layer] = vp.to_cols_array();
                         l.info[0] = layer as f32;
-                        views.push(View { pos, radius, slot: None, planes: Some(side_planes(vp)), faces: vec![(layer, vp)], group: s.group, lens });
+                        views.push(View { pos, radius, slot: None, planes: Some(side_planes(vp * Mat4::from_translation(-pos))), faces: vec![(layer, vp)], group: s.group, lens });
                     }
                 }
             }
@@ -857,7 +861,7 @@ impl LightPass {
                 .collect();
             let Some(slot) = v.slot else {
                 let (layer, vp) = v.faces[0];
-                let planes = side_planes(vp);
+                let planes = v.planes.expect("плоскости прожектора");
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, v.lens.is_none(), &mut matrices);
                 if v.lens.is_none() {
                     statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, grass_far, &mut matrices));
@@ -868,7 +872,7 @@ impl LightPass {
                 } else {
                     Vec::new()
                 };
-                ops.push(Op { cache: false, layer, vp, copy: false, statics, dynamics, terrain: ground, lens: v.lens });
+                ops.push(Op { origin: v.pos, cache: false, layer, vp, copy: false, statics, dynamics, terrain: ground, lens: v.lens });
                 continue;
             };
             let s = self.slots[slot].expect("место фонаря выдано в prepare");
@@ -888,7 +892,7 @@ impl LightPass {
                 let planes = side_planes(vp);
                 let mut statics = Self::gather(models, v.pos, v.radius, &planes, true, &mut matrices);
                 statics.extend(self.gather_grass(grass, models.len(), v.pos, v.radius, &planes, eye, grass_far, &mut matrices));
-                ops.push(Op { cache: true, layer, vp, copy: false, statics, dynamics: Vec::new(), terrain: Vec::new(), lens: None });
+                ops.push(Op { origin: Vec3::ZERO, cache: true, layer, vp, copy: false, statics, dynamics: Vec::new(), terrain: Vec::new(), lens: None });
                 built |= 1 << f;
             }
             if built != ALL_FACES {
@@ -906,7 +910,7 @@ impl LightPass {
                     mask |= 1 << f;
                 }
                 if fresh || !mine.is_empty() || s.dynamic & (1 << f) != 0 {
-                    ops.push(Op { cache: false, layer, vp, copy: true, statics: Vec::new(), dynamics: mine, terrain: Vec::new(), lens: None });
+                    ops.push(Op { origin: Vec3::ZERO, cache: false, layer, vp, copy: true, statics: Vec::new(), dynamics: mine, terrain: Vec::new(), lens: None });
                 }
             }
             self.slots[slot] = Some(Slot { built, dynamic: mask, ..s });
@@ -918,7 +922,9 @@ impl LightPass {
             queue.write_buffer(&self.casters, 0, bytemuck::cast_slice(&matrices));
         }
         for op in &ops {
-            let m = op.vp.to_cols_array();
+            let mut m = [0.0; 20];
+            m[..16].copy_from_slice(&op.vp.to_cols_array());
+            m[16..].copy_from_slice(&op.origin.extend(-1.0).to_array());
             if self.face_written[op.layer] != m {
                 self.face_written[op.layer] = m;
                 queue.write_buffer(&self.face_buffers[op.layer], 0, bytemuck::cast_slice(&m));
@@ -1028,8 +1034,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn bug_headlight_glows_reach_the_lens_surface() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let model = crate::breakage::model(&game, "bugcab01").expect("кабина Жука");
         let visible = model.default_visible();
         let lamps = model.bones.iter().filter(|bone| is_headlight_lp(&bone.name)
@@ -1111,8 +1118,9 @@ mod tests {
 
     /// Описания `commonservers.xml`: фонарь столба `LS_LIGHT_TEST2` (`LightObject2`) и прожектор фар `PS_PROJECTOR`.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn server_descriptors() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let lights = server_items(&game, None, "LightsServer", "Light");
         let lamp = &lights.iter().find(|(id, _)| id == "LS_LIGHT_TEST2").expect("LS_LIGHT_TEST2").1;
         assert_eq!(lamp.attr("Radius").map(str::trim), Some("30"));

@@ -310,8 +310,9 @@ mod tests {
     /// №277: у листа-четырёхугольника настоящей травы верхние вершины смотрят друг на друга на всю ширину листа,
     /// нижние (в земле) — без отрезка.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn leaf_tops_span_the_whole_leaf() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
         mark_leaves(&mut model);
         let mesh = &model.meshes[0];
@@ -334,8 +335,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn lower_density_keeps_complete_leaves() {
-        let game = crate::game::Game::open(crate::game::Game::locate(None).unwrap()).unwrap();
+        let game = crate::game::Game::open(crate::test_snapshot()).unwrap();
         let mut model = crate::formats::gam::Model::load(&game.root.join("data/models/grass/region1/dry_grass.gam")).unwrap();
         let mesh = &model.meshes[0];
         let roots = leaf_roots(mesh.vertices.len(), &mesh.indices);

@@ -135,8 +135,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn stages_fill_the_bar() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut s = Splash::new(&game, "r1m3", 4, false).expect("заставка");
         assert!(s.show(0, "LoadingDots"));
         assert_eq!(s.caption(), "ЗАГРУЗКА ...");

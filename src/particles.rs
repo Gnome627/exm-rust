@@ -1971,8 +1971,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn animated_texture_reads_descriptor_with_dds_extension() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let path = std::env::temp_dir().join(format!("exm_leaf_descriptor_{}.dds", std::process::id()));
         std::fs::write(&path, r#"<!-- M3D_SHADER -->
             <Ini><Section name="MAPS">
@@ -1999,8 +2000,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn released_wheel_dust_follows_wind_and_outlives_stock_smoke() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let air = Some(Airflow { velocity: Vec2::X * 8.0, travel: Vec2::ZERO });
         let run = |wheel_dust, airflow| {
             let mut ps = Particles::new(&game, None, None);
@@ -2038,8 +2040,9 @@ mod tests {
 
     /// Смена действия отпускает вспышку, но её узел остаётся на дуле до конца жизни.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn released_effect_follows_parent() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ps = Particles::new(&game, None, None);
         let local = Mat4::from_translation(Vec3::new(0.0, 2.0, 4.0));
         let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], local, false).unwrap();
@@ -2066,8 +2069,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn effect_parent_index_tracks_reparent_replace_and_remove() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ps = Particles::new(&game, None, None);
         let effect = [("PS_HORNET01_FIRE_MAIN1".into(), false)];
         let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
@@ -2094,8 +2098,9 @@ mod tests {
 
     /// Блик линзы (`PS_LENS_*`, issue #16): вблизи — свой размер, вдали — не меньше `LENS_MIN_PX` точек экрана.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn lens_keeps_screen_size_far() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ps = Particles::new(&game, None, None);
         ps.pixel = 2.0 * (0.5f32).tan() / 1080.0;
         let at = Vec3::new(0.0, 0.0, 0.0);
@@ -2121,8 +2126,9 @@ mod tests {
     /// Модель каждой системы `ModelPS` находится (№315, #121): гильзы записаны путём к `.gam`, а не id `animmodels.xml`,
     /// и рендер молча их не рисовал.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn model_particles_find_their_models() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ps = Particles::new(&game, None, None);
         let ids: Vec<String> = ps.files.keys().cloned().collect();
         let mut shells = 0;
@@ -2140,8 +2146,9 @@ mod tests {
 
     /// Все системы игры читаются; взрыв выпускает частицы, они стареют и пропадают, вершины строятся.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn systems_load_and_live() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ps = Particles::new(&game, None, None);
         let ids: Vec<String> = ps.files.keys().cloned().collect();
         let mut loaded = 0;
@@ -2188,8 +2195,9 @@ mod tests {
     /// Трассер пули (`ET_PS_TRACER1`): две добавленные частицы — полоса от дула до точки попадания, без своих частиц
     /// излучателя; отпущенный узел пропадает, когда они отживут (0,1–0,25 с).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn tracer_strip() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ps = Particles::new(&game, None, None);
         let node = Mat4::from_translation(Vec3::new(20.0, 1.0, 0.0));
         let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], node, false).expect("узел");
@@ -2223,8 +2231,9 @@ mod tests {
 
     /// Ключи цвета: пропуски заполняются между заданными по байтам.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn color_keys_interpolate() {
-        let mut s = System::load(&Game::open(Game::locate(None).unwrap()).unwrap(), "data\\Effects\\guns\\cyclops01_ex_main.psys").expect("система");
+        let mut s = System::load(&Game::open(crate::test_snapshot()).unwrap(), "data\\Effects\\guns\\cyclops01_ex_main.psys").expect("система");
         assert_eq!(s.colors[0], 16629250);
         s.interpolate_colors();
         assert!(s.colors.iter().all(|&c| c != UNDEFINED));

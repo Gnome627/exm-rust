@@ -1028,7 +1028,7 @@ mod tests {
     use crate::script::Script;
 
     fn south() -> Script {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let dir = game.root.join("data/maps/r1m1");
         let world = World::load(&game, &dir, "r1m1", 4096.0);
@@ -1036,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn destroy_quest_names_unnamed_bandits() {
         let s = south();
         let mut sh = s.shared.borrow_mut();
@@ -1076,6 +1077,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn protos_and_towns() {
         let s = south();
         let sh = s.shared.borrow();
@@ -1095,6 +1097,7 @@ mod tests {
     /// сообщение приходят, город снова может дать поручение; уничтожение — гибелью цели; охота —
     /// концом сезона с платой за каждого врага; мир сразу берёт деньги и мирит.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn quests_live() {
         let s = south();
         let mut sh = s.shared.borrow_mut();

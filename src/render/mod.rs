@@ -206,7 +206,7 @@ struct Globals {
     /// Затенение окружения моделей (№307, `ao.rs`, привязка 23): камера, с которой снята карта, — матрица, место, взгляд.
     ao_view_proj: [[f32; 4]; 4],
     ao_camera: [f32; 4],
-    ao_forward: [f32; 4],
+    ao_frame: [f32; 4],
     /// x — сила затенения (0 — карты нет или проход с другой камерой).
     ao: [f32; 4],
     /// Объёмные облака (№309, `VClouds::advance`): x — доля новой карты на куполе, y, z — слои прежней и новой.
@@ -288,8 +288,10 @@ pub struct Look {
     /// Накал фонарей (`Weather::lamp_glow`): в плавной смене их свет разгорается и меркнет.
     pub lamp_glow: f32,
     /// Ненастье (дождь, гроза — `WeatherInclement`, `WeatherThunderstorm`): солнце тускнеет; доля — сила
-    /// ненастья при смене погоды (`Weather::rain`, №279), без смены — 0 или 1.
+    /// ненастья при смене погоды (`Weather::precipitation`, №279), без смены — 0 или 1.
     pub inclement: f32,
+    /// Только дождь, без снега (№509).
+    pub rain: f32,
     /// Мокрость земли (№319, `Weather::wet`): 0 — сухо, 1 — лужи во всю силу.
     pub wet: f32,
 }
@@ -907,6 +909,7 @@ pub struct Renderer {
     random_cloud_cache: HashMap<vclouds::CloudProfile, CloudMap>,
     show_stars: bool,
     inclement: f32,
+    rain: f32,
     /// Мокрость земли (№319, `Look::wet`).
     wet: f32,
     /// Низины луж (№319, привязка 24 группы 0, [`puddle_basin_texture`]).
@@ -1828,7 +1831,7 @@ impl Renderer {
             probe_b: [0.0; 4],
             ao_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             ao_camera: [0.0; 4],
-            ao_forward: [0.0, 0.0, 1.0, 0.0],
+            ao_frame: [0.0, 0.0, 1.0, 0.0],
             ao: [0.0; 4],
             vblend: [1.0, 0.0, 0.0, 0.0],
             puddles: [0.0; 4],
@@ -2391,6 +2394,7 @@ impl Renderer {
             random_cloud_cache: HashMap::new(),
             show_stars: false,
             inclement: 0.0,
+            rain: 0.0,
             wet: 0.0,
             puddle_basins,
             sky_width: sky_dome_width(level.terrain.n as f32 / 16.0),
@@ -2572,6 +2576,7 @@ impl Renderer {
         self.shadows_on = look.shadows;
         self.show_stars = look.stars > 0.0;
         self.inclement = look.inclement;
+        self.rain = look.rain;
         self.wet = look.wet;
     }
 
@@ -2812,6 +2817,9 @@ impl Renderer {
     /// То же со скином и конфигурацией мешей (люди: голова, одежда — `cfg` объекта).
     pub fn add_dynamic_look(&mut self, game: &Game, model_id: &str, skin: usize, cfg: usize) -> Option<usize> {
         let key = (model_id.to_ascii_lowercase(), skin, cfg);
+        // №510: remove_placement возвращает в пул и модели из статики, миновавшие кэш.
+        // Подготовить материалы до выдачи узла, чтобы при ошибке он остался в пуле.
+        self.cached(game, &key)?;
         if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
             // Логотип прежнего хозяина — назад к логотипу по умолчанию.
             if self.dynamic_logo.remove(&handle).is_some() {
@@ -2824,7 +2832,6 @@ impl Renderer {
             }
             return Some(handle);
         }
-        self.cached(game, &key)?;
         let (mut meshes, materials, radius, model) = self.dynamic_cache[&key].clone();
         // Анимированной модели — свои буферы вершин двигающихся мешей и правки `SetNextForAnimation` модели.
         let edits = self.anim_next.get(&key.0).cloned().unwrap_or_default();
@@ -3921,8 +3928,7 @@ impl Renderer {
             self.lights.moved(&old, c, radius);
         }
         self.dynamic.push(ModelGpu { meshes, shadow_meshes: None, materials, instances, instance_offset, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
-        // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
-        // не уходит (её не отпускают).
+        // Ключ статики нужен и для смены скина, и для возврата в пул через remove_placement.
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
         // Списки подвижных идут вровень по номеру: без этих записей номера всех следующих подвижных в матрицах и
         // эффектах съезжали на единицу, а освобождение последней выходило за край.
@@ -4700,7 +4706,7 @@ impl Renderer {
         self.globals.airflow = if self.graphics.improved_wind {
             if let Some(ground) = self.particles.ground() {
                 self.wind_dust.draw(ground, camera.pos, fwd, right, up, airflow,
-                    self.fog_seconds, self.wet.max(self.inclement), &mut pframe);
+                    self.fog_seconds, self.wet.max(self.rain), &mut pframe);
             }
             [airflow.velocity.x, airflow.velocity.y, airflow.travel.x, airflow.travel.y]
         } else {
@@ -4882,10 +4888,11 @@ impl Renderer {
             self.rebuild_globals_bind();
         }
         match self.ao.camera {
-            Some((vp, pos, fwd)) => {
+            Some((vp, pos)) => {
                 self.globals.ao_view_proj = vp.to_cols_array_2d();
                 self.globals.ao_camera = pos.extend(1.0).into();
-                self.globals.ao_forward = fwd.extend(0.0).into();
+                let step = ao::scale(self.size.1) as f32;
+                self.globals.ao_frame = [self.size.0 as f32, self.size.1 as f32, step, step.recip()];
                 let debug = std::env::var("EXM_DEBUG_AO").is_ok_and(|v| v == "1");
                 self.globals.ao = [ao_power, debug as u8 as f32, ao::FAR, 0.0];
             }
@@ -4966,7 +4973,7 @@ impl Renderer {
         self.globals.vblend = self.vclouds.advance();
         // Лужи (№319): мокрость и дождь погоды; опции нет (убрана пользователем 20.11.2026).
         // w — угол точки экрана (№323): кольца ряби не тоньше точки и гаснут, когда точка сравнима с клеткой капли.
-        self.globals.puddles = [self.wet, self.inclement, self.fog_seconds, self.particles.pixel];
+        self.globals.puddles = [self.wet, self.rain, self.fog_seconds, self.particles.pixel];
         // Тени от облаков (№170) — там же, где тени погоды: ночью и без теней их нет, в плавной смене проявляются с
         // тенями, у горизонта гаснут (слой облаков вдоль низкого солнца уходил бы за километры). В ненастье — тоже
         // (№254, решение пользователя 12.11.2026): сплошной слой туч гасит солнце по своему покрытию, тени объектов
@@ -5446,10 +5453,9 @@ impl Renderer {
         if !ssr_on {
             self.ssr_camera = None;
         }
-        // Затенение окружения — по глубине всей сцены; читается в следующем кадре.
+        // Затенение по глубине, снятой до травы. Теперь старую карту можно перезаписать.
         if ao_power > 0.0 {
-            let vp = camera.view_proj(aspect);
-            self.ao.draw(&self.queue, &mut encoder, vp, camera.pos, camera.forward(), self.size);
+            self.ao.draw(&self.queue, &mut encoder, camera, self.size);
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.mark(&mut encoder, "затенение окружения");
             }

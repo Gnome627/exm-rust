@@ -154,6 +154,16 @@ pub struct Inclement {
     pub distance: f32,
 }
 
+impl Inclement {
+    fn is_snow(&self) -> bool {
+        self.effect.eq_ignore_ascii_case("ET_PS_SNOW_WEATHER")
+    }
+
+    pub fn play_sound(&self) -> bool {
+        !(self.is_snow() && self.sound.eq_ignore_ascii_case("ET_S_RAIN"))
+    }
+}
+
 impl Thunder {
     /// `rand() % max`, поднятое до `min` и потом опущенное до `max` (если `min > max`, как бывает
     /// в данных, верх берёт `max`).
@@ -515,6 +525,9 @@ impl Weather {
 
     /// Мокрость земли для рендера (№319): до первого шага погоды — по силе дождя.
     pub fn wet(&self) -> f32 {
+        if self.kinds[self.current].inclement.as_ref().is_some_and(Inclement::is_snow) {
+            return 0.0;
+        }
         self.wet.unwrap_or_else(|| self.rain().map_or(0.0, |(_, s)| s))
     }
 
@@ -958,7 +971,7 @@ impl Weather {
     /// смене или на весь цикл (№279) — дождь новой разгорается по доле перехода, прежней — стихает (решение
     /// пользователя 17.11.2026). Ненастье на ненастье — сразу новое целиком. Сила — S-кривой по середине перехода
     /// (0 до четверти, 1 после трёх четвертей): по прямой дождь секундами падал редкими каплями, как артефакт.
-    pub fn rain(&self) -> Option<(&Inclement, f32)> {
+    pub fn precipitation(&self) -> Option<(&Inclement, f32)> {
         let (from, t) = self.change();
         let t = ease(rain_ramp(t));
         match (self.kinds[from].inclement.as_ref(), self.kinds[self.current].inclement.as_ref()) {
@@ -966,6 +979,12 @@ impl Weather {
             (Some(old), None) => Some((old, 1.0 - t)),
             _ => None,
         }
+    }
+
+    /// №509, решение пользователя 20.12.2026. Снег оставляет частицы и приглушает солнце,
+    /// но не даёт ударов капель и не мочит землю.
+    pub fn rain(&self) -> Option<(&Inclement, f32)> {
+        self.precipitation().filter(|(inc, _)| !inc.is_snow())
     }
 
     /// Погода, от которой идёт переход, и доля новой (`current`): без смены погоды — `current` и 1.
@@ -1096,8 +1115,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_steps_and_sun() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1120,8 +1140,9 @@ mod tests {
 
     /// ночь → восход плавно — цвета, солнце и звёзды на полпути на половине `FADE_SECONDS`, потом ровно новые.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_fades() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1170,8 +1191,9 @@ mod tests {
     /// Смена на весь цикл (issue #72): опоры — середины периодов, вид идёт по часам без скачков (и через границы
     /// периодов, и через полночь), в периоде преобладает его время суток; выключение — переходом от видимого.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn day_time_spans_whole_cycle() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1244,8 +1266,9 @@ mod tests {
     /// Смена погоды (№279): вид не скачет ни в плавной смене, ни на весь цикл, дождь разгорается и стихает долей
     /// перехода, `roll` выбирает только другую погоду.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn weather_change_is_smooth() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
@@ -1338,11 +1361,37 @@ mod tests {
         assert!((60..140).contains(&changed), "сменилась {changed} раз из 300");
     }
 
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn snow_keeps_particles_without_rain_or_puddles() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
+        let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };
+        let mut w = Weather::load(&game, &detail, sun, &mut Rand::new(1)).unwrap();
+        let snow = w.kinds.iter().position(|k| k.inclement.is_some()).unwrap();
+        let inc = w.kinds[snow].inclement.as_mut().unwrap();
+        inc.sound = "ET_S_RAIN".into();
+        assert!(inc.play_sound());
+        inc.effect = "ET_PS_SNOW_WEATHER".into();
+        assert!(!inc.play_sound());
+        inc.sound = "ET_S_WIND".into();
+        assert!(inc.play_sound());
+        w.set_active(snow);
+        w.set_wet(None);
+        assert_eq!(w.precipitation().unwrap().1, 1.0);
+        assert!(w.rain().is_none());
+        w.step_wet(WET_SECONDS);
+        assert_eq!(w.wet, Some(0.0));
+        w.set_wet(Some(1.0));
+        assert_eq!(w.wet(), 0.0);
+    }
+
     /// Лужи (№319): мокрость с начала карты — по погоде, под дождём набирается за `WET_SECONDS`, без него сохнет за
     /// `DRY_SECONDS`, загрузка сейва ставит её по погоде сейва.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn wetness_grows_in_rain_and_dries_after() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let detail = game.root.join("data/maps/r1m1/weatherdetail.xml");
         let sun = Sun { azimuth: 45.0, ascention: [45.0, 55.0, 127.0] };

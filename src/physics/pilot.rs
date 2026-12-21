@@ -10,7 +10,7 @@ pub(crate) struct PilotGround {
 }
 
 pub(crate) struct PilotVehicle {
-    body: RigidBodyHandle,
+    pub body: RigidBodyHandle,
     pub center: Vec3,
     pub half: Vec3,
     pub velocity: Vec3,
@@ -209,8 +209,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_leaves_dead_end_and_reaches_goal_in_both_physics_modes() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
@@ -323,9 +324,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_sees_other_cars_in_both_physics_modes() {
         let terrain = Terrain { n: 16, heights: vec![0.0; 256] };
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = crate::vehicle::build(&game, "Sml301").unwrap();
         let mut world = Physics::new(&terrain);
         let origin = Vec3::new(64.0, 1.0, 54.0);
@@ -343,8 +345,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilots_pass_oncoming_cars_early() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);
@@ -379,8 +382,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn caravan_warns_and_backs_out_from_close_player() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        level.water.levels.fill(0);
+        let mut world = Physics::new(&level.terrain);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut car = world.add_car(&spec, Vec3::new(200.0, 1.2, 180.0), Quat::IDENTITY);
+        let mut player = world.add_car(&spec, Vec3::new(200.0, 1.2, 190.0), Quat::IDENTITY);
+        world.refresh_queries(true);
+        let mut pilot = crate::pilot::Pilot::default();
+        pilot.caravan_player = Some(player.body);
+        car.cruise = 16.0;
+        let mut backed = false;
+        let mut signals = 0;
+        for tick in 0..1200 {
+            let goal = crate::pilot::Target {
+                point: Vec3::new(200.0, 0.0, 380.0), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: car.cruise,
+            };
+            let before = pilot.horn_until;
+            car.pilot = Some(pilot.drive(&world, &level, &car, spec.size(), goal, tick, 1, None));
+            if pilot.horn_until > before { signals += 1; }
+            world.step(None, &mut [&mut car, &mut player]);
+            backed |= world.car_transform(&car).w_axis.z < 179.0;
+            assert!(world.impacts.iter().all(|hit| !matches!(hit.obstacle, Obstacle::Car(_))), "удар на шаге {tick}");
+        }
+        let at = world.car_transform(&car).w_axis;
+        assert!(backed && at.z > 210.0, "не объехал игрока: {at}");
+        assert_eq!(signals, 1);
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn caravan_only_warns_player_on_conflicting_course() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
+        level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
+        level.water.levels.fill(0);
+        let spec = crate::vehicle::build(&game, "Sml301").unwrap();
+        let mut reference = Physics::new(&level.terrain);
+        let truck = reference.add_car(&spec, Vec3::new(200., 1.2, 180.), Quat::IDENTITY);
+        let width = reference.pilot_hull(&truck, spec.size()).half.x * 2.0;
+        for (x, speed, yaw, player, warn) in [(200., -12., 0., true, true), (210., -12., 0., true, false),
+            (200., 12., 0., true, false), (200., -12., 0., false, false), (200., -12., 0.9, true, false),
+            (200. + width + 0.2, -12., 0., true, false), (200. - width - 0.2, -12., 0., true, false),
+            (200. + width - 0.2, -12., 0., true, true)] {
+            let mut world = Physics::new(&level.terrain);
+            let car = world.add_car(&spec, Vec3::new(200., 1.2, 180.), Quat::from_rotation_y(yaw));
+            let other = world.add_car(&spec, Vec3::new(x, 1.2, 205.), Quat::IDENTITY);
+            world.refresh_queries(true);
+            world.set_car_velocity(car.body, 12.);
+            world.set_car_velocity(other.body, speed);
+            let mut pilot = crate::pilot::Pilot::default();
+            pilot.caravan_player = player.then_some(other.body);
+            let goal = crate::pilot::Target {
+                point: Vec3::new(200., 0., 380.), path_aim: None, bias: Vec3::ZERO, stop: true, cruise: 16.,
+            };
+            pilot.drive(&world, &level, &car, spec.size(), goal, 0, 1, None);
+            assert_eq!(pilot.horn_until > 0, warn, "x={x}, speed={speed}, yaw={yaw}, player={player}");
+        }
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn pilot_passes_crosswise_truck_without_hull_contact() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut level = crate::level::Level::load(&game, "r1m1").unwrap();
         level.terrain = Terrain { n: 64, heights: vec![0.0; 64 * 64] };
         level.water.levels.fill(0);

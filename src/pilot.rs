@@ -19,6 +19,9 @@ const LOCAL_LOOK: f32 = 42.0;
 
 #[derive(Default)]
 pub struct Pilot {
+    pub(crate) caravan_player: Option<rapier3d::prelude::RigidBodyHandle>,
+    pub(crate) horn_until: u64,
+    backing_for_player: bool,
     plan: Option<Route>,
     progress: Option<(Vec3, u64)>,
     reverse_until: u64,
@@ -138,6 +141,30 @@ struct Traffic {
 
 fn projected_half(half: Vec3, forward: Vec3, axis: Vec3) -> f32 {
     half.z * forward.dot(axis).abs() + half.x * forward.cross(axis).y.abs()
+}
+
+// Для гудка нужен одновременный контакт по всем четырём осям кузовов.
+// На коротком горизонте считаем скорости постоянными, без запаса на объезд.
+fn collision_imminent(pos: Vec3, forward: Vec3, velocity: Vec3, hull: physics::PilotHull, other: &physics::PilotVehicle) -> bool {
+    let side = Vec3::Y.cross(forward);
+    let offset = other.center - pos - side * hull.center.x - forward * hull.center.z;
+    let relative = other.velocity - velocity;
+    let (mut enter, mut exit) = (0.0_f32, 1.2_f32);
+    for axis in [forward, side, other.forward, Vec3::Y.cross(other.forward)] {
+        let radius = projected_half(hull.half, forward, axis) + projected_half(other.half, other.forward, axis);
+        let distance = offset.dot(axis);
+        let speed = relative.dot(axis);
+        if speed.abs() < 0.001 {
+            if distance.abs() >= radius { return false; }
+            continue;
+        }
+        let a = (-radius - distance) / speed;
+        let b = (radius - distance) / speed;
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+        if enter >= exit { return false; }
+    }
+    true
 }
 
 fn traffic_ahead(vehicles: &[physics::PilotVehicle], pos: Vec3, direction: Vec3, hull: physics::PilotHull, reverse: bool, speed: f32, horizon: f32) -> Option<Traffic> {
@@ -308,6 +335,9 @@ impl Probe<'_> {
 
 impl Pilot {
     pub fn reset(&mut self) {
+        self.caravan_player = None;
+        self.horn_until = 0;
+        self.backing_for_player = false;
         self.plan = None;
         self.progress = None;
         self.reverse_until = 0;
@@ -341,11 +371,13 @@ impl Pilot {
 
         if let Some(frame) = recovery_frame {
             let traffic = self.plan.and_then(|p| p.traffic);
-            let waiting = distance < stop_radius(size) + 1.0 || traffic.is_some_and(|t| !t.parked && t.gap < 14.0);
+            let waiting = (self.backing_for_player && speed > 0.8) || distance < stop_radius(size) + 1.0
+                || traffic.is_some_and(|t| !t.parked && t.gap < 14.0);
             if !self.recovery.searching() && self.recovery.stalled(pos, target.point, tick, waiting) {
                 let parked = traffic.filter(|t| t.parked).and_then(|t| self.vehicles.get(t.index))
                     .map(|v| (v.center, v.half.x.max(v.half.z) + size.x * 0.55));
                 self.recovery.begin(pos, forward, goal, parked);
+                self.backing_for_player = false;
                 self.plan = None;
                 self.bypass = None;
                 self.bypass_stop = None;
@@ -400,7 +432,12 @@ impl Pilot {
             };
             let hull = world.pilot_hull(car, size);
             let traffic_range = if reverse { horizon } else { horizon.max(34.0) };
-            let near = traffic_range + hull.half.z * 2.0 + 14.0;
+            // При отходе назад продолжаем видеть игрока спереди за пределами
+            // короткой (5 м) проверки пути за кормой.
+            let entry_gap = size.z.max(5.0) + 2.0;
+            let maneuver_gap = entry_gap + 4.0;
+            let player_range = if self.backing_for_player { traffic_range.max(maneuver_gap) } else { traffic_range };
+            let near = player_range + hull.half.z * 2.0 + 14.0;
             // Дальний обзор раз в четыре плана (~0,53 с). Один луч по статике и
             // расширение штатного запроса кузовов. Ближний веер проверяет сдвиг.
             let reach = target.path_aim.as_ref().map_or(if target.stop { distance } else { 150.0 }, |a| a.straight).min(150.0);
@@ -411,6 +448,48 @@ impl Pilot {
             }
             let refresh = preview && self.preview.is_none_or(|(at, dir, _)| tick.saturating_sub(at) >= PLAN_STEPS * 4 || dir.dot(aim) < 0.98);
             world.pilot_vehicles(car, pos, if refresh { near.max(reach) } else { near }, &mut self.vehicles);
+            // №505. Проверяем исходный курс до уклонения, иначе встречный
+            // игрок пропадает из коридора сразу после первого поворота руля.
+            let player = self.caravan_player.and_then(|body| {
+                let range = if refresh { reach } else { reach.min(player_range) };
+                traffic_ahead(&self.vehicles, pos, aim, hull, false, speed, range)
+                    .filter(|t| self.vehicles[t.index].body == body)
+            });
+            let blocked = player.filter(|t| t.parked && t.gap <= player_range);
+            let warn = player.is_some_and(|t| {
+                let other = &self.vehicles[t.index];
+                if t.parked {
+                    if reverse || detouring || self.bypass.is_some() { return false; }
+                    // Упёрлись в стоящего игрока и уже остановились перед объездом.
+                    if speed < 1.0 && t.gap < entry_gap {
+                        let side = Vec3::Y.cross(forward);
+                        return ((other.center - pos).dot(side) - hull.center.x).abs()
+                            < hull.half.x + projected_half(other.half, other.forward, side);
+                    }
+                } else if other.velocity.dot(aim) >= -1.0 || flat(other.center - pos).dot(other.velocity) >= 0.0 {
+                    return false;
+                }
+                collision_imminent(pos, forward, velocity, hull, other)
+            });
+            if warn && (self.horn_until == 0 || tick >= self.horn_until + 360) {
+                self.horn_until = tick + 42;
+            }
+            // Оставляем место на вход в объезд и выпрямление. Задний ход
+            // проверяет опору, стены и машины тем же веером, что и обычный.
+            if self.backing_for_player {
+                if !recovery || blocked.is_none_or(|t| t.gap >= maneuver_gap) {
+                    self.backing_for_player = false;
+                    self.reverse_until = 0;
+                }
+            } else if !reverse && !detouring && self.bypass.is_none() && speed < 1.0
+                && yaw_error.abs() < 0.6 && blocked.is_some_and(|t| t.gap < entry_gap)
+                && traffic_ahead(&self.vehicles, pos, -forward, hull, true, speed, 5.0).is_none()
+            {
+                self.backing_for_player = true;
+                self.reverse_until = tick + (maneuver_gap / 2.0 / physics::STEP) as u64;
+                self.plan = None;
+                return input;
+            }
             if refresh {
                 let shift = passing_angle(&self.vehicles, pos, aim, hull.half.x, reach).unwrap_or_else(|| {
                     if reach > LOCAL_LOOK && !world.pilot_center_clear(pos, pos + aim * reach) {
@@ -420,7 +499,7 @@ impl Pilot {
                 self.preview = Some((tick, aim, shift));
             }
             if let Some((_, _, shift)) = self.preview {
-                direct_angle += shift;
+                if blocked.is_none() { direct_angle += shift; }
             }
             let probe = Probe { world, level, car, size, hull, origin: pos, ground: ground.height, player: key == 0, strict: false };
             let trace = |yaw| {

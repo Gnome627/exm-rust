@@ -150,8 +150,9 @@ mod tests {
 
     /// Логотип Таргема открывается, у него есть размер, кадры и звук.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn logo_decodes() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut v = Video::open(&game.resolve("data\\video\\logotargem.wmv")).expect("ролик");
         assert!(v.width > 0 && v.height > 0);
         assert!(v.advance(0.5));
@@ -164,16 +165,19 @@ mod tests {
 
     /// `EXM_VIDEO_DUMP=файл.png`: кадр вступления на 30-й секунде — проверка цветов и порядка строк глазами.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn intro_frame_dump() {
-        let Ok(out) = std::env::var("EXM_VIDEO_DUMP") else { return };
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut v = Video::open(&game.resolve("data/video/intro_rus_field.wmv")).expect("ролик");
         for _ in 0..300 {
             v.advance(0.1);
             v.samples.clear();
         }
         let f = v.frame.clone().expect("кадр");
-        image::save_buffer(&out, &f, v.width, v.height, image::ExtendedColorType::Rgba8).expect("png");
+        assert_eq!(f.len(), v.width as usize * v.height as usize * 4);
+        if let Ok(out) = std::env::var("EXM_VIDEO_DUMP") {
+            image::save_buffer(&out, &f, v.width, v.height, image::ExtendedColorType::Rgba8).expect("png");
+        }
         println!("{}x{}, звук {:?}", v.width, v.height, v.audio);
     }
 }

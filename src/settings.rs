@@ -665,8 +665,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn params_and_save_roundtrip() {
-        let root = Game::locate(None).expect("папка игры");
+        let root = crate::test_snapshot();
         let game = Game::open(root).expect("игра");
         let mut s = Settings::load(&game);
         assert!(s.width > 0 && s.height > 0);

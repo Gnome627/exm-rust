@@ -258,8 +258,9 @@ mod tests {
 
     /// Своя музыка катсцены и `StopPlayingCustomMusic`: через смену (2 с) снова играет музыка езды блока карты.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn custom_music_stops() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut snd = Sound::with_test_mixer(&game);
         let mut m = Music::new(&game);
         let blocks = vec!["block0".to_string()];
@@ -285,8 +286,9 @@ mod tests {
 
     /// Блоки карты, смена вида по бою и имена музыки — по файлам игры.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn blocks_and_types() {
-        let game = Game::open(Game::locate(None).expect("папка игры")).expect("игра");
+        let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut m = Music::new(&game);
         assert!(m.items.contains_key("mainmenu"));
         assert!(m.items.contains_key("bar"));

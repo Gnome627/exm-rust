@@ -35,7 +35,7 @@ use crate::formats::dds;
 /// Сторона карты облаков, точек.
 pub const MAP_SIDE: u32 = 128;
 /// Оболочек слоя на луч.
-const STEPS: u32 = 32;
+const STEPS: u32 = 48;
 /// Сторона объёмного шума, точек (повторяется по всем осям).
 const NOISE_SIDE: usize = 64;
 /// Размер повтора шума формы и шума краёв, м.
@@ -428,7 +428,17 @@ fn density(p: vec3<f32>, cover: f32, detail: bool) -> f32 {
     if (shape <= 0.005) {
         return 0.0;
     }
-    let q = vec3<f32>(p.x + vc.noise.z, p.y, p.z + vc.noise.w);
+    // На ровном слабом покрытии видны одни и те же вершины шума через каждые 300 м.
+    // Плавно меняем срез объёма вдоль трёх разных направлений в системе ветра.
+    // Длины волн в несколько периодов шума сохраняют форму отдельных клубов.
+    let xz = p.xz + vc.noise.zw;
+    let phase = mat2x3<f32>(vec3<f32>(0.73, 1.61, -1.32),
+                           vec3<f32>(1.83, -0.92, -1.17)) * (xz / vc.noise.x);
+    // Наклон куба шума относительно слоя убирает ряды одинаковых пиков у его основания.
+    let tilt = mat3x3<f32>(vec3<f32>(0.8, 0.6, 0.0),
+                          vec3<f32>(-0.54, 0.72, 0.43589),
+                          vec3<f32>(0.261534, -0.348712, 0.9));
+    let q = tilt * vec3<f32>(xz.x, p.y, xz.y) + (0.21 * vc.noise.x) * sin(phase);
     let n = textureSampleLevel(noise_tex, noise_sampler, q / vc.noise.x, 0.0).r;
     // Клубы при любом покрытии: шум равномерен, выше `1 − shape` — доля `shape` объёма. Форму облаков текстуры не
     // повторяем (решение пользователя 11.11.2026): прежняя полупрозрачная пелена слабого покрытия с цветом облака без
@@ -904,8 +914,9 @@ mod tests {
 
     /// Настоящие текстуры неба: почти ясное — мало облаков, пасмурное — сплошь, облачное — между.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn real_sky_textures() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/weathertexs");
+        let dir = crate::test_snapshot().join("data/weathertexs");
         let mean = |name: &str| dds::load(&dir.join(name)).ok().map(|t| {
             let (map, _) = analyze(&t);
             map.decode_rgba().chunks(4).map(|p| p[3] as f32).sum::<f32>() / (MAP_SIDE * MAP_SIDE) as f32 / 255.0
@@ -918,7 +929,7 @@ mod tests {
                 eprintln!("{:22} покрытие {cover:.2} небо {:.2?} толщина {:.2}", e.file_name().to_string_lossy(), sky.clear, sky.thickness);
             }
         }
-        let (Some(clear), Some(cloudy), Some(overcast)) = (mean("skyclear3.dds"), mean("skycloudy.dds"), mean("skyovercast.dds")) else { return };
+        let (Some(clear), Some(cloudy), Some(overcast)) = (mean("skyclear3.dds"), mean("skycloudy.dds"), mean("skyovercast.dds")) else { panic!("нет текстур неба в снимке") };
         assert!(clear < 0.1, "skyclear3 {clear}");
         assert!(overcast > 0.7, "skyovercast {overcast}");
         assert!(cloudy > clear && cloudy < overcast, "skycloudy {cloudy}");

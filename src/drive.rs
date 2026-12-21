@@ -4223,6 +4223,18 @@ impl Drive {
         Some((name.to_string(), self.physics.car_transform(&self.player.car).w_axis.truncate()))
     }
 
+    pub fn caravan_horn(&self, game: &Game) -> Option<(String, Vec3)> {
+        let tick = (self.clock / physics::STEP as f64).round() as u64;
+        let player = self.physics.car_transform(&self.player.car).w_axis.truncate();
+        self.others.iter().filter(|u| u.pilot.horn_until > tick && !u.dead && !u.hidden)
+            .filter_map(|u| {
+                let name = game.prototype_attr(&u.prototype, "HornSound")?.trim();
+                (!name.is_empty()).then(|| (name, self.physics.car_transform(&u.car).w_axis.truncate()))
+            })
+            .min_by(|a, b| a.1.distance_squared(player).total_cmp(&b.1.distance_squared(player)))
+            .map(|(name, pos)| (name.to_string(), pos))
+    }
+
     /// Частицы разовых эффектов (`Drive::effects`), ещё не рождённые. Зовётся и в начале `sync`, и в конце: эффекты,
     /// добавленные посреди `sync` (взрыв бочки `BreakEffect`, поломка части), в окне иначе забирал звук до следующего
     /// `sync` — взрыв звучал, а частиц не было.
@@ -6790,7 +6802,14 @@ impl Drive {
                 };
                 let target = pilot::Target { point, path_aim: None, bias, stop: !formation_moving, cruise };
                 let recovery = pilot::RecoveryFrame { map: sh.passmap.as_ref(), budget: &recovery_budget };
+                unit.pilot.caravan_player = (!attacking && !self.player.hidden && !self.player.dead
+                    && parent.and_then(|p| sh.world.get(p)).is_some_and(|e| e.class == "CaravanTeam"))
+                    .then(|| self.player.car.body());
+                let horn = unit.pilot.horn_until;
                 let input = unit.pilot.drive(&self.physics, level, &unit.car, unit.size, target, tick, n, Some(recovery));
+                if debug_ai() && horn != unit.pilot.horn_until && unit.pilot.horn_until > tick {
+                    println!("  ИИ: гудок каравана {id} {} у {:.1} {:.1}", unit.prototype, pos.x, pos.z);
+                }
                 unit.car.pilot = Some(input);
                 if debug_ai() && tick % 30 == 0 {
                     let velocity = self.physics.car_velocity(&unit.car);
@@ -7854,22 +7873,22 @@ impl Drive {
     /// `servers.xml` карт `S_THUNDER` записан без файла), здесь звуки берутся из `sounds.xml` — по просьбе пользователя
     /// гром звучит.
     fn sync_inclement(&mut self, game: &Game, level: &Level, renderer: &mut Renderer) {
-        let rain = self.weather.as_ref().and_then(|w| w.rain()).map(|(inc, share)| (inc.clone(), share));
-        let effect = rain.as_ref().map(|(inc, _)| inc.effect.clone());
+        let precipitation = self.weather.as_ref().and_then(|w| w.precipitation()).map(|(inc, share)| (inc.clone(), share));
+        let effect = precipitation.as_ref().map(|(inc, _)| inc.effect.clone());
         if self.rain_for != effect {
             for key in std::mem::take(&mut self.rain_nodes).into_iter().chain(self.rain_sound.take()) {
                 renderer.remove_node(key);
             }
             self.rain_for = effect;
         }
-        if let Some((inc, share)) = rain {
+        if let Some((inc, share)) = precipitation {
             let at = renderer.screen_ray(0.5, 0.0).map(|(eye, finger)| Mat4::from_translation(eye + finger * inc.distance.clamp(0.0, 100.0)));
             if self.rain_nodes.is_empty() && self.rain_sound.is_none() {
                 let start = at.unwrap_or(Mat4::IDENTITY);
                 if renderer.has_effect(&inc.effect) {
                     self.rain_nodes = (0..inc.density).map(|_| renderer.start_node(game, &inc.effect, start)).collect();
                 }
-                if renderer.has_effect(&inc.sound) {
+                if inc.play_sound() && renderer.has_effect(&inc.sound) {
                     self.rain_sound = Some(renderer.start_node(game, &inc.sound, start));
                 }
             }
@@ -8115,7 +8134,8 @@ impl Drive {
             fade: w.fade(),
             shadow_presence: w.shadow_presence(),
             lamp_glow: w.lamp_glow(),
-            inclement: w.rain().map_or(0.0, |(_, share)| share),
+            inclement: w.precipitation().map_or(0.0, |(_, share)| share),
+            rain: w.rain().map_or(0.0, |(_, share)| share),
             wet: w.wet(),
         });
         // Фонари горят, когда погода не показывает теней (`ai::UpdateLights` при смене погоды и времени суток); фары
@@ -13300,8 +13320,9 @@ mod reload_gadget_tests {
     use super::*;
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn cooling_reaches_both_compound_guns_in_combat_spec() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let mut w = world::World::load(&game, &game.root.join("data/maps/r1m1"), "r1m1", 4096.0);
         let v = w.player_vehicle().unwrap();
         for (slot, proto) in generator::default_parts(&game, "Ural01") {
@@ -13325,8 +13346,9 @@ mod reload_gadget_tests {
     /// Шторм (темп 20 в минуту — 3 с, обойма 1, перезарядка 3 с) с гаджетом на −20% перезарядки стреляет раз в 2,4 с,
     /// а не по темпу (решение пользователя 04.11.2026); без гаджета — как прежде, раз в 3 с.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn first_shot_after_reload_ignores_firing_rate() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
         let storm = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap_or_else(|| panic!("{:?}", spec.guns.iter().map(|g| (&g.slot, &g.prototype)).collect::<Vec<_>>()));
         assert_eq!((storm.charge_size, storm.firing_rate, storm.recharging_time), (1, 20.0, 3.0));
@@ -13355,8 +13377,9 @@ mod reload_gadget_tests {
     /// №253: при зажатом огне Шторм кончает перезарядку и начинает новую в одном шаге — число перезаряжающихся орудий
     /// не растёт, но каждая новая перезарядка отмечена (`recharge_began`) и звук `S_RECHARGE_WEAPON` просится.
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn held_fire_marks_every_reload() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "storm01".into())]).unwrap();
         let mut g = spec.guns.iter().find(|g| g.prototype == "storm01").unwrap().clone();
         g.recharging_time = 2.4;
@@ -13378,8 +13401,9 @@ mod reload_gadget_tests {
     /// №238: изношенное орудие (k = 0,75 при половине прочности) стреляет реже и перезаряжается дольше. Шторм: у
     /// целого — раз в 3 с, у изношенного — раз в 4 с; пулемёт без перезарядки в обойме — промежуток 60/(темп·k).
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn worn_gun_fires_slower_and_reloads_longer() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let k = crate::gunwear::factor(50.0, 100.0);
         assert_eq!(k, 0.75);
         let gaps = |proto: &str, wear: f32| {
@@ -13406,8 +13430,9 @@ mod reload_gadget_tests {
     }
 
     #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn lua_gun_state_controls_fire_and_reload_timer() {
-        let game = Game::open(Game::locate(None).unwrap()).unwrap();
+        let game = Game::open(crate::test_snapshot()).unwrap();
         let spec = vehicle::build_with(&game, "Bug01", &[("CABIN_SMALL_GUN".into(), "hornet01".into())]).unwrap();
         let spec = spec.guns.iter().find(|g| g.prototype == "hornet01").unwrap();
         let mut g = Gun::new(spec, 0, 0);
