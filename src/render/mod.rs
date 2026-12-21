@@ -2817,6 +2817,9 @@ impl Renderer {
     /// То же со скином и конфигурацией мешей (люди: голова, одежда — `cfg` объекта).
     pub fn add_dynamic_look(&mut self, game: &Game, model_id: &str, skin: usize, cfg: usize) -> Option<usize> {
         let key = (model_id.to_ascii_lowercase(), skin, cfg);
+        // №510: remove_placement возвращает в пул и модели из статики, миновавшие кэш.
+        // Подготовить материалы до выдачи узла, чтобы при ошибке он остался в пуле.
+        self.cached(game, &key)?;
         if let Some(handle) = self.dynamic_free.get_mut(&key).and_then(Vec::pop) {
             // Логотип прежнего хозяина — назад к логотипу по умолчанию.
             if self.dynamic_logo.remove(&handle).is_some() {
@@ -2829,7 +2832,6 @@ impl Renderer {
             }
             return Some(handle);
         }
-        self.cached(game, &key)?;
         let (mut meshes, materials, radius, model) = self.dynamic_cache[&key].clone();
         // Анимированной модели — свои буферы вершин двигающихся мешей и правки `SetNextForAnimation` модели.
         let edits = self.anim_next.get(&key.0).cloned().unwrap_or_default();
@@ -3926,8 +3928,7 @@ impl Renderer {
             self.lights.moved(&old, c, radius);
         }
         self.dynamic.push(ModelGpu { meshes, shadow_meshes: None, materials, instances, instance_offset, instance_count: 0, casts_shadow, thin_shadow, chunks, anim: Some(Box::new(anim)), cpu: Vec::new(), radius, bounds: self.models[mi].bounds });
-        // Ключ — модель статики: смена скина действием берёт материалы из кэша подвижных; в пул свободных она
-        // не уходит (её не отпускают).
+        // Ключ статики нужен и для смены скина, и для возврата в пул через remove_placement.
         self.dynamic_keys.push((self.static_keys[mi].clone(), radius));
         // Списки подвижных идут вровень по номеру: без этих записей номера всех следующих подвижных в матрицах и
         // эффектах съезжали на единицу, а освобождение последней выходило за край.
