@@ -12,7 +12,13 @@ SAM (`a8bba92`). `Model::parse` выбирает DFT 1/2 или IVR по заг�
 и Convert (ReTRUXX, lib/engine/skelmodel.cpp). В DFT 2 после каждого Geom есть ещё u32,
 назначение не установлено. Чанк 12 пока не разбираем. Маску №5 читает штатный FX.
 На копии разобраны все 1409 SAM, есть кадры всех 10 карт. Scout едет на `r5m1 --skip-intro
---shot scout.png --drive 6 --throttle 0.6`. Остаются лайтмапы diff/atten, player_passmap v3,
+--shot scout.png --drive 6 --throttle 0.6`.
+Лайтмапы (`26114cc`). При пустом LightmapTexture или LoadMe.txt и наличии atten адаптер
+`src/meridian/lightmap.rs` сводит diff и atten по CALCULATE_ATTENUATION_LS. У menu и mp4
+DIFF_TEXS_NUM=1, лишние части игнорируем. Для 2×2 перекрытие находим по совпадению столбцов.
+Суффикс #погода в логе — ключ кэша в памяти. На r5m1 все 12 RGBA с мипами занимают расчётно
+237 МиБ. Проверены 10 карт, переход к ночи на r5m1, r6m2 и sin, 6 кадров ComRem совпали.
+Остаются player_passmap v3,
 DIFFUSE_MAP_1 у road.fx на r6m1, эффекты, методы Lua (на старте SetSkippable и ActivatePerk),
 харизма и перки, применение товаров, журнал и спавн с существующим ИИ.
 
