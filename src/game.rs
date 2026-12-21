@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Game {
     /// Папка, в которой лежит `data`.
     pub root: PathBuf,
-    /// id модели (в нижнем регистре) -> путь к `.gam` от корня игры.
+    /// id модели (в нижнем регистре) -> путь к модели от корня игры.
     models: HashMap<String, String>,
     /// Скин и конфигурация, которые модели задаёт действие (`<action name skin cfg>` в `animmodels.xml`,
     /// `DynamicModel::m_effects[action].skinNum/cfgNum`; -1 — не задаёт).
@@ -229,6 +229,14 @@ impl Game {
         skins.saturating_sub(1)
     }
 
+    /// LoadGrassModel и MeshMaterialManager выбирают расширение по настройке игры.
+    pub fn model_extension(&self) -> &'static str {
+        match self.config_str("loadFromGAM") {
+            Some(v) if v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false") || v == "0" => "sam",
+            _ => "gam",
+        }
+    }
+
     pub fn model_file(&self, id: &str) -> Option<PathBuf> {
         if let Some(f) = self.models.get(&id.to_ascii_lowercase()) {
             return Some(self.resolve(f));
@@ -236,7 +244,7 @@ impl Game {
         // Имя — путь к файлу модели (`<Model Name>` систем частиц `ModelPS`: гильзы `data\models\ammo\*.gam`, №315):
         // оригинал грузит его `AnimatedModel::Load(m_PartsModelName)` прямо по пути, без `animmodels.xml`.
         let path = id.trim();
-        if path.to_ascii_lowercase().ends_with(".gam") {
+        if path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gam") || ext.eq_ignore_ascii_case("sam")) {
             let file = self.resolve(path);
             if file.is_file() {
                 return Some(file);

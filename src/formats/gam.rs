@@ -1,8 +1,7 @@
-//! Модель `.gam` — скомпилированная модель движка m3d (контейнер `ecbnt`, тип `IVR`).
+//! Модель m3d. Скомпилированная GAM (IVR) и исходная SAM (DFT) дают один Model.
 //!
 //! Чанки: 1 заголовок, 2 кости, 4 меши и bbox, 8 анимации (`AnimatedModel::LoadGAM`), 15 скины с материалами,
-//! 16 сетка столкновений, 32 примитивы столкновений, 240 группы мешей. Примитивы на костях
-//! (64) и габариты костей (128) пока не читаются.
+//! 16 сетка столкновений, 32 примитивы столкновений, 240 группы мешей, 64 примитивы на костях, 128 пределы поворота.
 //! Раскладка проверена на всех 1232 моделях игры: каждый чанк мешей кончается ровно на bbox.
 
 // Поля под анимацию, материалы и столкновения читаются уже сейчас, а используются со следующих этапов.
@@ -27,6 +26,8 @@ pub const TEX_CUBE: u32 = 3;
 pub const TEX_PARAMS: u32 = 2;
 /// Детали поверх краски: RGB — рисунок, A — где краска видна.
 pub const TEX_DETAIL: u32 = 4;
+/// Маска окраски SAM (`embm_mask.fx`).
+pub const TEX_MASK: u32 = 5;
 
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -168,6 +169,7 @@ pub struct MeshGroup {
     pub variants: Vec<Vec<u32>>,
 }
 
+#[derive(Default)]
 pub struct Model {
     /// Папка файла — текстуры лежат рядом с моделью.
     pub dir: PathBuf,
@@ -222,10 +224,7 @@ impl Model {
         Self::parse(&bytes, dir).with_context(|| format!("модель {}", path.display()))
     }
 
-    pub fn parse(bytes: &[u8], dir: PathBuf) -> Result<Self> {
-        let file = Tagged::parse(bytes)?;
-        ensure!(file.title() == "IVR", "тип контейнера {:?}, ожидался IVR", file.title());
-
+    fn read_gam(file: &Tagged, dir: PathBuf) -> Result<(Self, usize)> {
         let mut r = file.require(1)?;
         let tri = r.i16()?;
         let skin = r.i16()?;
@@ -282,27 +281,52 @@ impl Model {
             }
         }
 
-        let mut skins = Vec::new();
-        if let Some(mut r) = file.chunk(15) {
-            let skin_count = r.u32()? as usize;
-            for _ in 0..skin_count {
+        Ok((Self { dir, bones, meshes, bbox_min, bbox_max, animations, ..Self::default() }, material_count))
+    }
+
+    pub fn parse(bytes: &[u8], dir: PathBuf) -> Result<Self> {
+        let file = Tagged::parse(bytes)?;
+        let title = file.title();
+        let draft = title == "DFT";
+        let (mut model, material_count) = match title.as_str() {
+            "IVR" => Self::read_gam(&file, dir)?,
+            "DFT" => crate::meridian::sam::read(&file, dir)?,
+            _ => anyhow::bail!("неизвестный тип модели {title:?}"),
+        };
+        let [skins, groups, collision, geoms, hier, limits] =
+            if draft { [8, 9, 5, 7, 10, 11] } else { [15, 240, 16, 32, 64, 128] };
+
+        let layers = if let Some(mut r) = file.chunk(skins) {
+            Some((r.u32()?, r))
+        } else if draft {
+            file.chunk(2).map(|r| (1, r))
+        } else {
+            None
+        };
+        if let Some((count, mut r)) = layers {
+            ensure!((material_count != 0 || count <= 1) && count as usize * material_count <= r.remaining() / 76, "неверное число материалов");
+            for _ in 0..count {
                 let mut materials = Vec::with_capacity(material_count);
                 for _ in 0..material_count {
-                    materials.push(read_material(&mut r)?);
+                    materials.push(read_material(&mut r, draft)?);
                 }
-                skins.push(materials);
+                model.skins.push(materials);
             }
         }
-
-        let mut groups = Vec::new();
-        if let Some(mut r) = file.chunk(240) {
+        if let Some(mut r) = file.chunk(groups) {
             for _ in 0..r.u32()? {
                 let name = r.fixed_str(20)?;
-                r.bytes(8)?; // VisibleAtOnceMin/Max
+                let (max, min) = (r.u32()?, r.u32()?);
                 let mesh_count = r.u32()? as usize;
+                ensure!(mesh_count <= r.remaining() / 4, "обрезана группа {name}");
                 let mut meshes = Vec::with_capacity(mesh_count);
                 for _ in 0..mesh_count {
                     meshes.push(r.u32()?);
+                }
+                if draft {
+                    let variants = crate::meridian::sam::variants(mesh_count as u32, max, min)?;
+                    model.groups.push(MeshGroup { name, meshes, variants });
+                    continue;
                 }
                 let mut variants = Vec::new();
                 for _ in 0..r.u32()? {
@@ -313,13 +337,13 @@ impl Model {
                     }
                     variants.push(ids);
                 }
-                groups.push(MeshGroup { name, meshes, variants });
+                model.groups.push(MeshGroup { name, meshes, variants });
             }
         }
 
-        let mut collision = None;
-        if let Some(mut r) = file.chunk(16) {
+        if let Some(mut r) = file.chunk(collision) {
             let (point_count, triangle_count) = (r.u32()? as usize, r.u32()? as usize);
+            ensure!(point_count * 12 + triangle_count * 6 <= r.remaining(), "обрезана сетка столкновений");
             let mut points = Vec::with_capacity(point_count);
             for _ in 0..point_count {
                 points.push(r.vec3()?);
@@ -329,38 +353,31 @@ impl Model {
                 triangles.push([r.u16()?, r.u16()?, r.u16()?]);
             }
             if !points.is_empty() && !triangles.is_empty() {
-                collision = Some(CollisionMesh { points, triangles });
+                model.collision = Some(CollisionMesh { points, triangles });
             }
         }
-
-        let mut geoms = Vec::new();
-        if let Some(mut r) = file.chunk(32) {
+        let geom = |r: &mut Reader| -> Result<Geom> {
+            let g = Geom { kind: r.i32()?, translation: r.vec3()?, rotation: [r.f32()?, r.f32()?, r.f32()?, r.f32()?], sizes: r.vec3()? };
+            // В DFT 2 перед индексом родительской кости добавлено поле u32.
+            if draft && file.version() == 2 { r.u32()?; }
+            Ok(g)
+        };
+        if let Some(mut r) = file.chunk(geoms) {
             for _ in 0..r.u32()? {
-                geoms.push(Geom {
-                    kind: r.i32()?,
-                    translation: r.vec3()?,
-                    rotation: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
-                    sizes: r.vec3()?,
-                });
+                model.geoms.push(geom(&mut r)?);
             }
         }
-
-        let mut hier_geoms = Vec::new();
-        if let Some(mut r) = file.chunk(64) {
+        if let Some(mut r) = file.chunk(hier) {
             for _ in 0..r.u32()? {
-                let g = Geom { kind: r.i32()?, translation: r.vec3()?, rotation: [r.f32()?, r.f32()?, r.f32()?, r.f32()?], sizes: r.vec3()? };
-                hier_geoms.push((g, r.i32()?));
+                model.hier_geoms.push((geom(&mut r)?, r.i32()?));
             }
         }
-
-        let mut limits = Vec::new();
-        if let Some(mut r) = file.chunk(128) {
+        if let Some(mut r) = file.chunk(limits) {
             for _ in 0..r.u32()? {
-                limits.push((r.u32()?, r.vec3()?, r.vec3()?));
+                model.limits.push((r.u32()?, r.vec3()?, r.vec3()?));
             }
         }
-
-        Ok(Self { dir, bones, meshes, skins, groups, collision, geoms, hier_geoms, limits, bbox_min, bbox_max, animations })
+        Ok(model)
     }
 
     /// Положение кости в осях модели: своя трансформация поверх цепочки родителей.
@@ -519,7 +536,7 @@ fn read_mesh(r: &mut Reader) -> Result<Mesh> {
     Ok(Mesh { name, mesh_type, node, material, logo, vertices, indices, local, influences })
 }
 
-fn read_material(r: &mut Reader) -> Result<Material> {
+fn read_material(r: &mut Reader, draft: bool) -> Result<Material> {
     let mut color = || -> Result<[f32; 4]> { Ok([r.f32()?, r.f32()?, r.f32()?, r.f32()?]) };
     let diffuse = color()?;
     let ambient = color()?;
@@ -527,7 +544,8 @@ fn read_material(r: &mut Reader) -> Result<Material> {
     let emissive = color()?;
     let specular_power = r.f32()?;
     let texture_count = r.u32()?;
-    let shader = r.fixed_str(100)?;
+    let len = if draft { r.u32()? as usize } else { 100 };
+    let shader = r.fixed_str(len)?;
     let mut textures = Vec::new();
     for _ in 0..texture_count {
         let file = r.fixed_str(40)?;

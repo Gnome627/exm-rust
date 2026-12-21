@@ -47,12 +47,7 @@ pub fn load(game: &Game, path: &Path, terrain: &Terrain, roads: &[RoadBatch]) ->
         .filter(|s| !s.is_empty())
         .take(model_count)
         .map(|s| {
-            // В путях записано `.sam`, на диске лежат скомпилированные `.gam`.
-            let name = String::from_utf8_lossy(s).replace('\\', "/");
-            let mut model = game.root.join(name);
-            if model.extension().is_some_and(|e| e.eq_ignore_ascii_case("sam")) {
-                model.set_extension("gam");
-            }
+            let model = game.resolve(&String::from_utf8_lossy(s)).with_extension(game.model_extension());
             GrassKind { model, instances: Vec::new() }
         })
         .collect();

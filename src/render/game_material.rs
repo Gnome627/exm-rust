@@ -83,6 +83,7 @@ impl Program {
                     "BUMP_MAP_0" => gam::TEX_BUMP,
                     "LIGHT_MAP_0" => gam::TEX_PARAMS,
                     "CUBE_MAP_0" => gam::TEX_CUBE,
+                    "MASK_MAP_0" => gam::TEX_MASK,
                     _ => bail!("неподдерживаемая семантика текстуры {semantic}"),
                 })
             };

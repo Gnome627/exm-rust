@@ -2135,7 +2135,8 @@ impl Renderer {
             game_fx: HashMap::new(),
         };
         // Логотипы группировок (`MeshMaterialManager::Init`): модель скинов-логотипов и группировка → логотип.
-        let logos = gam::Model::load(&game.root.join("data/models/Logos/Logos.gam")).ok().map(std::sync::Arc::new);
+        let logos = game.root.join("data/models/Logos/Logos").with_extension(game.model_extension());
+        let logos = gam::Model::load(&logos).ok().map(std::sync::Arc::new);
         let belong_path = game.config_str("pathToBelongsToLogos").unwrap_or("data\\models\\BelongsToLogos.xml").replace('\\', "/");
         let belong_logos: HashMap<i32, usize> = crate::formats::xml::load(&game.root.join(belong_path))
             .map(|doc| doc.children_named("Belong").filter_map(|b| Some((b.attr("id")?.trim().parse().ok()?, b.attr("logo")?.trim().parse().ok()?))).collect())
