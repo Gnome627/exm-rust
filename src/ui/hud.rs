@@ -1350,6 +1350,9 @@ impl Hud {
     fn setup_damage_info(&mut self) {
         let Some(&root) = self.windows.get("IW_WND_DAMAGEINFO") else { return };
         self.damage = DamageInfo::setup(&mut self.ui, root, false);
+        if self.damage.fuel.is_some() {
+            crate::meridian::ui::campaign_gauges(&mut self.ui, root);
+        }
     }
 
     /// `SpeedometerWnd::GameDataSetup`: табло скорости из `wndSpeedNumber`, стрелка — иконка

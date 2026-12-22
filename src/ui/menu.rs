@@ -699,6 +699,7 @@ impl Menu {
             menu.add_audio_device_row(sound, video);
         }
         if let (Some(video), Some(game_page)) = (pages[0], pages[3]) {
+            crate::meridian::ui::video_options(&mut menu.ui, video);
             menu.add_fullscreen_row(video, game_page);
             menu.add_fps_rows(video, game_page);
         }
@@ -2515,7 +2516,7 @@ impl Menu {
         match self.top() {
             Some(Top::Main) => self.main_click(game, &name),
             Some(Top::Difficulty) if name == "btnChose" => self.close_difficulty(true),
-            Some(Top::Difficulty) if name == "btnCancel" => self.close_difficulty(false),
+            Some(Top::Difficulty) if matches!(name.as_str(), "btnCancel" | "btnBack") => self.close_difficulty(false),
             Some(Top::Game) => {
                     self.game_click(game, id, item_id);
             }
@@ -3128,10 +3129,14 @@ impl Menu {
         let btn_y = sep_y + sc(15.0);
         let emboss = find(self, "emboss_btnChose");
         let bw = self.ui.wnds[btn].bounds.w;
-        let mut cancel = self.ui.wnds[btn].clone();
-        (cancel.name, cancel.caption, cancel.tip, cancel.children) = ("btnCancel".into(), self.ui.string("Cancel"), String::new(), Vec::new());
-        let cancel = self.ui.add(cancel, d);
-        self.register(game, cancel);
+        // В М113 «Назад» уже зарегистрирована вместе с окном.
+        let cancel = find(self, "btnBack").or_else(|| find(self, "btnCancel")).unwrap_or_else(|| {
+            let mut cancel = self.ui.wnds[btn].clone();
+            (cancel.name, cancel.caption, cancel.tip, cancel.children) = ("btnCancel".into(), self.ui.string("Cancel"), String::new(), Vec::new());
+            let id = self.ui.add(cancel, d);
+            self.register(game, id);
+            id
+        });
         if let Some(wd) = self.widgets.get_mut(&btn) {
             wd.caption = tr("newgame.start").into();
         }
@@ -3140,13 +3145,15 @@ impl Menu {
             self.ui.wnds[b].bounds = Rect::new(x, btn_y, bw, sc(45.0));
         }
         if let Some(e) = emboss {
-            let mut copy = self.ui.wnds[e].clone();
-            copy.children.clear();
-            copy.bounds.x = cx + sc(10.0) - sc(2.0);
-            copy.bounds.y = btn_y - sc(3.0);
+            let back = find(self, "emboss_btnBack").or_else(|| find(self, "emboss_btnCancel")).unwrap_or_else(|| {
+                let mut copy = self.ui.wnds[e].clone();
+                copy.children.clear();
+                self.ui.add(copy, d)
+            });
+            self.ui.wnds[back].bounds.x = cx + sc(10.0) - sc(2.0);
+            self.ui.wnds[back].bounds.y = btn_y - sc(3.0);
             self.ui.wnds[e].bounds.x = cx - sc(10.0) - bw - sc(2.0);
             self.ui.wnds[e].bounds.y = btn_y - sc(3.0);
-            self.ui.add(copy, d);
         }
         // Первый ребёнок — сверху: новые окна встали в конец, под рамку; рамку — снова вниз.
         self.ui.wnds[d].children.retain(|&c| c != frame);
@@ -3815,6 +3822,46 @@ mod tests {
         assert_eq!(m.top(), Some(Top::Main));
         assert!(!m.take_acts().iter().any(|a| matches!(a, Act::NewGame)));
         let _ = std::fs::remove_dir_all(&m.root_dir);
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn meridian_back_button() {
+        let (game, mut m) = menu();
+        let (d, _) = m.difficulty.unwrap();
+        let back = m.ui.find(d, "btnCancel").unwrap();
+        m.ui.wnds[back].name = "btnBack".into();
+        let frame = m.ui.wnds[d].children.iter().copied().filter(|&id| m.ui.wnds[id].name == "emboss_btnChose")
+            .max_by(|&a, &b| m.ui.wnds[a].bounds.x.total_cmp(&m.ui.wnds[b].bounds.x)).unwrap();
+        m.ui.wnds[frame].name = "emboss_btnBack".into();
+        let count = m.ui.wnds[d].children.len();
+        m.build_new_game(&game, d, None);
+        assert_eq!(m.ui.wnds[d].children.len(), count);
+        m.open_main(&game);
+        let new_game = find(&m, Top::Main, "itemNewGame");
+        click(&mut m, &game, new_game);
+        assert_eq!(m.top(), Some(Top::Difficulty));
+        click(&mut m, &game, back);
+        assert_eq!(m.top(), Some(Top::Main));
+        assert!(!m.take_acts().contains(&Act::NewGame));
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn meridian_bloom_scrolls_with_video_rows() {
+        let (_, mut m) = menu();
+        let page = m.options.as_ref().unwrap().pages[0].unwrap();
+        let ids = ["cbBlum", "emboss_cbBlum", "lblBlum"].map(|name| {
+            let id = m.ui.find(page, name).unwrap();
+            m.ui.wnds[id].name = name.replace("Blum", "Bloom");
+            id
+        });
+        crate::meridian::ui::video_options(&mut m.ui, page);
+        let line = m.page_child(0, "wndLine2").unwrap();
+        m.ui.wnds[line].bounds.y = m.video_y("lblFullScreen").unwrap();
+        m.update_page(0);
+        assert!(m.video_rows().iter().any(|row| ids.iter().all(|id| row.contains(id))));
+        assert!(ids.iter().all(|&id| !m.ui.wnds[id].visible()));
     }
 
     #[test]
