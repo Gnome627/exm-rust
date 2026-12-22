@@ -30,7 +30,7 @@ pub struct Bindings {
 impl Bindings {
     /// GameImpulse::HandleBinding: неизвестная часть набора пропускается; нужен хотя бы один правильный ключ.
     pub(crate) fn native_binding(&mut self, mode: &str, keys: &[String], impulse: &str, unbind: bool) -> i32 {
-        if !MODES.contains(&mode) || impulse_id(impulse).is_none() { return 0 }
+        if mode_index(mode).is_none() || impulse_id(impulse).is_none() { return 0 }
         let ids: BTreeSet<_> = keys.iter().filter_map(|k| key_id(k)).collect();
         if ids.is_empty() { return 0 }
         let keys: Vec<_> = ids.into_iter().filter_map(key_id_name).map(str::to_string).collect();
@@ -88,24 +88,28 @@ impl Bindings {
     /// Импульс режима `GS_GAME` на этот набор клавиш (`GetImpulseForKeys`): набор совпадает целиком,
     /// без учёта порядка.
     pub fn impulse_for(&self, keys: &[String]) -> Option<&str> {
-        self.list.iter().find(|b| b.mode == "GS_GAME" && same_keys(&b.keys, keys)).map(|b| b.impulse.as_str())
+        self.list.iter().find(|b| mode_index(&b.mode) == Some(0) && same_keys(&b.keys, keys)).map(|b| b.impulse.as_str())
     }
 
     /// `BindKey3`: привязать набор к импульсу в `GS_GAME`.
     pub fn bind(&mut self, impulse: &str, keys: &[String]) {
         if !keys.is_empty() {
-            self.list.push(Binding { mode: "GS_GAME".into(), keys: keys.to_vec(), impulse: impulse.into() });
+            let mode = if self.list.iter().any(|b| crate::meridian::input::is_mode(&b.mode)) { "CS_VEHICLE" } else { "GS_GAME" };
+            self.list.push(Binding { mode: mode.into(), keys: keys.to_vec(), impulse: impulse.into() });
         }
     }
 
     /// `UnbindKey3`: отвязать набор от импульса в `GS_GAME`.
     pub fn unbind(&mut self, impulse: &str, keys: &[String]) {
-        self.list.retain(|b| !(b.mode == "GS_GAME" && b.impulse == impulse && same_keys(&b.keys, keys)));
+        self.list.retain(|b| !(mode_index(&b.mode) == Some(0) && b.impulse == impulse && same_keys(&b.keys, keys)));
     }
 
     /// Текст скрипта раскладки (`SaveToProfile`): по строке `IMPULSES:BindKey<n>` на привязку.
     pub fn to_lua(&self) -> String {
         let mut out = String::from("-- Раскладка клавиш, записанная движком exm (настройки, вкладка «Управление»).\nIMPULSES:UnbindAll()\n");
+        if self.list.iter().any(|b| crate::meridian::input::is_mode(&b.mode)) {
+            out.insert_str(0, "IMPULSES = GET_GLOBAL_OBJECT \"IMPULSES\"\n");
+        }
         for b in &self.list {
             let keys: Vec<String> = b.keys.iter().map(|k| format!("\"{k}\"")).collect();
             out += &format!("IMPULSES:BindKey{}(\"{}\",{},\"{}\")\n", b.keys.len(), b.mode, keys.join(","), b.impulse);
@@ -128,7 +132,7 @@ impl Bindings {
 
     /// Клавиши импульса в режиме `GS_GAME` по наборам (`GetKeysForImpulse(id, 0)`): имена `KEY_…`.
     pub fn keys_for(&self, impulse: &str) -> Vec<Vec<String>> {
-        self.list.iter().filter(|b| b.mode == "GS_GAME" && b.impulse == impulse).map(|b| b.keys.clone()).collect()
+        self.list.iter().filter(|b| mode_index(&b.mode) == Some(0) && b.impulse == impulse).map(|b| b.keys.clone()).collect()
     }
 }
 
@@ -189,6 +193,12 @@ fn same_keys(a: &[String], b: &[String]) -> bool {
 
 /// Режимы игры (`l_gameModeNames`).
 pub const MODES: [&str; 4] = ["GS_GAME", "GS_CINEMATIC", "GS_MAINMENU", "GS_INITIALIZATION"];
+
+/// Имена режима из раскладки не меняем: при сохранении они нужны оригинальной игре.
+pub(crate) fn mode_index(mode: &str) -> Option<usize> {
+    let mode = crate::meridian::input::base_mode(mode).unwrap_or(mode);
+    MODES.iter().position(|m| *m == mode)
+}
 
 /// Импульсы и их номера (`l_impulseNames`): номер нужен окнам (`m_impulseToEvent`) и порядку событий.
 pub const IMPULSE_IDS: [(&str, i32); 56] = [
@@ -706,7 +716,7 @@ impl Impulses {
     pub fn rebind(&mut self, bindings: &Bindings) {
         self.stations.clear();
         for b in &bindings.list {
-            let Some(mode) = MODES.iter().position(|m| *m == b.mode) else { continue };
+            let Some(mode) = mode_index(&b.mode) else { continue };
             let ks: KeysSet = b.keys.iter().filter_map(|k| key_id(k)).collect();
             let Some(imp) = impulse_id(&b.impulse) else { continue };
             if ks.is_empty() {
@@ -869,6 +879,69 @@ mod tests {
 
     fn game() -> Game {
         Game::open(crate::test_snapshot()).expect("игра")
+    }
+
+    #[test]
+    fn meridian_control_states() {
+        // Имена режимов и импульсов — из defaultkeybindings.lua М113.
+        let mut b = Bindings { list: run(br#"
+            IMPULSES = GET_GLOBAL_OBJECT "IMPULSES"
+            IMPULSES:UnbindAll()
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_W", "IM_CAR_ACC")
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_D", "IM_CAR_RIGHT")
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_LBUTTON", "IM_CAR_FIRE_0")
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_I", "IM_UI_INVENTORY")
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_ESCAPE", "IM_MODE_GAME_MENU")
+            IMPULSES:BindKey1("CS_VEHICLE", "KEY_MWHEEL", "IM_GAME_ZOOM_CAMERA")
+            IMPULSES:BindKey1("CS_DOT", "KEY_SPACE", "IM_CAR_FIRE_ALL")
+            IMPULSES:BindKey1("CS_TEAM_JOINING", "KEY_TAB", "IM_UI_MENUBOOK")
+            IMPULSES:BindKey1("CS_CINEMATIC", "KEY_ESCAPE", "IM_CINEMATIC_SKIP")
+            IMPULSES:BindKey1("CS_CINEMATIC", "KEY_SPACE", "IM_CINEMATIC_SKIP_MSG")
+            IMPULSES:BindKey1("CS_MAINMENU", "KEY_ESCAPE", "IM_MODE_GAME_MENU")
+        "#).unwrap() };
+        let mut imp = Impulses::new(&b);
+        imp.keyboard(KeyCode::KeyW, true, 0);
+        imp.keyboard(KeyCode::KeyD, true, 0);
+        assert!(imp.peek("IM_CAR_ACC") && imp.peek("IM_CAR_RIGHT"));
+        imp.keyboard(KeyCode::KeyW, false, 0);
+        assert!(!imp.peek("IM_CAR_ACC") && imp.peek("IM_CAR_RIGHT"));
+        imp.key(KEY_LBUTTON, true, 0, 0.0);
+        assert!(imp.peek("IM_CAR_FIRE_0"));
+        imp.key(KEY_MWHEEL, true, 0, 1.0);
+        assert!(imp.take_events().iter().any(|e| e.name() == "IM_GAME_ZOOM_CAMERA"));
+        imp.keyboard(KeyCode::KeyI, true, 0);
+        assert!(imp.peek("IM_UI_INVENTORY"));
+        imp.keyboard(KeyCode::Space, true, 0);
+        imp.keyboard(KeyCode::Tab, true, 0);
+        assert!(!imp.peek("IM_CAR_FIRE_ALL") && !imp.peek("IM_UI_MENUBOOK"));
+        imp.reset_all(true);
+        imp.keyboard(KeyCode::Escape, true, 1);
+        assert!(imp.peek("IM_CINEMATIC_SKIP") && !imp.peek("IM_MODE_GAME_MENU"));
+        imp.reset_all(true);
+        imp.keyboard(KeyCode::Escape, true, 2);
+        assert!(imp.peek("IM_MODE_GAME_MENU") && !imp.peek("IM_CINEMATIC_SKIP"));
+
+        let old = ["KEY_I".to_string()];
+        let new = ["KEY_E".to_string()];
+        assert_eq!(b.keys_for("IM_UI_INVENTORY"), vec![old.to_vec()]);
+        assert_eq!(b.impulse_for(&old), Some("IM_UI_INVENTORY"));
+        b.unbind("IM_UI_INVENTORY", &old);
+        b.bind("IM_UI_INVENTORY", &new);
+        assert_eq!(b.native_binding("CS_VEHICLE", &["KEY_F".into()], "IM_CAR_HORN", false), 1);
+        let saved = b.to_lua();
+        assert!(saved.contains("\"CS_VEHICLE\",\"KEY_E\",\"IM_UI_INVENTORY\""));
+        assert!(saved.contains("\"CS_DOT\"") && saved.contains("\"CS_TEAM_JOINING\""));
+        assert!(!saved.contains("GS_GAME"));
+        let b = Bindings { list: run(saved.as_bytes()).unwrap() };
+        assert_eq!(b.keys_for("IM_UI_INVENTORY"), vec![new.to_vec()]);
+        imp.reset_all(true);
+        imp.rebind(&b);
+        imp.keyboard(KeyCode::KeyI, true, 0);
+        assert!(!imp.peek("IM_UI_INVENTORY"));
+        imp.keyboard(KeyCode::KeyE, true, 0);
+        assert!(imp.peek("IM_UI_INVENTORY"));
+        imp.keyboard(KeyCode::KeyF, true, 0);
+        assert!(imp.peek("IM_CAR_HORN"));
     }
 
     #[test]

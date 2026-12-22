@@ -1757,7 +1757,7 @@ fn load_icons(game: &Game, level: &str) -> HashMap<String, [Option<PathBuf>; 2]>
 fn impulse_keys(game: &Game) -> HashMap<String, Vec<Vec<String>>> {
     let b = crate::input::Bindings::load(game);
     let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    for x in b.list.iter().filter(|x| x.mode == "GS_GAME") {
+    for x in b.list.iter().filter(|x| crate::input::mode_index(&x.mode) == Some(0)) {
         out.entry(x.impulse.clone()).or_default().push(x.keys.clone());
     }
     out
