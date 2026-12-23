@@ -106,6 +106,7 @@ pub enum GunKind {
 /// Снаряд орудия (`BulletPrototype`).
 #[derive(Clone)]
 pub struct Shell {
+    pub size: Vec3,
     /// Прототип снаряда (у дымовой завесы — её локация с `TTL`, `ActivateTime`, `Effect`).
     pub prototype: String,
     pub model: Option<String>,
@@ -618,6 +619,7 @@ fn place(game: &Game, proto: &str, slot: &str, point: Option<&str>, parent: Mat4
             recoil: number("RecoilForce").unwrap_or(0.0),
             blast: game.prototype_attr(proto, "BlastWavePrototype").and_then(|b| game.blast(b)),
             shell: Shell {
+                size: vec3(game.prototype_attr(shell_proto, "Size")).unwrap_or(Vec3::ZERO),
                 prototype: shell_proto.to_string(),
                 model: game.prototype_model(shell_proto).filter(|m| game.model_file(m).is_some()).map(str::to_ascii_lowercase),
                 velocity: shell_number("Velocity").unwrap_or(0.0),
