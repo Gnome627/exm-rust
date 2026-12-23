@@ -64,7 +64,7 @@ impl Graph {
                 let mut index = |which: usize, yes: bool| if yes { let i = counts[which]; counts[which] += 1; Some(i) } else { None };
                 let placement = index(0, matches!(class.as_str(), "SgAnimatedModelNode" | "SgGameUnitNode" | "SgStaticModelNode") && g.models.contains_key(&model));
                 let sound = index(1, class == "SgSoundSourceNode" && node.attr("id").is_some());
-                let particle = index(2, class == "SgParticlesNode" && node.attr("id").is_some());
+                let particle = index(2, matches!(class.as_str(), "SgParticlesNode" | "SgParticlesOpaqueNode") && node.attr("id").is_some());
                 let id = g.add(Node { name: node.attr("name").unwrap_or("").into(), model, class, pos,
                     rot: crate::level::parse_rot(node.attr_floats("rot")), expires: None, remove_if_free: false,
                     sound_live: None, sound_keys: Vec::new(), spawn: false, children: Vec::new(),

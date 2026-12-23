@@ -7,6 +7,21 @@
 use crate::formats::xml;
 use crate::game::Game;
 use glam::Vec3;
+
+#[derive(Clone, Debug)]
+pub struct ParticleNode {
+    pub id: String,
+    pub opaque: bool,
+    pub scale: Vec3,
+}
+
+/// SgNode::ReadFromXml считает нулевой X отсутствующим масштабом.
+pub fn node_scale(n: &xml::Element) -> Vec3 {
+    match n.attr_floats("scale").as_deref() {
+        Some(&[x, y, z, ..]) if x != 0.0 => Vec3::new(x, y, z),
+        _ => Vec3::ONE,
+    }
+}
 use std::collections::HashMap;
 
 /// Источник звука заготовки: звук `sounds.xml` и петля (`looped`, по умолчанию 1).
@@ -22,7 +37,7 @@ pub struct SoundNode {
 pub struct Prefab {
     pub variants: Vec<Vec<SoundNode>>,
     /// Системы частиц вариантов (`SgParticlesNode`: `id` сервера частиц) и узел ли это `SgParticlesOpaqueNode`.
-    pub particles: Vec<Vec<(String, bool)>>,
+    pub particles: Vec<Vec<ParticleNode>>,
     /// Источники света вариантов: точечный свет (`SgPointLightSourceNode`, `id` в `LightsServer`) или прожектор
     /// (`SgProjectorNode`, `id` в `ProjectorsServer`; `true`) — фары машин на `LP_PROJECTOR`.
     pub lights: Vec<Vec<(String, bool)>>,
@@ -39,7 +54,7 @@ impl Prefab {
 
     /// Источники звука варианта по случайному числу `r`.
     /// Системы частиц варианта по случайному числу `r`.
-    pub fn particle_ids(&self, r: u32) -> &[(String, bool)] {
+    pub fn particle_ids(&self, r: u32) -> &[ParticleNode] {
         if self.particles.is_empty() {
             return &[];
         }
@@ -103,7 +118,7 @@ impl Library {
                     collect_sounds(node, &mut v);
                     p.variants.push(v);
                     let mut ps = Vec::new();
-                    collect_particles(node, &mut ps);
+                    collect_particles(node, if multi { node_scale(n) } else { Vec3::ONE }, &mut ps);
                     p.particles.push(ps);
                     let mut ls = Vec::new();
                     collect_lights(node, &mut ls);
@@ -161,15 +176,16 @@ impl Library {
 
 /// Системы частиц в заготовке: сам узел и потомки (`SgParticlesNode` и его подкласс `SgParticlesOpaqueNode` —
 /// кольца взрывов на земле, их граф рисует в непрозрачном проходе).
-fn collect_particles(n: &xml::Element, out: &mut Vec<(String, bool)>) {
+fn collect_particles(n: &xml::Element, parent: Vec3, out: &mut Vec<ParticleNode>) {
+    let scale = parent * node_scale(n);
     let class = n.attr("class").map(str::trim);
     if matches!(class, Some("SgParticlesNode" | "SgParticlesOpaqueNode")) {
         if let Some(id) = n.attr("id") {
-            out.push((id.trim().to_string(), class == Some("SgParticlesOpaqueNode")));
+            out.push(ParticleNode { id: id.trim().to_string(), opaque: class == Some("SgParticlesOpaqueNode"), scale });
         }
     }
     for c in n.children_named("Node") {
-        collect_particles(c, out);
+        collect_particles(c, scale, out);
     }
 }
 
@@ -249,6 +265,20 @@ impl ModelEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_scale_is_inherited_per_branch() {
+        let root = xml::parse(r#"<Node scale="3 3 3">
+            <Node class="SgParticlesNode" id="fire" scale="0.5 0.5 0.5"/>
+            <Node class="SgParticlesOpaqueNode" id="ring"/>
+            <Node class="SgParticlesNode" id="smoke" scale="0 0 0"/>
+        </Node>"#).unwrap();
+        let mut nodes = Vec::new();
+        collect_particles(&root, Vec3::ONE, &mut nodes);
+        assert_eq!(nodes.iter().map(|n| n.scale).collect::<Vec<_>>(),
+            [Vec3::splat(1.5), Vec3::splat(3.0), Vec3::splat(3.0)]);
+        assert!(nodes[1].opaque);
+    }
 
     /// Выстрел орудия: звук на `LP_FIRE01` действия `MOVE1`; смена на `STAND1` гасит его, повтор — перезапуск.
     #[test]

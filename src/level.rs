@@ -201,7 +201,7 @@ pub struct Level {
     /// Источники звука обстановки из `world.xml` (`SgSoundSourceNode`: ветер, вода): звук, место, петля.
     pub sounds: Vec<(String, Vec3, bool)>,
     /// Частицы обстановки из `world.xml` (`SgParticlesNode`: дым, огонь): система и матрица узла.
-    pub particles: Vec<(String, glam::Mat4)>,
+    pub particles: Vec<(crate::effects::ParticleNode, glam::Mat4)>,
     /// Стартовая камера из секции CAMERA: позиция и углы в градусах.
     pub camera: Option<(Vec3, f32, f32)>,
     /// Машина игрока из `dynamicscene.xml`.
@@ -820,7 +820,7 @@ impl Level {
         match xml::load(&dir.join("world.xml")) {
             Ok(world) => {
                 for node in &world.children {
-                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, &terrain, game, &mut placements, &mut sounds, &mut particles);
+                    collect_world(node, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, &terrain, game, &mut placements, &mut sounds, &mut particles);
                 }
             }
             Err(e) => eprintln!("world.xml: {e:#}"),
@@ -1002,7 +1002,7 @@ pub(crate) fn parse_rot(v: Option<Vec<f32>>) -> Quat {
 
 /// Статичная обстановка из `world.xml`: дерево узлов, координаты детей — от родителя.
 #[allow(clippy::too_many_arguments)]
-fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>, sounds: &mut Vec<(String, Vec3, bool)>, particles: &mut Vec<(String, glam::Mat4)>) {
+fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, parent_scale: Vec3, terrain: &Terrain, game: &Game, out: &mut Vec<Placement>, sounds: &mut Vec<(String, Vec3, bool)>, particles: &mut Vec<(crate::effects::ParticleNode, glam::Mat4)>) {
     if !node.name.eq_ignore_ascii_case("Node") {
         return;
     }
@@ -1029,13 +1029,17 @@ fn collect_world(node: &xml::Element, parent_pos: Vec3, parent_rot: Quat, terrai
             sounds.push((id.trim().to_string(), pos, looped));
         }
     }
-    if class == "SgParticlesNode" {
+    let particle_scale = parent_scale * crate::effects::node_scale(node);
+    if matches!(class, "SgParticlesNode" | "SgParticlesOpaqueNode") {
         if let Some(id) = node.attr("id") {
-            particles.push((id.trim().to_string(), glam::Mat4::from_rotation_translation(rot, pos)));
+            let spec = crate::effects::ParticleNode {
+                id: id.trim().to_string(), opaque: class == "SgParticlesOpaqueNode", scale: particle_scale,
+            };
+            particles.push((spec, glam::Mat4::from_rotation_translation(rot, pos)));
         }
     }
     for child in &node.children {
-        collect_world(child, pos, rot, terrain, game, out, sounds, particles);
+        collect_world(child, pos, rot, particle_scale, terrain, game, out, sounds, particles);
     }
 }
 
@@ -1340,6 +1344,32 @@ fn collect_wires(scene: &xml::Element, game: &Game, out: &mut Vec<Placement>, wi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn world_particle_scale_reaches_fire_and_ring() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        let root = xml::parse(r#"<Node scale="2 2 2" org="10 15 20">
+            <Node class="SgParticlesOpaqueNode" id="PS_VEN_WSPLASH_RING" scale="3 3 3"/>
+            <Node class="SgParticlesNode" id="PS_WHEEL_FIRE_BIG_MAIN1" scale="0.25 0.25 0.25"/>
+        </Node>"#).unwrap();
+        let terrain = Terrain { n: 2, heights: vec![0.0; 4] };
+        let mut nodes = Vec::new();
+        collect_world(&root, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, &terrain, &game,
+            &mut Vec::new(), &mut Vec::new(), &mut nodes);
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].0.opaque && !nodes[1].0.opaque);
+        for ((spec, at), scale) in nodes.into_iter().zip([6.0, 0.5]) {
+            assert_eq!(spec.scale, Vec3::splat(scale));
+            assert_eq!(at.w_axis.truncate(), Vec3::new(10.0, 15.0, 20.0));
+            let mut ps = crate::particles::Particles::new(&game, None, None);
+            let key = ps.spawn(&game, None, &[spec], at, false).unwrap();
+            assert!((0..60).any(|_| {
+                ps.update(17, None);
+                ps.node_particles(key) > 0
+            }));
+        }
+    }
 
     #[test]
     #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]

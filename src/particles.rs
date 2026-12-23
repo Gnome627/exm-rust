@@ -753,8 +753,16 @@ impl System {
         self.blend_slots(prev, next, tt as f64, fader as f64)
     }
 
+    /// ReTRUXX ParticleSystem::EmitScale. У локальных систем масштаб уже в матрице отрисовки.
+    fn emission(&self, l: &List) -> (Mat3, f32) {
+        let basis = Mat3::from_mat4(l.xform);
+        let scale = l.world_scale();
+        let orient = if scale == 1.0 { basis } else { basis * scale.recip() };
+        (orient, if self.update_xform { self.scaleparts } else { self.scaleparts * scale })
+    }
+
     /// `setParticleSize`.
-    fn particle_size(&self, p: &Particle) -> f32 {
+    fn particle_size(&self, p: &Particle, emit_scale: f32) -> f32 {
         let life = (p.ttl - p.fade) / p.ttl;
         let mut slot = (life * TD as f32) as i32;
         let tt = (life - slot as f32 * INV_TD) * TD as f32;
@@ -764,7 +772,7 @@ impl System {
             slot = slot.max(0);
             (self.sizes[slot as usize + 1] - self.sizes[slot as usize]) * tt + self.sizes[slot as usize]
         };
-        self.scaleparts * size
+        emit_scale * size
     }
 
     /// `ParticleSystem::Reset`.
@@ -788,9 +796,9 @@ impl System {
             (l.numvert, l.backflag) = if !self.forv && !self.back { (last, true) } else if self.forv { (0, false) } else { (last, true) };
         }
         l.start1 = (self.emitter.wtime.start - self.emitter.start) * rng.unit() + self.emitter.start;
-        let local = Mat3::from_mat4(l.xform);
+        let (local, emit_scale) = self.emission(l);
         for a in &self.attrs {
-            a.init_list(l, &local, self.orient, self.scaleparts, rng);
+            a.init_list(l, &local, self.orient, emit_scale, rng);
         }
         l.origin += dest;
     }
@@ -805,9 +813,9 @@ impl System {
         p.dir = at.normalize_or_zero();
         p.locorigin = at;
         p.forigin = at;
-        let local = Mat3::from_mat4(l.xform);
+        let (local, emit_scale) = self.emission(l);
         for a in &self.attrs {
-            a.init_particle(&mut p, l.time, &local, self.orient, self.scaleparts, rng);
+            a.init_particle(&mut p, l.time, &local, self.orient, emit_scale, rng);
         }
         if !self.update_xform {
             p.vel += l.world_vel * self.parent_dep;
@@ -816,7 +824,7 @@ impl System {
         p.rotaccel = Vec3::ZERO;
         p.ttl = p.fade;
         p.origin = l.xform.w_axis.truncate();
-        p.size = self.particle_size(&p) * l.size_mul;
+        p.size = self.particle_size(&p, emit_scale) * l.size_mul;
         p.clr = fade_alpha(self.particle_color(&p, 1.0), l.alpha_mul);
         l.particles.insert(0, p);
     }
@@ -849,20 +857,20 @@ impl System {
                 l.rand_shader = rng.range(0.0, 1.0);
             }
         }
-        let local = Mat3::from_mat4(l.xform);
+        let (local, emit_scale) = self.emission(l);
         for a in &mut self.attrs {
             a.set_state(l.time);
         }
         if self.class == Class::PhysicModel {
-            self.update_physic(l, dt, &local, rng, splinters);
+            self.update_physic(l, dt, &local, emit_scale, rng, splinters);
             return;
         }
         let time = l.time;
         let origin = l.xform.w_axis.truncate();
-        let inverse_local = (airflow.is_some() && self.update_xform).then(|| local.inverse());
+        let inverse_local = (airflow.is_some() && self.update_xform).then(|| Mat3::from_mat4(l.xform).inverse());
         l.particles.retain_mut(|p| {
             for a in &self.attrs {
-                a.affect_particle(p, time, &local, self.orient, self.scaleparts, rng);
+                a.affect_particle(p, time, &local, self.orient, emit_scale, rng);
             }
             self.emitter.local_stop(p, time);
             p.fade -= dt;
@@ -881,7 +889,7 @@ impl System {
                 p.origin = origin;
             }
             if let Some(air) = airflow {
-                let at = if self.update_xform { origin + local * p.locorigin } else { p.origin + p.locorigin };
+                let at = if self.update_xform { l.xform.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
                 // По мере рассеивания клуб всё быстрее подхватывает ветер, а порывы растягивают шлейф.
                 let age = 1.0 - p.fade / p.ttl;
                 let gust = air.gust_at(Vec2::new(at.x, at.z));
@@ -896,7 +904,7 @@ impl System {
             true
         });
         for a in &self.attrs {
-            a.affect_list(l, &local, self.orient, self.scaleparts, rng);
+            a.affect_list(l, &local, self.orient, emit_scale, rng);
         }
         l.step(dt);
         let emit = l.thin(self.emitter.emit(l.time as f64, dt));
@@ -937,10 +945,10 @@ impl System {
                 if let Some(v) = l.mesh.get(l.numvert.clamp(0, (l.mesh.len() as i32 - 1).max(0)) as usize) {
                     at = l.origin + *v;
                 }
-                p.locorigin = at * self.scaleparts;
+                p.locorigin = at * emit_scale;
                 p.forigin = p.locorigin;
                 for a in &self.attrs {
-                    a.init_particle(&mut p, l.time, &local, self.orient, self.scaleparts, rng);
+                    a.init_particle(&mut p, l.time, &local, self.orient, emit_scale, rng);
                 }
                 if !self.update_xform {
                     p.vel += l.world_vel * self.parent_dep;
@@ -978,7 +986,7 @@ impl System {
         }
         for p in &mut l.particles {
             let c = self.particle_color(p, 1.0);
-            let s = self.particle_size(p);
+            let s = self.particle_size(p, emit_scale);
             let spread = if airflow.is_some() { 1.0 + 0.55 * (1.0 - p.fade / p.ttl) } else { 1.0 };
             p.clr = fade_alpha(c, l.alpha_mul / spread.powi(2));
             p.size = s * l.size_mul * spread;
@@ -988,7 +996,7 @@ impl System {
     }
 
     /// `PhysicModelPS::Update`: частицы только стареют; каждая — осколок `particleSplinter` с моделью и своей физикой.
-    fn update_physic(&mut self, l: &mut List, dt: f32, local: &Mat3, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
+    fn update_physic(&mut self, l: &mut List, dt: f32, local: &Mat3, emit_scale: f32, rng: &mut Rng, splinters: &mut Vec<Splinter>) {
         l.particles.retain_mut(|p| {
             p.fade -= dt;
             p.fade > 0.0
@@ -998,17 +1006,17 @@ impl System {
             let mut p = Particle::default();
             p.fade = (self.emitter.ttl_max - self.emitter.ttl_min) * rng.unit() + self.emitter.ttl_min;
             p.time0 = l.time;
-            let scale = ((self.sizes[1] - self.sizes[0]) * rng.unit() + self.sizes[0]) * self.scaleparts;
+            let scale = ((self.sizes[1] - self.sizes[0]) * rng.unit() + self.sizes[0]) * self.scaleparts * l.world_scale();
             let min = self.sizes[0].min(self.sizes[1]);
             let ratio = scale / (self.scaleparts * min);
             let mass = self.sizes[2] * ratio * ratio * ratio;
             let dest = if self.x0_cst == Cst::Cart { forces_cart(&self.x0, l.time, rng) } else { forces_polar(&self.x0, l.time, rng) };
             let at = l.xform.transform_point3((l.origin + dest) * self.scaleparts);
             for a in &self.attrs {
-                a.init_particle(&mut p, l.time, local, self.orient, self.scaleparts, rng);
+                a.init_particle(&mut p, l.time, local, self.orient, emit_scale, rng);
             }
             // `rot.FromMatrix(xf.getInverse())`.
-            let rot = Quat::from_mat3(&Mat3::from_mat4(l.xform)).inverse();
+            let rot = Quat::from_mat3(local).inverse();
             splinters.push(Splinter { model: self.model.clone(), scale, mass, at, rot, vel: p.vel, spin: p.rotvel, life: (p.fade as i32) as f32 });
             p.ttl = p.fade;
             l.particles.insert(0, p);
@@ -1074,6 +1082,7 @@ impl Particle {
 /// Список частиц узла (`ParticlesList`).
 #[derive(Clone, Debug)]
 struct List {
+    prefab_scale: Vec3,
     particles: Vec<Particle>,
     max_particles: u32,
     xform: Mat4,
@@ -1119,8 +1128,19 @@ struct List {
 }
 
 impl List {
-    fn new(xform: Mat4) -> List {
+    fn world_scale(&self) -> f32 {
+        let scale = self.xform.x_axis.truncate().length();
+        if scale <= 0.0 || (scale - 1.0).abs() < 1e-4 { 1.0 } else { scale }
+    }
+
+    fn scaled(xform: Mat4, scale: Vec3) -> Mat4 {
+        if scale == Vec3::ONE { xform } else { xform * Mat4::from_scale(scale) }
+    }
+
+    fn new(xform: Mat4, prefab_scale: Vec3) -> List {
+        let xform = Self::scaled(xform, prefab_scale);
         List {
+            prefab_scale,
             particles: Vec::new(),
             max_particles: LIST_MAX,
             xform,
@@ -1173,7 +1193,7 @@ impl List {
             return;
         }
         let m = self.xform;
-        let scale = Mat3::from_mat4(m).x_axis.length().max(1.0);
+        let scale = if sys.update_xform { self.world_scale().max(1.0) } else { 1.0 };
         let (mut lo, mut hi, mut size) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0.0f32);
         for p in &self.particles {
             let w = if sys.update_xform { m.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
@@ -1408,13 +1428,13 @@ impl Particles {
 
     /// Узел эффекта с системами `ids` (дети `SgParticlesNode` заготовки; `true` — `SgParticlesOpaqueNode`) на матрице
     /// `xform`; `key` — номер узла (`None` — свой). Пустой — не заводится.
-    pub fn spawn(&mut self, game: &Game, key: Option<u64>, ids: &[(String, bool)], xform: Mat4, remove_if_free: bool) -> Option<u64> {
+    pub fn spawn(&mut self, game: &Game, key: Option<u64>, ids: &[crate::effects::ParticleNode], xform: Mat4, remove_if_free: bool) -> Option<u64> {
         let lists: Vec<(usize, List)> = ids
             .iter()
-            .filter_map(|(id, opaque)| {
-                let mut l = List::new(xform);
-                l.opaque = *opaque;
-                self.system(game, id).map(|s| (s, l))
+            .filter_map(|node| {
+                let mut l = List::new(xform, node.scale);
+                l.opaque = node.opaque;
+                self.system(game, &node.id).map(|s| (s, l))
             })
             .collect();
         if lists.is_empty() {
@@ -1592,7 +1612,7 @@ impl Particles {
                 } else if l.since_move > 0.1 {
                     l.world_vel = Vec3::ZERO;
                 }
-                l.xform = n.xform;
+                l.xform = List::scaled(n.xform, l.prefab_scale);
                 let dust_airflow = if l.wheel_dust { airflow } else { None };
                 self.systems[*s].update(l, dt, dust_airflow, &mut self.rng, &mut self.splinters);
                 l.update_bounds(&self.systems[*s]);
@@ -1734,7 +1754,7 @@ impl Particles {
         let local = sys.update_xform;
         // Место частицы в мире: под матрицей узла или `origin + locorigin`.
         let world = |p: &Particle| if local { m.transform_point3(p.locorigin) } else { p.origin + p.locorigin };
-        let scale = Mat3::from_mat4(m).x_axis.length();
+        let scale = if local { l.world_scale() } else { 1.0 };
         let mut v = Vec::with_capacity(l.particles.len() * 6);
         match sys.class {
             Class::Quad | Class::GlowQuad => {
@@ -1748,7 +1768,6 @@ impl Particles {
                     }
                 }
                 let q = [-up - right, -up + right, right + up, up - right];
-                let k = if local { scale } else { 1.0 };
                 // Блик линзы — не меньше `LENS_MIN_PX` точек экрана (`pixel` — точка на расстоянии 1); свет с туманом
                 // у него — свой вид вершин 5 (`particles.wgsl`: туман мягче, дальние фары не тают раньше машин).
                 let lens = sys.lens;
@@ -1757,12 +1776,12 @@ impl Particles {
                 let soften = sys.class == Class::GlowQuad;
                 for p in &l.particles {
                     let o = world(p) + m.y_axis.truncate() * l.glow_forward;
-                    let s = (p.size * dir_scale * k).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
+                    let s = (p.size * dir_scale * scale).max(o.distance(cam) * lens_min * dir_scale.min(1.0));
                     Self::quad(&mut v, q.map(|c| o + c * s), [p.clr; 4], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], sh);
                     if soften {
                         // Толщина ближней части ореола зависит от его размера до углового гашения.
                         // Ограничиваем её, чтобы препятствие перед огнём закрывало его по силуэту.
-                        let depth = (p.size * k * 0.5).clamp(0.01, 0.25);
+                        let depth = (p.size * scale * 0.5).clamp(0.01, 0.25);
                         let start = v.len() - 6;
                         for vertex in &mut v[start..] {
                             vertex.glow_depth = depth;
@@ -1856,7 +1875,7 @@ impl Particles {
                 }
                 // Ленты кольца гаснут у камеры внутри кольца (`NEAR_FADE_STEP`, №249); радиус — в мире.
                 let ring = if sys.auto_mesh && sys.mesh_radius > 0.0 {
-                    sys.mesh_radius * if local { m.x_axis.truncate().length() } else { 1.0 }
+                    sys.mesh_radius * sys.scaleparts * l.world_scale()
                 } else {
                     0.0
                 };
@@ -1971,6 +1990,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_scale_uses_axis_length_and_keeps_translation() {
+        let at = Mat4::from_scale_rotation_translation(Vec3::splat(2.0), Quat::from_rotation_y(1.0), Vec3::X);
+        let list = List::new(at, Vec3::splat(0.25));
+        assert!((list.world_scale() - 0.5).abs() < 1e-6);
+        assert_eq!(list.xform.w_axis, at.w_axis);
+        assert_eq!(List::new(at, Vec3::splat(0.5)).world_scale(), 1.0);
+    }
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn quad_inherits_scale_once_in_both_spaces() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        for local in [false, true] {
+            for scale in [0.5, 1.0, 3.0] {
+                let mut ps = Particles::new(&game, None, None);
+                let mut node = node_spec("PS_LENS_D1");
+                node.scale = Vec3::splat(scale);
+                let key = ps.spawn(&game, None, &[node], Mat4::IDENTITY, false).unwrap();
+                let sys = &mut ps.systems[0];
+                sys.update_xform = local;
+                sys.scaleparts = 0.25;
+                sys.sizes.fill(2.0);
+                sys.lens = false;
+                ps.move_to(key, Mat4::from_scale(Vec3::splat(2.0)));
+                for _ in 0..30 { ps.update(17, None); }
+                let list = &ps.nodes[&key].lists[0].1;
+                let (orientation, coeff) = ps.systems[0].emission(list);
+                assert_eq!(orientation, Mat3::IDENTITY);
+                assert_eq!(coeff, if local { 0.25 } else { 0.5 * scale });
+                let frame = ps.frame(-Vec3::Z, Vec3::X, Vec3::Y, None, false);
+                let width = frame.vertices[1].pos[0] - frame.vertices[0].pos[0];
+                assert!((width - 2.0 * scale).abs() < 1e-5, "local={local} scale={scale} width={width}");
+            }
+        }
+    }
+
+    fn node_spec(id: &str) -> crate::effects::ParticleNode {
+        crate::effects::ParticleNode { id: id.into(), opaque: false, scale: Vec3::ONE }
+    }
+
+    #[test]
     #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
     fn animated_texture_reads_descriptor_with_dds_extension() {
         let game = Game::open(crate::test_snapshot()).unwrap();
@@ -2006,7 +2066,7 @@ mod tests {
         let air = Some(Airflow { velocity: Vec2::X * 8.0, travel: Vec2::ZERO });
         let run = |wheel_dust, airflow| {
             let mut ps = Particles::new(&game, None, None);
-            let effect = [("PS_SMALLGROUNDSPLASH_SMOKE".into(), false)];
+            let effect = [node_spec("PS_SMALLGROUNDSPLASH_SMOKE")];
             let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
             let system = ps.nodes[&key].lists[0].0;
             ps.systems[system].emitter.ttl_min = 1.5;
@@ -2045,7 +2105,7 @@ mod tests {
         let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ps = Particles::new(&game, None, None);
         let local = Mat4::from_translation(Vec3::new(0.0, 2.0, 4.0));
-        let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], local, false).unwrap();
+        let key = ps.spawn(&game, None, &[node_spec("PS_HORNET01_FIRE_MAIN1")], local, false).unwrap();
         ps.attach(key, 7, local);
         ps.add_particles(key, &[Vec3::Y]);
         ps.update(17, None);
@@ -2073,7 +2133,7 @@ mod tests {
     fn effect_parent_index_tracks_reparent_replace_and_remove() {
         let game = Game::open(crate::test_snapshot()).unwrap();
         let mut ps = Particles::new(&game, None, None);
-        let effect = [("PS_HORNET01_FIRE_MAIN1".into(), false)];
+        let effect = [node_spec("PS_HORNET01_FIRE_MAIN1")];
         let key = ps.spawn(&game, None, &effect, Mat4::IDENTITY, false).unwrap();
         ps.attach(key, 7, Mat4::IDENTITY);
         ps.attach(key, 8, Mat4::IDENTITY);
@@ -2104,7 +2164,7 @@ mod tests {
         let mut ps = Particles::new(&game, None, None);
         ps.pixel = 2.0 * (0.5f32).tan() / 1080.0;
         let at = Vec3::new(0.0, 0.0, 0.0);
-        ps.spawn(&game, None, &[("PS_LENS_D1".into(), false)], Mat4::from_translation(at), false).expect("узел");
+        ps.spawn(&game, None, &[node_spec("PS_LENS_D1")], Mat4::from_translation(at), false).expect("узел");
         for _ in 0..30 {
             ps.update(17, None);
         }
@@ -2177,7 +2237,7 @@ mod tests {
         ranked.sort();
         assert_eq!(legacy.iter().map(|v| (v.0, v.3, v.4)).collect::<Vec<_>>(),
             ranked.iter().map(|v| (v.0, v.3, v.4)).collect::<Vec<_>>());
-        let key = ps.spawn(&game, None, &[("PS_CYCLOPS01_EX_MAIN1".into(), false)], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
+        let key = ps.spawn(&game, None, &[node_spec("PS_CYCLOPS01_EX_MAIN1")], Mat4::from_translation(Vec3::new(100.0, 50.0, 100.0)), true).expect("узел");
         let mut most = 0;
         for _ in 0..60 {
             ps.update(17, None);
@@ -2200,7 +2260,7 @@ mod tests {
         let game = Game::open(crate::test_snapshot()).expect("игра");
         let mut ps = Particles::new(&game, None, None);
         let node = Mat4::from_translation(Vec3::new(20.0, 1.0, 0.0));
-        let key = ps.spawn(&game, None, &[("PS_HORNET01_FIRE_MAIN1".into(), false)], node, false).expect("узел");
+        let key = ps.spawn(&game, None, &[node_spec("PS_HORNET01_FIRE_MAIN1")], node, false).expect("узел");
         let (from, end, at) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(300.0, 1.0, 0.0), Vec3::new(80.0, 1.0, 0.0));
         ps.add_particles(key, &[from, end]);
         ps.move_particles(key, &[from, at]);
