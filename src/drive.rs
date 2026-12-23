@@ -2386,11 +2386,13 @@ enum Flight {
     /// Плазма: прямо, с разгоном.
     Plasma,
     /// Мина (`Mine::Update`): падает сама до земли, лежит на половине `Size.z` прототипа над ней; `age` — `m_TL`.
-    Mine { armed: bool, y_velocity: f32, rest: f32 },
+    Mine { armed: bool, y_velocity: f32 },
 }
 
 /// Летящий снаряд.
 struct Projectile {
+    half: Vec3,
+    retired: bool,
     shot: Shot,
     flight: Flight,
     pos: Vec3,
@@ -2405,6 +2407,42 @@ struct Projectile {
     handle: Option<usize>,
     /// Действие модели, уже отданное рендеру: `STAND2` в полёте (эффект следа), `DEATH1` — ракета без топлива.
     action: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum ShotHit {
+    Body(physics::Hit),
+    Projectile(usize),
+}
+
+/// Учитываем ближайшую преграду. Индекс относится к переданной последовательности без самого стрелявшего снаряда.
+fn intercept<'a>(targets: impl Iterator<Item = &'a Projectile>, who: Who, from: Vec3, dir: Vec3, max: f32, body: Option<(f32, physics::Hit)>) -> Option<(f32, ShotHit)> {
+    let mut hit = body.map(|(t, h)| (t, ShotHit::Body(h)));
+    for (i, p) in targets.enumerate() {
+        if p.retired || !p.half.is_finite() || p.half.min_element() <= 0.0 {
+            continue;
+        }
+        let (origin, way, half) = match p.flight {
+            // Мина лежит плашмя: Size.z — толщина, как в Mine::Update.
+            Flight::Mine { armed: true, .. } => (from - p.pos, dir, Vec3::new(p.half.x, p.half.z, p.half.y)),
+            Flight::Rocket { .. } | Flight::Falling { .. } => {
+                // Не подрывать своим огнём залп на выходе из стволов (коробка ракеты бывает длиной 10).
+                if who == p.shot.who && (p.age == 0.0 || from.distance_squared(p.pos) <= p.half.length_squared()) {
+                    continue;
+                }
+                let local = Quat::from_rotation_arc(Vec3::Z, p.dir).conjugate();
+                (local * (from - p.pos), local * dir, p.half)
+            }
+            _ => continue,
+        };
+        let limit = hit.map_or(max, |h| h.0);
+        if let Some(t) = crate::breakage::segment_box(origin, way, limit, -half, half) {
+            if hit.is_none() || t < limit {
+                hit = Some((t, ShotHit::Projectile(i)));
+            }
+        }
+    }
+    hit
 }
 
 /// Взрывная волна, которая сработает на следующем шаге (в оригинале — через кадр).
@@ -4722,10 +4760,7 @@ impl Drive {
     /// Снаряд во что-то попал (`ProcessShellAndBody`): волна орудия и волна снаряда в точке
     /// попадания, прямой урон — чужим (другой группировки) машинам и турелям.
     fn shell_hit(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, dir: Vec3, hit: physics::Hit) {
-        self.shell_effect(game, level, shot.gun, at, &hit);
-        for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
-            self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
-        }
+        self.shell_impact(game, level, shot, at, Some(hit));
         if shot.who == Who::Player {
             self.hits += 1;
             self.hit_kinds[match hit {
@@ -4813,24 +4848,35 @@ impl Drive {
     /// Эффект попадания снаряда (`ProcessShellAndBody`): рельеф — `ET_PS_<взрыв><брызги грунта>EXPLOSION`, дорога —
     /// `…ROADEXPLOSION`, постройка — `…STATICSEXPLOSION`, машина и прочие тела — `…VEHICLEEXPLOSION`, ломаемый объект —
     /// `ET_PS_<взрыв><EffectType>HIT` (`GetBoShellEffectName`).
-    fn shell_effect(&mut self, game: &Game, level: &Level, gun: usize, at: Vec3, hit: &physics::Hit) {
-        let e = self.explosion_type(game, gun);
-        let name = match hit {
-            physics::Hit::World(physics::Surface::Land) => format!("ET_PS_{e}{}EXPLOSION", self.physics.splash_at(at.x, at.z)),
-            physics::Hit::World(physics::Surface::Road) => format!("ET_PS_{e}ROADEXPLOSION"),
-            physics::Hit::World(physics::Surface::Statics) | physics::Hit::Placement(_) => format!("ET_PS_{e}STATICSEXPLOSION"),
-            physics::Hit::Car(_) => format!("ET_PS_{e}VEHICLEEXPLOSION"),
-            physics::Hit::Breakable(index) => {
+    fn shell_impact(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, hit: Option<physics::Hit>) {
+        for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
+            self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
+        }
+        let e = self.explosion_type(game, shot.gun);
+        let name = match hit.as_ref() {
+            Some(physics::Hit::World(physics::Surface::Land)) => format!("ET_PS_{e}{}EXPLOSION", self.physics.splash_at(at.x, at.z)),
+            Some(physics::Hit::World(physics::Surface::Road)) => format!("ET_PS_{e}ROADEXPLOSION"),
+            Some(physics::Hit::World(physics::Surface::Statics)) | Some(physics::Hit::Placement(_)) => format!("ET_PS_{e}STATICSEXPLOSION"),
+            None | Some(physics::Hit::Car(_)) => format!("ET_PS_{e}VEHICLEEXPLOSION"),
+            Some(physics::Hit::Breakable(index)) => {
                 let t = game.prototype_attr(&level.placements[*index].prototype, "EffectType").unwrap_or("").trim();
                 format!("ET_PS_{e}{t}HIT")
             }
-            physics::Hit::ScriptedBreakable(id) => {
+            Some(physics::Hit::ScriptedBreakable(id)) => {
                 let proto = self.scripted_breakable_at(*id).map(|(proto, _)| proto);
                 let t = proto.as_deref().and_then(|p| game.prototype_attr(p, "EffectType")).unwrap_or("").trim();
                 format!("ET_PS_{e}{t}HIT")
             }
         };
         self.effect(&name, at);
+    }
+
+    // Решение пользователя 23.12.2026: оба боеприпаса срабатывают штатно, даже у одного владельца.
+    // Прямого попадания по машине нет. Каждая волна сохраняет своего стрелка и орудие.
+    fn shoot_down(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, target: &mut Projectile) {
+        self.shell_impact(game, level, shot, at, None);
+        self.shell_impact(game, level, target.shot, target.pos, None);
+        self.retire(target);
     }
 
     /// Взрывная волна (`BlastWave::CollideBlastWaveAndPhysicObj`): каждой задетой части машины —
@@ -5283,6 +5329,8 @@ impl Drive {
             }
             let owner_velocity = self.unit(who).map_or(Vec3::ZERO, |u| self.physics.car_velocity(&u.car));
             let flying = |flight: Flight, speed: f32, fly_time: f32| Projectile {
+                half: spec.shell.size * 0.5,
+                retired: false,
                 shot,
                 flight,
                 pos: from,
@@ -5300,7 +5348,8 @@ impl Drive {
                 GunKind::Bullet => {
                     for _ in 0..spec.pellets {
                         let way = deviate(dir, crate::gunwear::grouping_angle(spec.grouping_angle, game.death.max_grouping_angle, wear), &mut self.seed);
-                        let mut hit = self.ray(who, from, way, spec.firing_range);
+                        let body = self.ray(who, from, way, spec.firing_range);
+                        let mut hit = intercept(self.projectiles.iter(), who, from, way, spec.firing_range, body);
                         // Вода — первая на пути луча (`TraceLine` пули с водой, `CollideShellAndWater`): всплеск, пуля гаснет.
                         let wet = water_entry(&level.water, from, way, hit.map_or(spec.firing_range, |h| h.0));
                         if let Some(t) = wet {
@@ -5324,7 +5373,14 @@ impl Drive {
                             self.push_tracer_fx(who, index, owner, effect, from, way, end, at);
                         }
                         if let Some((distance, what)) = hit {
-                            self.shell_hit(game, level, shot, from + way * distance, way, what);
+                            let at = from + way * distance;
+                            match what {
+                                ShotHit::Body(h) => self.shell_hit(game, level, shot, at, way, h),
+                                ShotHit::Projectile(i) => {
+                                    let mut target = self.projectiles.remove(i);
+                                    self.shoot_down(game, level, shot, at, &mut target);
+                                }
+                            }
                         }
                     }
                 }
@@ -5381,10 +5437,8 @@ impl Drive {
                         let m = self.physics.car_transform(&u.car);
                         m.w_axis.truncate() - m.z_axis.truncate().normalize_or(Vec3::Z) * (u.size.z * 0.5 + 1.0)
                     });
-                    // NOTE оригинала: лежит на половине `Size.z` (длины), а не высоты.
-                    let rest = game.prototype_attr(&spec.shell.prototype, "Size").and_then(|s| s.split_whitespace().nth(2)?.parse::<f32>().ok()).unwrap_or(0.0) * 0.5;
                     let ttl = game.prototype_f32(&spec.shell.prototype, "TTL").unwrap_or(100.0);
-                    let mut mine = flying(Flight::Mine { armed: false, y_velocity: 0.0, rest }, 0.0, ttl);
+                    let mut mine = flying(Flight::Mine { armed: false, y_velocity: 0.0 }, 0.0, ttl);
                     mine.pos = at;
                     self.projectiles.push(mine);
                 }
@@ -5509,11 +5563,7 @@ impl Drive {
     /// Мина взорвалась у машины `victim` (`ProcessShellAndBody`): эффект попадания по машине, волны снаряда и орудия,
     /// урон орудия — чужой группировке.
     fn detonate_mine(&mut self, game: &Game, level: &Level, shot: Shot, at: Vec3, victim: Who) {
-        let e = self.explosion_type(game, shot.gun);
-        self.effect(&format!("ET_PS_{e}VEHICLEEXPLOSION"), at);
-        for blast in [shot.shell_blast, shot.gun_blast].into_iter().flatten() {
-            self.waves.push(Wave { at, blast, attacker: Some(shot.who), gun: Some(shot.gun) });
-        }
+        self.shell_impact(game, level, shot, at, None);
         if debug_smoke() {
             println!("  мина у {:.0} {:.0} {:.0} взорвалась у {victim:?}", at.x, at.y, at.z);
         }
@@ -5657,7 +5707,7 @@ impl Drive {
         let dt = physics::STEP;
         let gravity = self.physics.gravity();
         let mut flying = std::mem::take(&mut self.projectiles);
-        flying.retain_mut(|p| {
+        let mut advance = |p: &mut Projectile, before: &mut [Projectile], after: &mut [Projectile]| {
             p.age += dt;
             let mut next = p.pos;
             let mut burnt_out = false;
@@ -5708,13 +5758,13 @@ impl Drive {
                     p.dir = velocity.normalize_or(p.dir);
                     if p.age > p.fly_time + SHELL_LIFE {
                         self.retire(p);
-                        return false;
+                        return;
                     }
                 }
                 Flight::Mortar { from, velocity, gravity } => {
                     if p.age >= p.fly_time {
                         self.retire(p);
-                        return false;
+                        return;
                     }
                     next = *from + Vec3::new(velocity.x * p.age, (velocity.y - p.age * *gravity * 0.5) * p.age, velocity.z * p.age);
                     p.dir = (next - p.pos).normalize_or(p.dir);
@@ -5722,12 +5772,12 @@ impl Drive {
                 Flight::Plasma => {
                     if p.age >= p.fly_time {
                         self.retire(p);
-                        return false;
+                        return;
                     }
                     p.speed = (p.speed + p.acceleration * dt).min(p.max_speed);
                     next = p.pos + p.dir * p.speed * dt;
                 }
-                Flight::Mine { armed, y_velocity, rest } => {
+                Flight::Mine { armed, y_velocity } => {
                     // Взвод (`msActivation` → `msWaiting`) — `traps::MINE_ARM` (решение пользователя 03.11.2026), конец
                     // жизни — волна самой мины.
                     if !*armed {
@@ -5740,46 +5790,53 @@ impl Drive {
                             self.waves.push(Wave { at: p.pos, blast, attacker: Some(p.shot.who), gun: Some(p.shot.gun) });
                         }
                         self.retire(p);
-                        return false;
+                        return;
                     }
                     *y_velocity -= gravity * dt;
                     p.pos.y += *y_velocity * dt;
                     let ground = self.physics.ground_for_vehicle(p.pos.x, p.pos.z).unwrap_or_else(|| level.terrain.height(p.pos.x, p.pos.z));
-                    if ground + *rest > p.pos.y {
-                        p.pos.y = ground + *rest;
+                    if ground + p.half.z > p.pos.y {
+                        p.pos.y = ground + p.half.z;
                         *y_velocity = 0.0;
                     }
                     if *armed {
                         if let Some(victim) = self.mine_victim(p.pos, p.shot.belong) {
                             self.detonate_mine(game, level, p.shot, p.pos, victim);
                             self.retire(p);
-                            return false;
+                            return;
                         }
                     }
-                    return true;
+                    return;
                 }
             }
             if burnt_out {
                 // Топливо кончилось: дальше ракета летит как брошенное тело.
                 p.flight = Flight::Falling { velocity: p.dir * p.speed };
-                return true;
+                return;
             }
             let step = next - p.pos;
             let length = step.length();
             if length > 0.0001 {
                 // Вода на пути шага раньше попадания (`CollideShellAndWater`): всплеск, снаряд гаснет.
-                let hit = self.ray(p.shot.who, p.pos, step / length, length);
+                let body = self.ray(p.shot.who, p.pos, step / length, length);
+                let hit = intercept(before.iter().chain(after.iter()), p.shot.who, p.pos, step / length, length, body);
                 if let Some(t) = water_entry(&level.water, p.pos, step / length, hit.as_ref().map_or(length, |h| h.0)) {
                     let name = format!("ET_PS_{}WATERSPLASH", self.explosion_type(game, p.shot.gun));
                     self.effect(&name, p.pos + step / length * t);
                     self.retire(p);
-                    return false;
+                    return;
                 }
                 if let Some((distance, what)) = hit {
                     let at = p.pos + step / length * distance;
-                    self.shell_hit(game, level, p.shot, at, step / length, what);
+                    match what {
+                        ShotHit::Body(h) => self.shell_hit(game, level, p.shot, at, step / length, h),
+                        ShotHit::Projectile(i) => {
+                            let target = if i < before.len() { &mut before[i] } else { &mut after[i - before.len()] };
+                            self.shoot_down(game, level, p.shot, at, target);
+                        }
+                    }
                     self.retire(p);
-                    return false;
+                    return;
                 }
             }
             p.pos = next;
@@ -5789,16 +5846,24 @@ impl Drive {
                 let name = format!("ET_PS_{}WATERSPLASH", self.explosion_type(game, p.shot.gun));
                 self.effect(&name, Vec3::new(p.pos.x, water, p.pos.z));
                 self.retire(p);
-                return false;
             }
-            true
-        });
+        };
+        // Сбитая цель могла уже сделать шаг или ещё ждать его. Убираем все разом, сохраняя индексы.
+        for i in 0..flying.len() {
+            let (before, rest) = flying.split_at_mut(i);
+            let (p, after) = rest.split_first_mut().unwrap();
+            if !p.retired {
+                advance(p, before, after);
+            }
+        }
+        flying.retain(|p| !p.retired);
         flying.append(&mut self.projectiles);
         self.projectiles = flying;
     }
 
     /// Снаряд отлетал: его модель освобождается для следующего.
     fn retire(&mut self, p: &mut Projectile) {
+        p.retired = true;
         if let (Some(model), Some(handle)) = (p.model.take(), p.handle.take()) {
             self.retired.push((model, handle));
         }
@@ -12475,9 +12540,16 @@ impl Drive {
         self.desired = d;
     }
 
+    fn aim_reach(&self, from: Vec3, dir: Vec3) -> f32 {
+        let reach = self.physics.aim_distance(&self.player.car, from, dir, AIM_REACH).unwrap_or(AIM_REACH);
+        // Свести стволы на близкой цели, но не уводить прицел вслед за своим залпом.
+        let targets = self.projectiles.iter().filter(|p| p.shot.who != Who::Player || matches!(p.flight, Flight::Mine { .. }));
+        intercept(targets, Who::Player, from, dir, reach, None).map_or(reach, |h| h.0)
+    }
+
     /// Камера не за машиной: прицел — по её же лучу взгляда.
     fn camera_at(&mut self, pos: Vec3, dir: Vec3) -> (Vec3, Vec3) {
-        let reach = self.physics.aim_distance(&self.player.car, pos, dir, AIM_REACH).unwrap_or(AIM_REACH);
+        let reach = self.aim_reach(pos, dir);
         self.aim = pos + dir * reach;
         (self.look_from, self.look_dir) = (pos, dir);
         self.camera_pos = pos;
@@ -12649,7 +12721,7 @@ impl Drive {
         let back = -render::look_dir(self.orbit_yaw, self.orbit_pitch);
         let pos = self.collide_camera(level, target, target + back * self.rho);
         // Прицел — то, во что упирается луч взгляда камеры; в небе — точка вдалеке.
-        let reach = self.physics.aim_distance(&self.player.car, target, -back, AIM_REACH).unwrap_or(AIM_REACH);
+        let reach = self.aim_reach(target, -back);
         self.aim = target - back * reach;
         (self.look_from, self.look_dir) = (target, -back);
         self.camera_pos = pos;
@@ -13286,6 +13358,97 @@ mod bolt_tests {
             assert!((*p - base).abs().max_element() <= 2.0, "{p:?}");
         }
         assert_eq!(bolt_points(a, b, 0, &mut seed), vec![a, b]);
+    }
+}
+
+#[cfg(test)]
+mod intercept_tests {
+    use super::*;
+
+    fn rocket(z: f32) -> Projectile {
+        Projectile {
+            shot: Shot { who: Who::Other(0), belong: 2, damage: 1.0, kind: BLAST, gun_blast: None, shell_blast: None, gun: 0 },
+            flight: Flight::Rocket { target: None, radius: 1.0, launch_dir: Vec3::Z, circles: 0, angle_limit: false, drift: Vec3::ZERO },
+            pos: Vec3::Z * z, dir: Vec3::Z, half: Vec3::new(0.25, 0.25, 5.0), retired: false,
+            speed: 0.0, max_speed: 0.0, acceleration: 0.0, age: 1.0, fly_time: 5.0,
+            model: None, handle: None, action: None,
+        }
+    }
+
+    #[test]
+    fn closest_live_rocket_before_cover() {
+        let mut targets = [rocket(40.0), rocket(20.0), rocket(10.0)];
+        targets[2].retired = true;
+        targets[1].dir = Vec3::X;
+        let trace = |wall| intercept(targets.iter(), Who::Player, Vec3::ZERO, Vec3::Z, 50.0, Some((wall, physics::Hit::World(physics::Surface::Land))));
+        let (d, ShotHit::Projectile(1)) = trace(21.0).unwrap() else { panic!() };
+        assert!((d - 19.75).abs() < 0.001);
+        assert!(matches!(trace(19.0), Some((_, ShotHit::Body(_)))));
+        assert!(intercept(targets.iter(), Who::Player, Vec3::Y, Vec3::Z, 50.0, None).is_none());
+    }
+
+    #[test]
+    fn own_launch_is_safe_then_interceptable() {
+        let mut p = rocket(3.0);
+        let hits = |p: &Projectile| intercept(std::iter::once(p), p.shot.who, Vec3::ZERO, Vec3::Z, 30.0, None).is_some();
+        assert!(!hits(&p));
+        p.pos.z = 20.0;
+        assert!(hits(&p));
+        p.age = 0.0;
+        assert!(!hits(&p));
+    }
+
+    #[test]
+    fn armed_mine_lies_flat_for_both_owners() {
+        let mut mine = rocket(10.0);
+        mine.half = Vec3::new(1.5, 1.5, 0.25);
+        for armed in [false, true] {
+            mine.flight = Flight::Mine { armed, y_velocity: 0.0 };
+            for who in [Who::Player, mine.shot.who] {
+                let trace = |y| intercept(std::iter::once(&mine), who, Vec3::new(1.0, y, 0.0), Vec3::Z, 9.0, None);
+                assert_eq!(trace(0.1).map(|h| h.0), armed.then_some(8.5));
+                assert!(trace(0.3).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "локальный снимок и графический адаптер"]
+    fn plasma_intercepts_once_in_either_update_order() {
+        let game = Game::open(crate::test_snapshot()).unwrap();
+        let level = Level::load(&game, "r1m1").unwrap();
+        let (_, device, queue) = pollster::block_on(render::create_device(&crate::graphics_instance(), None)).unwrap();
+        let graphics = crate::settings::Settings::load(&game).graphics;
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (640, 480), &game, &level, (10.0, 500.0), graphics).unwrap();
+        let mut drive = Drive::new(&game, &level, &mut renderer, None, &Outfit::default()).unwrap();
+        let gun = drive.gun_names.len();
+        drive.gun_names.push("hurricane01".into());
+        for reverse in [false, true] {
+            let mut target = rocket(10.0);
+            target.pos += Vec3::new(1000.0, 1000.0, 1000.0);
+            target.shot.gun = gun;
+            target.shot.shell_blast = Some(Blast { radius: 7.0, damage: 8.0, force: 9.0, proto: None });
+            let at = target.pos;
+            let mut plasma = rocket(0.0);
+            plasma.pos = at - Vec3::Z * 10.0;
+            plasma.shot.who = Who::Player;
+            plasma.flight = Flight::Plasma;
+            plasma.speed = 12.0 / physics::STEP;
+            plasma.max_speed = plasma.speed;
+            drive.projectiles = vec![plasma, target];
+            if reverse { drive.projectiles.reverse(); }
+            drive.effects.clear();
+            drive.waves.clear();
+            drive.fly(&game, &level);
+            drive.fly(&game, &level);
+            assert!(drive.projectiles.is_empty());
+            assert_eq!(drive.effects.len(), 2);
+            assert_eq!(drive.effects[1].0, format!("ET_PS_{}VEHICLEEXPLOSION", drive.explosion_type(&game, gun)));
+            assert_eq!(drive.waves.len(), 1);
+            assert_eq!(drive.waves[0].at, at);
+            assert_eq!(drive.waves[0].attacker, Some(Who::Other(0)));
+            assert_eq!(drive.waves[0].gun, Some(gun));
+        }
     }
 }
 

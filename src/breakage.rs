@@ -164,7 +164,7 @@ pub fn pick(model: &Model, cfg: usize, at: Mat4, pos: Vec3, dir: Vec3, normal: V
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        if !segment_box(start, ray, length, lo, hi) {
+        if segment_box(start, ray, length, lo, hi).is_none() {
             continue;
         }
         for tri in mesh.indices.chunks_exact(3) {
@@ -184,15 +184,13 @@ pub fn pick(model: &Model, cfg: usize, at: Mat4, pos: Vec3, dir: Vec3, normal: V
     best.map(|(_, g, m, p, n)| (g, m, p, n))
 }
 
-fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> bool {
-    if o.cmpge(lo).all() && o.cmple(hi).all() {
-        return true;
-    }
+/// Расстояние до входа отрезка в коробку, ноль при старте внутри.
+pub(crate) fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> Option<f32> {
     let (mut t0, mut t1) = (0.0f32, len);
     for k in 0..3 {
         if d[k].abs() < 1e-8 {
             if o[k] < lo[k] || o[k] > hi[k] {
-                return false;
+                return None;
             }
             continue;
         }
@@ -200,10 +198,10 @@ fn segment_box(o: Vec3, d: Vec3, len: f32, lo: Vec3, hi: Vec3) -> bool {
         t0 = t0.max(a.min(b));
         t1 = t1.min(a.max(b));
         if t0 > t1 {
-            return false;
+            return None;
         }
     }
-    true
+    Some(t0)
 }
 
 /// Möller–Trumbore, обе стороны треугольника.
