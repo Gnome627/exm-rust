@@ -13417,17 +13417,29 @@ mod intercept_tests {
     fn plasma_intercepts_once_in_either_update_order() {
         let game = Game::open(crate::test_snapshot()).unwrap();
         let level = Level::load(&game, "r1m1").unwrap();
-        let (_, device, queue) = pollster::block_on(render::create_device(&crate::graphics_instance(), None)).unwrap();
+        // Как в render::instances: create_device меняет глобальные настройки MSAA у тестов меню.
+        let instance = crate::graphics_instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TEXTURE_COMPRESSION_BC, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc, None)).unwrap();
         let graphics = crate::settings::Settings::load(&game).graphics;
         let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, (640, 480), &game, &level, (10.0, 500.0), graphics).unwrap();
         let mut drive = Drive::new(&game, &level, &mut renderer, None, &Outfit::default()).unwrap();
-        let gun = drive.gun_names.len();
-        drive.gun_names.push("hurricane01".into());
-        for reverse in [false, true] {
+        for (mine, reverse) in [(false, false), (false, true), (true, false)] {
+            let gun = drive.gun_names.len();
+            drive.gun_names.push(if mine { "minePusher" } else { "hurricane01" }.into());
             let mut target = rocket(10.0);
             target.pos += Vec3::new(1000.0, 1000.0, 1000.0);
             target.shot.gun = gun;
-            target.shot.shell_blast = Some(Blast { radius: 7.0, damage: 8.0, force: 9.0, proto: None });
+            if mine {
+                target.shot.who = Who::Player;
+                target.flight = Flight::Mine { armed: true, y_velocity: 0.0 };
+                target.half = Vec3::new(1.5, 1.5, 0.25);
+                target.shot.shell_blast = game.blast(game.prototype_attr("mine", "BlastWavePrototype").unwrap());
+            } else {
+                target.shot.shell_blast = Some(Blast { radius: 7.0, damage: 8.0, force: 9.0, proto: None });
+            }
+            let owner = target.shot.who;
             let at = target.pos;
             let mut plasma = rocket(0.0);
             plasma.pos = at - Vec3::Z * 10.0;
@@ -13446,7 +13458,7 @@ mod intercept_tests {
             assert_eq!(drive.effects[1].0, format!("ET_PS_{}VEHICLEEXPLOSION", drive.explosion_type(&game, gun)));
             assert_eq!(drive.waves.len(), 1);
             assert_eq!(drive.waves[0].at, at);
-            assert_eq!(drive.waves[0].attacker, Some(Who::Other(0)));
+            assert_eq!(drive.waves[0].attacker, Some(owner));
             assert_eq!(drive.waves[0].gun, Some(gun));
         }
     }
