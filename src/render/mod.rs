@@ -2475,8 +2475,8 @@ impl Renderer {
                 crate::loading::put(0, "Loading+ParticlesServer");
                 let mut p = crate::particles::Particles::new(game, Some(&game.root.join("data/maps").join(&level.name)), Some(crate::particles::Ground::new(level)));
                 // Частицы обстановки `world.xml` (дым труб, огни): живут всю карту.
-                for (i, (id, at)) in level.particles.iter().enumerate() {
-                    p.spawn(game, Some(crate::particles::WORLD_KEYS + i as u64), &[(id.clone(), false)], *at, false);
+                for (i, (node, at)) in level.particles.iter().enumerate() {
+                    p.spawn(game, Some(crate::particles::WORLD_KEYS + i as u64), std::slice::from_ref(node), *at, false);
                 }
                 p
             },
@@ -3478,10 +3478,10 @@ impl Renderer {
     pub fn start_dust(&mut self, game: &Game, effect: &str, at: Mat4) -> u64 {
         let key = self.next_effect;
         self.next_effect += 1;
-        let ids: Vec<(String, bool)> = self
+        let ids: Vec<_> = self
             .effects_lib
             .prefab(effect)
-            .map(|p| p.particle_ids(key as u32).iter().filter(|(id, _)| id.ends_with("SPLASH_SMOKE")).cloned().collect())
+            .map(|p| p.particle_ids(key as u32).iter().filter(|node| node.id.ends_with("SPLASH_SMOKE")).cloned().collect())
             .unwrap_or_default();
         self.particles.spawn(game, Some(key), &ids, at, false);
         key
