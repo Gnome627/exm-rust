@@ -397,10 +397,10 @@ pub type Local = Vec<(Option<PathBuf>, Vec<(Vec3, Vec2)>)>;
 
 /// Декали части для окна с моделью (`ComplexModelWnd::AddOneNode` части с детьми — её `SgDecalsNode`): на видимых
 /// мешах конфигурации `cfg`, кости в покое (окно частей машины не анимирует), с вмятинами `bend`. Пусто — `None`.
-pub fn local(cat: &Catalog, model: &Model, cfg: usize, lists: &mut [List], bend: Option<&crate::deform::Dents>) -> Option<Local> {
+pub fn local<'a>(cat: &Catalog, model: &Model, cfg: usize, lists: impl IntoIterator<Item = &'a mut List>, bend: Option<&crate::deform::Dents>) -> Option<Local> {
     let visible = model.visible_cfg(cfg);
     let mut out = Local::new();
-    for list in lists.iter_mut() {
+    for list in lists {
         let Some(p) = cat.proto(list.id) else { continue };
         let mut tris = Vec::new();
         list.world(Mat4::IDENTITY, |m| visible.get(m).copied().unwrap_or(false).then(|| bone_shift(model, m, None)), bend, &mut tris);
@@ -416,6 +416,34 @@ pub fn needs_pose(model: &Model, lists: &[List]) -> bool {
     lists.iter().flat_map(|l| &l.stamps).any(|s| model.meshes.get(s.mesh).is_some_and(|m| m.mesh_type == gam::MESH_TRI && m.node >= 0))
 }
 
+/// Штатная DC_CLASH. На притирке сжимаем рисунок поперёк скольжения.
+/// Проекция нужна только при смене вмятин или видимых мешей.
+pub fn collision_marks(cat: &Catalog, model: &Model, cfg: usize, dents: &crate::deform::Dents) -> Option<List> {
+    let id = cat.clash()?;
+    let original = cat.proto(id)?;
+    original.texture.as_ref()?;
+    let mut list = List::new(id);
+    // Центр модели тоже может быть точкой первого контакта.
+    list.last = Vec3::splat(f32::INFINITY);
+    for d in dents.list.iter().filter(|d| !d.crush && d.fold > 0.0) {
+        let Some(dir) = d.push.try_normalize() else { continue };
+        let Some((_, mesh, hit, normal)) = crate::breakage::pick(model, cfg, Mat4::IDENTITY, d.center, dir, -dir) else { continue };
+        if hit.distance(d.center) > d.radius.min(0.3) { continue; }
+        let mut source = Source::new(hit, normal);
+        source.tangent = (d.stretch - normal * normal.dot(d.stretch)).normalize_or(source.tangent);
+        let scrape = d.stretch.length_squared() > 0.6;
+        let size = (d.radius * 0.45 + d.push.length()).clamp(0.16, 0.85);
+        let p = Proto {
+            width: if scrape { size * 2.0 } else { size },
+            height: if scrape { size * 0.18 } else { size * 0.85 },
+            depth: original.depth.max(0.12),
+            texture: None,
+        };
+        list.add(&p, source, mesh, &model.meshes[mesh]);
+    }
+    (!list.stamps.is_empty()).then_some(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +453,32 @@ mod tests {
         let v = |x: f32, y: f32| gam::Vertex { pos: [x, y, 0.0], ..bytemuck::Zeroable::zeroed() };
         let vertices = vec![v(-1.0, -1.0), v(1.0, -1.0), v(1.0, 1.0), v(-1.0, 1.0)];
         gam::Mesh { name: String::new(), mesh_type: 0, node: -1, material: 0, logo: false, vertices, indices: vec![0, 1, 2, 0, 2, 3], local: Vec::new(), influences: Vec::new() }
+    }
+
+    #[test]
+    fn collision_marks_follow_slide_and_skip_frame_and_bullets() {
+        let model = Model {
+            dir: PathBuf::new(), bones: vec![], meshes: vec![square()], skins: vec![], groups: vec![],
+            collision: None, geoms: vec![], hier_geoms: vec![], limits: vec![], bbox_min: [-1.0; 3],
+            bbox_max: [1.0; 3], animations: vec![],
+        };
+        let cat = Catalog { names: vec!["DC_CLASH".into()], protos: vec![Some(Proto {
+            width: 0.3, height: 0.3, depth: 0.1, texture: Some("decol_clash.dds".into()),
+        })] };
+        let mut dents = crate::deform::Dents::new(Vec3::ONE);
+        dents.list.push(crate::deform::Dent {
+            center: Vec3::ZERO, push: -Vec3::Z * 0.08, radius: 0.6, fold: 0.12,
+            stretch: Vec3::Y * 0.866, crush: false, crush_up: Vec3::ZERO,
+        });
+        let marks = collision_marks(&cat, &model, 0, &dents).unwrap();
+        let verts = &marks.stamps[0].verts;
+        assert!(verts.iter().all(|(v, _)| v.x.abs() < 0.04));
+        assert!(verts.iter().any(|(v, _)| v.y > 0.3));
+        dents.list[0].crush = true;
+        assert!(collision_marks(&cat, &model, 0, &dents).is_none());
+        dents.list[0].crush = false;
+        dents.list[0].fold = 0.0;
+        assert!(collision_marks(&cat, &model, 0, &dents).is_none());
     }
 
     /// Декаль 0,5 в середине квадрата: обрезанный квадрат 0,5×0,5 с координатами текстуры 0…1; обратной стороной меш не

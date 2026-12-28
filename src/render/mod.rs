@@ -4094,13 +4094,19 @@ impl Renderer {
         let Some(gam) = self.dynamic_cache.get(&key).map(|c| c.3.clone()) else { return };
         let visible = gam.visible_cfg(key.2);
         let mut suppressed = std::collections::HashSet::new();
-        for b in &gam.bones {
+        for (i, b) in gam.bones.iter().enumerate() {
             let name = b.name.to_ascii_uppercase();
             if !name.starts_with("LP_") {
                 continue;
             }
             let hidden = gam.meshes.iter().enumerate().any(|(j, m)| m.node == b.parent && !visible.get(j).copied().unwrap_or(false));
-            if hidden {
+            // Смещение от собственной вмятины, без движения всей детали и анимации.
+            let broken = lights::is_headlight_lp(&name) && self.dynamic_dents.get(&handle)
+                .is_some_and(|d| d.broken_lamp(gam.bone_matrix(i).w_axis.truncate()));
+            if broken && std::env::var_os("EXM_DEBUG_CRASH").is_some() {
+                println!("  разбита фара {} {name}", key.0);
+            }
+            if hidden || broken {
                 suppressed.insert(name);
             }
         }

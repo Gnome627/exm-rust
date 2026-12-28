@@ -552,6 +552,8 @@ struct Piece {
     jaded_keys: Vec<(usize, u64)>,
     /// Дырки и вмятины по видам (`m_decals`: узел `SgDecalsNode` на вид).
     decals: Vec<crate::decals::List>,
+    // Следы удара восстанавливаем из вмятин, отдельно от декалей сейва.
+    scars: Vec<crate::decals::List>,
     /// Вмятины (`deform.rs`, в осях модели части; мнутся кабина и кузов) и ждут ли они рендера; сдвиг части в осях
     /// машины — её точка крепления на мятом родителе.
     dents: crate::deform::Dents,
@@ -810,6 +812,7 @@ impl Unit {
             groups: None,
             jaded_keys: Vec::new(),
             decals: Vec::new(),
+            scars: Vec::new(),
             stop: None,
             dents: crate::deform::Dents::new(half),
             dents_dirty: false,
@@ -1003,7 +1006,7 @@ impl Unit {
         let cat = crate::decals::catalog(game);
         let mut out = Vec::new();
         for i in 0..self.parts.len() {
-            if self.parts[i].decals.is_empty() {
+            if self.parts[i].decals.is_empty() && self.parts[i].scars.is_empty() {
                 continue;
             }
             let at = match self.parts[i].fate {
@@ -1014,8 +1017,9 @@ impl Unit {
             let piece = &mut self.parts[i];
             let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
             let visible = model.visible_cfg(piece.groups.as_ref().map_or(0, |g| g.cfg(&model)));
-            let pose = piece.handle.filter(|_| crate::decals::needs_pose(&model, &piece.decals)).and_then(|h| renderer.dynamic_pose(h));
-            for list in &mut piece.decals {
+            let pose = piece.handle.filter(|_| crate::decals::needs_pose(&model, &piece.decals)
+                || crate::decals::needs_pose(&model, &piece.scars)).and_then(|h| renderer.dynamic_pose(h));
+            for list in piece.decals.iter_mut().chain(&mut piece.scars) {
                 let Some(p) = cat.proto(list.id) else { continue };
                 out.clear();
                 let bend = (!piece.dents.is_empty()).then_some(&piece.dents);
@@ -1673,7 +1677,7 @@ impl Unit {
                 let cap = (wheel.half.y * 0.9).min(0.85);
                 let travel = shift(at).clamp_length_max(cap);
                 let side = shift(at + 0.35 * Vec3::Z).x - shift(at - 0.35 * Vec3::Z).x;
-                let toe = (side / 0.7).atan().clamp(-0.16, 0.16);
+                let toe = damaged_toe(at.x, travel, cap, side / 0.7);
                 physics.set_wheel_mount(&mut self.car, i, at + travel, toe);
                 let suspension = self.suspensions[i].map(|(part, _, rest)| {
                     let local = suspension_after_crush(rest, at, travel, toe);
@@ -1786,14 +1790,6 @@ impl Unit {
             let spawner = self.parts.iter().find(|p| p.attached() && p.slot.eq_ignore_ascii_case(crate::bosses::DRONE_SPAWNER));
             self.boss_anim = spawner.and_then(|p| p.handle).and_then(|h| renderer.dynamic_real_action(h));
         }
-        for piece in &mut self.parts {
-            if std::mem::take(&mut piece.dents_dirty) {
-                self.look_dirty = true;
-                if let Some(h) = piece.handle {
-                    renderer.set_dynamic_dents(h, &piece.dents);
-                }
-            }
-        }
         lap(0);
         let chassis = physics.car_transform(&self.car);
         for i in 0..self.parts.len() {
@@ -1863,7 +1859,23 @@ impl Unit {
                 // варианта остаются, как у оригинала, — но те меши спрятаны, и с ними не рисуются: `decals_frame`).
                 if changed {
                     Self::recalc_decals(game, piece, &model, group, mesh);
+                    piece.dents_dirty |= !piece.dents.is_empty();
                 }
+            }
+        }
+        for piece in &mut self.parts {
+            if !std::mem::take(&mut piece.dents_dirty) { continue; }
+            self.look_dirty = true;
+            if let Some(h) = piece.handle {
+                renderer.set_dynamic_dents(h, &piece.dents);
+                renderer.define_suppressed_lps(game, h);
+            }
+            piece.scars.clear();
+            if piece.dents.is_empty() { continue; }
+            let Some(model) = crate::breakage::model(game, &piece.model) else { continue };
+            let cfg = piece.groups.as_ref().map_or(0, |g| g.cfg(&model));
+            if let Some(list) = crate::decals::collision_marks(&crate::decals::catalog(game), &model, cfg, &piece.dents) {
+                piece.scars.push(list);
             }
         }
         if !self.hidden {
@@ -1916,8 +1928,8 @@ impl Unit {
                 let dents = (!p.dents.is_empty()).then(|| std::sync::Arc::new(p.dents.clone()));
                 // Декали — только у части на машине: оторванная и пропавшая в окне не рисуются.
                 let decals = model
-                    .filter(|_| matches!(p.fate, Fate::Attached) && !p.decals.is_empty())
-                    .and_then(|m| crate::decals::local(&cat, &m, cfg, &mut p.decals, (!p.dents.is_empty()).then_some(&p.dents)))
+                    .filter(|_| matches!(p.fate, Fate::Attached) && (!p.decals.is_empty() || !p.scars.is_empty()))
+                    .and_then(|m| crate::decals::local(&cat, &m, cfg, p.decals.iter_mut().chain(&mut p.scars), (!p.dents.is_empty()).then_some(&p.dents)))
                     .map(std::sync::Arc::new);
                 PartLook { model: p.model.clone(), slot: p.slot.clone(), cfg, dents, shift: p.shift, local: p.local, decals }
             })
@@ -1931,6 +1943,15 @@ impl Unit {
     }
 }
 
+/// При прямом ударе градиент бокового смещения почти нулевой. На смятой стороне
+/// разводим колёса даже тогда, сохраняя знак выраженного изгиба и предел шарнира.
+fn damaged_toe(x: f32, travel: Vec3, cap: f32, slope: f32) -> f32 {
+    let bend = slope.atan().clamp(-0.16, 0.16);
+    let outward = travel.y.hypot(travel.z).copysign(x);
+    let skew = 0.12 * ((outward + travel.x) / cap.max(0.01)).clamp(-1.0, 1.0);
+    bend + skew * (1.0 - bend.abs() / 0.16)
+}
+
 /// Смятая подвеска переносит точку колеса и поворачивается вокруг неё на угол схождения.
 fn suspension_after_crush(rest: Mat4, wheel: Vec3, travel: Vec3, toe: f32) -> Mat4 {
     if toe == 0.0 {
@@ -1942,6 +1963,16 @@ fn suspension_after_crush(rest: Mat4, wheel: Vec3, travel: Vec3, toe: f32) -> Ma
 #[cfg(test)]
 mod suspension_tests {
     use super::*;
+
+    #[test]
+    fn straight_crush_skews_opposite_wheels_and_repair_resets_them() {
+        let toe = |x, travel| damaged_toe(x, travel, 0.5, 0.0);
+        assert_eq!(toe(1.0, Vec3::ZERO), 0.0);
+        let half = toe(1.0, -Vec3::Z * 0.25);
+        assert!(half > 0.05 && half < toe(1.0, -Vec3::Z * 0.5));
+        assert_eq!(toe(-1.0, -Vec3::Z * 0.25), -half);
+        assert_eq!(damaged_toe(1.0, Vec3::Z, 0.5, -1.0), -0.16);
+    }
 
     #[test]
     fn suspension_visual_keeps_wheel_attachment_after_crush() {
