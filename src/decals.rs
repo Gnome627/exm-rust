@@ -126,6 +126,8 @@ pub struct Stamp {
 /// Декали одного вида на части (`SgDecalsNode` с `DecalsList`).
 #[derive(Clone, Debug)]
 pub struct List {
+    /// Следы столкновения уже лежат на смятых треугольниках.
+    on_panel: bool,
     pub id: u16,
     pub stamps: VecDeque<Stamp>,
     /// Середина последней поставленной (`m_workDecal.decalCenter`, сначала ноль).
@@ -188,8 +190,14 @@ fn clip_plane(plane: Vec4, poly: &[Vec3]) -> Vec<Vec3> {
 /// `Decal::Init`: треугольники меша, обращённые к нормали декали (в пределах ~75°), обрезанные коробкой, — веером
 /// (`AddPolygon`, пока вершин меньше 100), и текстурные координаты по осям декали.
 pub fn build(s: &Source, p: &Proto, mesh: &gam::Mesh) -> (Vec<(Vec3, Vec2)>, Vec<[u16; 3]>) {
+    project(s, p, mesh, None)
+}
+
+fn project(s: &Source, p: &Proto, mesh: &gam::Mesh, panel: Option<&crate::deform::Dents>) -> (Vec<(Vec3, Vec2)>, Vec<[u16; 3]>) {
     let pl = planes(s, p);
-    let mut verts: Vec<Vec3> = Vec::new();
+    let mut verts = Vec::new();
+    let binormal = s.normal.cross(s.tangent);
+    let limit = if panel.is_some() { VB_POOL.min(IB_POOL / 3) } else { MAX_VERTS };
     let mut tris: Vec<[u16; 3]> = Vec::new();
     for tri in mesh.indices.chunks_exact(3) {
         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices.get(i as usize).map_or(Vec3::ZERO, |v| Vec3::from(v.pos)));
@@ -207,26 +215,35 @@ pub fn build(s: &Source, p: &Proto, mesh: &gam::Mesh) -> (Vec<(Vec3, Vec2)>, Vec
         if poly.is_empty() {
             continue;
         }
-        if verts.len() + poly.len() >= MAX_VERTS {
+        if verts.len() + poly.len() >= limit {
             break;
         }
         let first = verts.len() as u16;
         for i in 2..poly.len() as u16 {
             tris.push([first, first + i - 1, first + i]);
         }
-        verts.extend(poly);
+        // После обрезки переносим точки на смятый треугольник по барицентрическим
+        // координатам. Отдельный offset на точках внутри грани прячет рисунок под ней.
+        let bent = panel.map(|d| {
+            let [x, y, z] = [a, b, c].map(|v| v + d.offset(v));
+            let lift = (y - x).cross(z - x).normalize_or_zero() * 0.003;
+            (x + lift, y - x, z - x, face / face.length_squared())
+        });
+        for v in poly {
+            let delta = v - s.center;
+            let uv = Vec2::new(s.tangent.dot(delta) / p.width + 0.5, delta.dot(binormal) / p.height + 0.5);
+            let pos = bent.map_or(v, |(x, ab, ac, n)| {
+                x + ab * (v - a).cross(c - a).dot(n) + ac * (b - a).cross(v - a).dot(n)
+            });
+            verts.push((pos, uv));
+        }
     }
-    let binormal = s.normal.cross(s.tangent);
-    let uv = |v: Vec3| {
-        let d = v - s.center;
-        Vec2::new(s.tangent.dot(d) / p.width + 0.5, d.dot(binormal) / p.height + 0.5)
-    };
-    (verts.into_iter().map(|v| (v, uv(v))).collect(), tris)
+    (verts, tris)
 }
 
 impl List {
     pub fn new(id: u16) -> List {
-        List { id, stamps: VecDeque::new(), last: Vec3::ZERO, local: None }
+        List { id, stamps: VecDeque::new(), last: Vec3::ZERO, local: None, on_panel: false }
     }
 
     fn size(&self) -> (usize, usize) {
@@ -238,11 +255,15 @@ impl List {
     /// у нас вытесняется ровно столько, сколько нужно.
     /// Поставлена ли.
     pub fn add(&mut self, p: &Proto, s: Source, mesh: usize, m: &gam::Mesh) -> bool {
+        self.add_projected(p, s, mesh, m, None)
+    }
+
+    fn add_projected(&mut self, p: &Proto, s: Source, mesh: usize, m: &gam::Mesh, panel: Option<&crate::deform::Dents>) -> bool {
         if p.width.min(p.height) * 0.2 > s.center.distance(self.last) {
             return false;
         }
         self.last = s.center;
-        let (verts, tris) = build(&s, p, m);
+        let (verts, tris) = project(&s, p, m, panel);
         if verts.is_empty() || tris.is_empty() {
             return false;
         }
@@ -320,6 +341,7 @@ impl List {
     /// (место, текстура).
     /// `bend` — смещение точки в осях модели (вмятины `deform.rs`; без них — `None`).
     pub fn world(&mut self, at: Mat4, mesh: impl Fn(usize) -> Option<Mat4>, bend: Option<&crate::deform::Dents>, out: &mut Vec<(Vec3, Vec2)>) {
+        let bend = if self.on_panel { None } else { bend };
         // Мировая матрица не входит в ключ: при езде не меняются ни обрезка декали, ни вмятины под ней.
         let same = self.local.as_ref().is_some_and(|local| {
             local.bend.as_ref() == bend && local.shifts.len() == self.stamps.len()
@@ -328,7 +350,7 @@ impl List {
         if !same {
             let shifts: Vec<_> = self.stamps.iter().map(|s| mesh(s.mesh)).collect();
             let mut vertices = Vec::new();
-            let scale = Mat4::from_scale(Vec3::splat(SCALE));
+            let scale = if self.on_panel { Mat4::IDENTITY } else { Mat4::from_scale(Vec3::splat(SCALE)) };
             for (st, shift) in self.stamps.iter().zip(&shifts) {
                 let Some(shift) = shift else { continue };
                 let m = scale * *shift;
@@ -425,6 +447,7 @@ pub fn collision_marks(cat: &Catalog, model: &Model, cfg: usize, dents: &crate::
     let mut list = List::new(id);
     // Центр модели тоже может быть точкой первого контакта.
     list.last = Vec3::splat(f32::INFINITY);
+    list.on_panel = true;
     for d in dents.list.iter().filter(|d| !d.crush && d.fold > 0.0) {
         let Some(dir) = d.push.try_normalize() else { continue };
         let Some((_, mesh, hit, normal)) = crate::breakage::pick(model, cfg, Mat4::IDENTITY, d.center, dir, -dir) else { continue };
@@ -432,14 +455,14 @@ pub fn collision_marks(cat: &Catalog, model: &Model, cfg: usize, dents: &crate::
         let mut source = Source::new(hit, normal);
         source.tangent = (d.stretch - normal * normal.dot(d.stretch)).normalize_or(source.tangent);
         let scrape = d.stretch.length_squared() > 0.6;
-        let size = (d.radius * 0.45 + d.push.length()).clamp(0.16, 0.85);
+        let size = (d.radius * 1.15 + d.push.length() * 2.0).clamp(0.28, 1.65);
         let p = Proto {
             width: if scrape { size * 2.0 } else { size },
-            height: if scrape { size * 0.18 } else { size * 0.85 },
-            depth: original.depth.max(0.12),
+            height: if scrape { size * 0.22 } else { size },
+            depth: original.depth.max(size * 0.32),
             texture: None,
         };
-        list.add(&p, source, mesh, &model.meshes[mesh]);
+        list.add_projected(&p, source, mesh, &model.meshes[mesh], Some(dents));
     }
     (!list.stamps.is_empty()).then_some(list)
 }
@@ -472,7 +495,9 @@ mod tests {
         });
         let marks = collision_marks(&cat, &model, 0, &dents).unwrap();
         let verts = &marks.stamps[0].verts;
-        assert!(verts.iter().all(|(v, _)| v.x.abs() < 0.04));
+        assert!(verts.iter().all(|(v, _)| v.x.abs() < 0.10));
+        // Углы панели за радиусом вмятины. Вся обрезанная декаль остаётся на её плоскости.
+        assert!(verts.iter().all(|(v, _)| (v.z - 0.003).abs() < 1e-5));
         assert!(verts.iter().any(|(v, _)| v.y > 0.3));
         dents.list[0].crush = true;
         assert!(collision_marks(&cat, &model, 0, &dents).is_none());
