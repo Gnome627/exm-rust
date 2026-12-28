@@ -1418,7 +1418,7 @@ impl Ui {
             .filter_map(|w| {
                 let m = w.model.as_ref().filter(|m| used.contains(&m.key))?;
                 let size = if m.full { (w.bounds.w, w.bounds.h) } else { let c = w.client(); (c.w, c.h) };
-                Some(crate::render::ModelView { key: m.key.clone(), size, items: m.items.clone() })
+                Some(crate::render::ModelView { environment: m.environment.clone(), key: m.key.clone(), size, items: m.items.clone() })
             })
             .collect()
     }
