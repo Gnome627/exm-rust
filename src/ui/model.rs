@@ -24,6 +24,7 @@ use std::time::Instant;
 /// Что рисует окно в этот кадр: ключ текстуры для спрайта и модели с матрицами.
 #[derive(Clone, Debug)]
 pub struct WndModel {
+    pub environment: Option<crate::render::PreviewBackground>,
     pub key: PathBuf,
     pub items: Vec<crate::render::ViewItem>,
     /// Текстура во всё окно (дочернее окно `ContextModelWnd` размером с хозяина) или в его клиент.
@@ -148,6 +149,7 @@ impl Node {
 
 /// Окно с моделью: что в нём и как оно вращается.
 pub struct ModelWnd {
+    pub environment: Option<crate::render::PreviewBackground>,
     pub wnd: usize,
     key: PathBuf,
     /// Модели в осях сборки (у одной модели — единичная матрица).
@@ -192,6 +194,7 @@ impl ModelWnd {
         ModelWnd {
             wnd,
             key: new_key(),
+            environment: None,
             nodes: Vec::new(),
             anim: None,
             anim_ms: 0.0,
@@ -567,7 +570,7 @@ impl ModelWnd {
             .iter()
             .map(|n| crate::render::ViewItem { model: n.model.clone(), skin: n.skin, cfg: n.cfg, belong: n.belong, matrix: wnd * n.at, bones: bones.clone(), dents: n.dents.clone(), decals: n.decals.clone() })
             .collect();
-        ui.wnds[self.wnd].model = Some(WndModel { key: self.key.clone(), items, full: self.full, color: self.color });
+        ui.wnds[self.wnd].model = Some(WndModel { environment: self.environment.clone(), key: self.key.clone(), items, full: self.full, color: self.color });
     }
 
     /// Кнопка мыши над окном (`OnMouseButton0`): вращение мышью, если оно разрешено.

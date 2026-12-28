@@ -515,7 +515,16 @@ fn model_color(in: VsOut, front: bool) -> vec4<f32> {
     var cube = vec4<f32>(0.0);
     if (material.shade.y > 0.5) {
         let r = reflect(-to_view, n);
-        if (high_material) {
+        if (g.weather.w > 0.5 && g.preview_rim.w > 0.5) {
+            // №516. Обе полусферы отражают один фон без шва на силуэте.
+            // У workshop_truckpanel оставляем только поле между заголовком и характеристиками.
+            let panel = g.preview_rim.w < 1.5;
+            let center = select(vec2<f32>(0.5), vec2<f32>(0.5, 0.43), panel);
+            let extent = select(vec2<f32>(0.5), vec2<f32>(0.47, 0.25), panel);
+            let uv = center + extent * vec2<f32>(r.x, -r.y);
+            let bg = textureSampleBias(ssr_history, lightmap_sampler, uv, roughness * roughness * 3.0);
+            cube = vec4<f32>(bg.rgb * g.prev_camera.rgb, 1.0);
+        } else if (high_material) {
             let last_mip = f32(textureNumLevels(cube_map) - 1u);
             cube = textureSampleBias(cube_map, albedo_sampler, r, roughness * roughness * last_mip);
         } else {

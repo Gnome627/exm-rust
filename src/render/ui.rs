@@ -87,6 +87,7 @@ pub struct UiPass {
 }
 
 struct Texture {
+    view: wgpu::TextureView,
     clamp: wgpu::BindGroup,
     repeat: wgpu::BindGroup,
     size: (f32, f32),
@@ -256,6 +257,14 @@ impl UiPass {
         }
     }
 
+    pub(super) fn background_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path) -> Option<&wgpu::TextureView> {
+        if !self.textures.contains_key(path) {
+            let std::task::Poll::Ready(texture) = self.load_texture(device, queue, path, false) else { return None };
+            self.textures.insert(path.to_owned(), texture);
+        }
+        Some(&self.textures.get(path)?.as_ref()?.view)
+    }
+
     fn load_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, preload: bool) -> std::task::Poll<Option<Texture>> {
         use std::task::Poll;
 
@@ -272,6 +281,7 @@ impl UiPass {
             Texture {
                 clamp: Self::bind(device, &self.layout, clamp, &view),
                 repeat: Self::bind(device, &self.layout, repeat, &view),
+                view,
                 size: (tex.width as f32, tex.height as f32),
             }
         };

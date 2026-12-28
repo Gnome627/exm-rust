@@ -280,6 +280,11 @@ impl TalkView {
                 })
             });
             ui.wnds[w].image = bg.or_else(|| self.default_bg.clone());
+            if let Some(view) = self.portrait.as_mut() {
+                view.environment = parent.filter(|p| p.class == "Bar")
+                    .and_then(|_| ui.wnds[w].image.clone())
+                    .map(crate::render::PreviewBackground::Room);
+            }
         }
         if let Some(l) = self.name {
             ui.wnds[l].caption = full_name(ui, world, npc);

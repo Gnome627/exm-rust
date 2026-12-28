@@ -565,11 +565,18 @@ pub struct ViewItem {
 /// Модель в окне интерфейса (`ModelWnd`): что рисовать в текстуру окна. Спрайт окна ссылается на неё
 /// по `key`.
 pub struct ModelView {
+    pub environment: Option<PreviewBackground>,
     pub key: PathBuf,
     /// Клиент окна в единицах интерфейса: по нему размер текстуры в пикселях (`GetFitTargetTextureSize`).
     pub size: (f32, f32),
     /// Модели (`ComplexModelWnd` — несколько частей).
     pub items: Vec<ViewItem>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewBackground {
+    TruckPanel(PathBuf),
+    Room(PathBuf),
 }
 
 /// Текстура окна с моделью: размер, цели (MSAA-цвет — с MSAA, глубина), общие данные кадра окна, экземпляры.
@@ -3010,7 +3017,18 @@ impl Renderer {
             g.fog[3] = 0.0;
             g.update_fog_layers();
             g.weather = [0.0, 0.0, 0.0, 1.0];
-            // Модель в окне отражает свою кубическую карту при любой опции «Отражения»: кадра вокруг у окна нет.
+            // №516: в окне нет SSR. Вместо истории кадра привязываем саму подложку UI.
+            // Пока она загружается, остаётся куб материала. prev_camera.rgb свободен при выключенном SSR.
+            let background = v.environment.as_ref().and_then(|env| {
+                let (path, kind, tint) = match env {
+                    PreviewBackground::TruckPanel(path) => (path, 1.0, 0xFFFF_FFFF),
+                    PreviewBackground::Room(path) => (path, 2.0, light.backdrop(0xFFFF_FFFF)),
+                };
+                let view = self.ui.background_view(&self.device, &self.queue, path)?;
+                g.preview_rim[3] = kind;
+                g.prev_camera[..3].copy_from_slice(&[16, 8, 0].map(|shift| ((tint >> shift) & 255) as f32 / 255.0));
+                Some(view)
+            });
             g.options[2] = 0.0;
             g.prev_camera[3] = 0.0;
             g.ao[0] = 0.0;
@@ -3024,7 +3042,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.shadow_array) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ssr.history) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(background.unwrap_or(&self.ssr.history)) },
                     l6,
                     l7,
                     l8,

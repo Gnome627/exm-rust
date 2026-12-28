@@ -136,7 +136,11 @@ impl VehicleView {
         let model = ui.find(wnd, "wndTruckPicture").map(|p| {
             let m = ui.from_pattern(p, "ComplexModelWnd");
             model_wnd = Some(m);
-            super::model::ModelWnd::complex(ui, m)
+            let mut view = super::model::ModelWnd::complex(ui, m);
+            if player {
+                view.environment = ui.wnds[wnd].back.clone().map(crate::render::PreviewBackground::TruckPanel);
+            }
+            view
         });
         let tabs = TAB_NAMES.map(|n| ui.find(wnd, n));
         for t in tabs.into_iter().flatten() {
@@ -645,6 +649,24 @@ fn rebuild_slots(ui: &mut Ui, game: &Game, world: &World, sl: &mut SlotList, gun
 #[cfg(test)]
 mod order_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "фиксированный снимок ComRem, см. CLAUDE.md"]
+    fn only_player_reflects_truck_panel() {
+        let game = Game::open(crate::test_snapshot()).expect("игра");
+        let mut ui = Ui::new(&game, "r1m1", 1920.0, 1080.0);
+        let root = ui.root;
+        for (file, player) in [("characteristicwnd_right.xml", true), ("characteristicwnd_left.xml", true), ("workshopvehiclewnd.xml", false)] {
+            let view = VehicleView::new(&game, &mut ui, root, file, player).expect(file);
+            match view.model.expect(file).environment {
+                Some(crate::render::PreviewBackground::TruckPanel(path)) if player => {
+                    assert_eq!(Some(path), ui.wnds[view.wnd].back, "{file}");
+                }
+                None if !player => {}
+                other => panic!("{file}: {other:?}"),
+            }
+        }
+    }
 
     /// №332: модель окна характеристик машины игрока — под окном повреждений (`MoveChildToLastPosition`), а его
     /// индикаторы здоровья, бензина, кабины и кузова подписаны «подпись: тек/макс».
