@@ -354,6 +354,11 @@ impl Dents {
         offset_in(&self.list, self.limit, crush_scales(&self.list), p)
     }
 
+    /// Игнорируем миллиметровую погрешность записи вмятин и край плавного спада.
+    pub fn broken_lamp(&self, at: Vec3) -> bool {
+        self.offset(at).length_squared() > 0.005_f32.powi(2)
+    }
+
     /// Перенос основы подвески. Мелкие вмятины и складки жести сюда не входят.
     pub fn frame_offset(&self, p: Vec3) -> Vec3 {
         let frame_scale = crush_scales(&self.list).0;
@@ -546,6 +551,16 @@ mod tests {
 
     fn round(center: Vec3, push: Vec3, radius: f32, fold: f32) -> Dent {
         Dent { center, push, radius, fold, stretch: Vec3::ZERO, crush: false, crush_up: Vec3::ZERO }
+    }
+
+    #[test]
+    fn only_displaced_lamp_goes_dark_until_repair() {
+        let mut d = Dents::new(Vec3::ONE);
+        d.list.push(round(Vec3::X, -Vec3::Z * 0.1, 0.5, 0.8));
+        assert!(d.broken_lamp(Vec3::X));
+        assert!(!d.broken_lamp(-Vec3::X));
+        d.relax(0.0);
+        assert!(!d.broken_lamp(Vec3::X));
     }
 
     /// Отбор вмятин по рамке меша (№241) не меняет ни одного бита: сверка с полным перебором `offset` на мешах, задетых
